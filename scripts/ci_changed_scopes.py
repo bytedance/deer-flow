@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Decide which test scopes a pull request needs and print them as GitHub outputs.
 
-Prints one ``<scope>=true|false`` line per scope (plus ``docs_only``), for
-``>> "$GITHUB_OUTPUT"``.
+Prints one ``<scope>=true|false`` line per scope (plus ``docs_only`` and
+``guidance_only``), for ``>> "$GITHUB_OUTPUT"``.
 The rules fail open: every scope runs on pushes, when CI configuration changes,
 and when the changed files cannot be determined. Only the PR's own changes are
 compared, as the diff between the checked-out merge commit and its first parent
@@ -19,9 +19,9 @@ compared, as the diff between the checked-out merge commit and its first parent
   file starts reading a path outside it; ``lint-check.yml`` runs it on every PR,
   because the PR that adds such a read may only run the frontend scope.
 - ``docs_only`` is a separate, conservative PR-only optimization for the
-  expensive backend unit shards. The existing read scopes and other workflows
-  stay unchanged; the existing collection job runs documentation contracts
-  instead of collecting every backend test. Unknown changes are ineligible.
+  expensive backend unit shards. The existing read scopes stay unchanged. The agent-guidance job runs the documentation contracts.
+- ``guidance_only`` is narrower: only regular, scoped repository AGENTS.md
+  changes skip functional checks. Unknown changes are ineligible.
 """
 
 from __future__ import annotations
@@ -295,12 +295,16 @@ def main(argv: list[str] | None = None) -> int:
     changed = changed_files() if args.event == "pull_request" else None
     scopes = scopes_for(changed or [])
     docs_only = docs_only_for(changed or []) and regular_document_changes(changed or [])
+    guidance_only = docs_only and all(
+        path.rsplit("/", 1)[-1] == "AGENTS.md" for path in changed or []
+    )
     for scope in SCOPES:
         print(f"{scope}={'true' if scopes[scope] else 'false'}")
     print(f"docs_only={'true' if docs_only else 'false'}")
+    print(f"guidance_only={'true' if guidance_only else 'false'}")
     reason = "pull request diff" if changed else f"{args.event} event or unknown diff"
     print(
-        f"ci_changed_scopes: {scopes}, docs_only={docs_only} from {reason} ({len(changed or [])} files)",
+        f"ci_changed_scopes: {scopes}, docs_only={docs_only}, guidance_only={guidance_only} from {reason} ({len(changed or [])} files)",
         file=sys.stderr,
     )
     return 0

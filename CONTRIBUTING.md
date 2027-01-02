@@ -521,10 +521,13 @@ the backend suite, including paths built from module-level Python constants.
 A PR that changes only explicitly classified documentation (ordinary root
 README/changelog/contributor prose, guide and planning Markdown, scoped
 repository `AGENTS.md` files, or blog posts and their raster images) can
-avoid the backend test shards. The existing default-install collection
-job runs the focused guidance and contributor-document contracts instead.
-Lint, the agent-guidance size and inheritance check, and relevant frontend
-build/tests keep their existing scopes. The optimization is not a general
+avoid the backend test shards. The existing agent-guidance lint job
+runs the focused guidance and contributor-document contracts without
+installing backend dependencies.
+A PR changing only eligible scoped `AGENTS.md` files also skips heavy
+functional and code lint jobs; the agent-guidance check still runs. Other
+documentation, including website articles, retains the relevant frontend
+build and test checks. The optimization is not a general
 Markdown extension rule: backend contract documents, website guides,
 packaged skills, examples, fixtures, executable files or mode/type changes,
 and mixed documentation/code changes retain the existing test policy.

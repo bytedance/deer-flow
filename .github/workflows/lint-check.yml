@@ -20,6 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      guidance_only: ${{ steps.scopes.outputs.guidance_only }}
       backend: ${{ steps.scopes.outputs.backend }}
       frontend: ${{ steps.scopes.outputs.frontend }}
     steps:
@@ -61,6 +62,19 @@ jobs:
           --after "${{ github.sha }}"
           --github-annotations
 
+      # The existing checker compares revisions; the focused tests enforce
+      # the repository inventory, zero AGENTS.md budget findings and live-test
+      # documentation contract without installing the backend project.
+      - name: Install lightweight test dependency
+        run: python -m pip install pytest==9.0.3
+
+      - name: Validate documentation contracts
+        working-directory: backend
+        run: >-
+          python -m pytest -q --noconftest
+          tests/test_agent_guidance_check.py
+          tests/test_client_live_policy.py::test_documentation_matches_live_test_commands
+
   frontend-scope-reads:
     # Not gated on a scope: the PR that makes frontend code read a new path
     # outside the frontend scope may only run frontend jobs.
@@ -87,7 +101,7 @@ jobs:
 
   lint-backend:
     needs: changes
-    if: needs.changes.outputs.backend == 'true'
+    if: needs.changes.outputs.backend == 'true' && needs.changes.outputs.guidance_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -121,7 +135,7 @@ jobs:
 
   lint-frontend:
     needs: changes
-    if: needs.changes.outputs.frontend == 'true'
+    if: needs.changes.outputs.frontend == 'true' && needs.changes.outputs.guidance_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6

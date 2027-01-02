@@ -50,8 +50,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Guidance scope (Bundled Extensions)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      guidance_only: ${{ steps.scopes.outputs.guidance_only }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+      - name: Detect changed scopes
+        id: scopes
+        run: python3 scripts/ci_changed_scopes.py --event "${{ github.event_name }}" >> "$GITHUB_OUTPUT"
+
   bundled-extension-tests:
-    if: github.event.pull_request.draft == false
+    needs: changes
+    if: ${{ !cancelled() && (github.event.pull_request.draft == false) && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.guidance_only != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

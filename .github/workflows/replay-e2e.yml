@@ -48,9 +48,25 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Guidance scope (Replay E2E)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      guidance_only: ${{ steps.scopes.outputs.guidance_only }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+      - name: Detect changed scopes
+        id: scopes
+        run: python3 scripts/ci_changed_scopes.py --event "${{ github.event_name }}" >> "$GITHUB_OUTPUT"
+
   backend-replay-golden:
+    needs: changes
     name: Layer 1 — backend golden (no API key)
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.guidance_only != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -72,8 +88,9 @@ jobs:
         run: PYTHONPATH=. uv run pytest tests/test_replay_golden.py -v
 
   fullstack-replay-render:
+    needs: changes
     name: Layer 2 — full-stack render (no API key)
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.guidance_only != 'true') }}
     runs-on: ubuntu-latest
     # Match the locked Playwright runtime so the image supplies its browsers.
     container:
