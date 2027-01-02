@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -70,11 +70,20 @@ class ThreadStateStore(Protocol):
 
     async def aget_checkpoint(self, config: dict[str, Any]) -> ThreadCheckpointRecord | None: ...
 
-    def acheckpoint_history(self, config: dict[str, Any], *, start_config: dict[str, Any] | None = None, limit: int | None = 20) -> AsyncIterator[ThreadCheckpointRecord]:
+    def acheckpoint_history(
+        self,
+        config: dict[str, Any],
+        *,
+        start_config: dict[str, Any] | None = None,
+        metadata_filter: Mapping[str, Any] | None = None,
+        limit: int | None = 20,
+    ) -> AsyncIterator[ThreadCheckpointRecord]:
         """Read newest first, following only pinned parents when given a start.
 
         With no start and ``limit=None``, require a complete listing. A fallback
-        to just the head cannot establish the original import checkpoint.
+        to just the head cannot establish the original import checkpoint. When
+        ``metadata_filter`` is supplied, yield only records whose metadata
+        matches every key/value pair.
         """
         ...
 

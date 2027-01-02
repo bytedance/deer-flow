@@ -215,7 +215,7 @@ async def test_worker_records_the_steer_claim_under_its_graph_invocation(tmp_pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["list", "direct", "replay", "unavailable", "legacy", "legacy_poll", "late_pause", "deleted"])
+@pytest.mark.parametrize("scenario", ["list", "direct", "replay", "unavailable", "legacy", "legacy_poll", "late_pause", "deleted", "protocol_only"])
 async def test_orphaned_steer_receipts_follow_the_original_graph_invocation(input_backend, monkeypatch, scenario):
     from langgraph.checkpoint.memory import InMemorySaver
     from langgraph.graph import StateGraph
@@ -246,7 +246,46 @@ async def test_orphaned_steer_receipts_follow_the_original_graph_invocation(inpu
         graph = StateGraph(ThreadState).add_node("deliver", control.deliver).set_entry_point("deliver").compile(checkpointer=saver)
         config = {"configurable": {"thread_id": "thread"}, "metadata": {"deerflow_graph_invocation_id": invocation}}
         await graph.ainvoke({"messages": []}, config, durability="sync")
-        accessor = CheckpointStateAccessor.bind(graph, saver)
+        if scenario == "protocol_only":
+            from deerflow.runtime import LangGraphThreadStateStore, ThreadStateStore
+
+            inner = LangGraphThreadStateStore(saver, graph=graph)
+
+            class _ProtocolOnlyStore:
+                __slots__ = ("_inner",)
+
+                def __init__(self, wrapped):
+                    self._inner = wrapped
+
+                async def aget(self, cfg):
+                    return await self._inner.aget(cfg)
+
+                async def aget_with_pending_writes(self, cfg):
+                    return await self._inner.aget_with_pending_writes(cfg)
+
+                async def ahistory(self, cfg, *, limit=None):
+                    return await self._inner.ahistory(cfg, limit=limit)
+
+                async def aexists(self, cfg):
+                    return await self._inner.aexists(cfg)
+
+                async def aget_checkpoint(self, cfg):
+                    return await self._inner.aget_checkpoint(cfg)
+
+                def acheckpoint_history(self, cfg, *, start_config=None, metadata_filter=None, limit=20):
+                    return self._inner.acheckpoint_history(cfg, start_config=start_config, metadata_filter=metadata_filter, limit=limit)
+
+                async def apending_writes(self, cfg):
+                    return await self._inner.apending_writes(cfg)
+
+                async def aread_goal(self, thread_id):
+                    return await self._inner.aread_goal(thread_id)
+
+            accessor = _ProtocolOnlyStore(inner)
+            assert isinstance(accessor, ThreadStateStore)
+            assert not hasattr(accessor, "checkpointer") and not hasattr(accessor, "graph")
+        else:
+            accessor = CheckpointStateAccessor.bind(graph, saver)
         monkeypatch.setattr("app.gateway.services.build_thread_checkpoint_state_accessor", AsyncMock(return_value=(accessor, {"configurable": {"thread_id": "thread", "checkpoint_ns": ""}})))
         return control
 

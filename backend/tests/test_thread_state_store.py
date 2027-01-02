@@ -85,6 +85,11 @@ async def test_history_includes_anchor_and_respects_limit(degraded):
     page = await store.ahistory(anchor.config, limit=2)
     assert [item.values["title"] for item in page] == ["anchor", "first"]
     assert all(isinstance(item, ThreadStateSnapshot) for item in page)
+    latest = (await store.ahistory(_config(), limit=1))[0]
+    filtered = [record async for record in store.acheckpoint_history(_config(), metadata_filter={"source": "update"}, limit=1)]
+    assert len(filtered) == 1 and filtered[0].checkpoint_id == latest.config["configurable"]["checkpoint_id"]
+    filtered_branch = [record async for record in store.acheckpoint_history(_config(), start_config=latest.config, metadata_filter={"source": "update"}, limit=2)]
+    assert [record.title for record in filtered_branch] == ["latest", "anchor"]
     if degraded:
         read = await store.aget_with_pending_writes(anchor.config)
         assert read.snapshot == anchor

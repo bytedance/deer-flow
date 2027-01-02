@@ -4342,8 +4342,8 @@ def test_state_endpoints_preserve_extension_reducer_channels(monkeypatch, mode) 
         async def aget_checkpoint(self, config):
             return await self._inner.aget_checkpoint(config)
 
-        def acheckpoint_history(self, config, *, start_config=None, limit=20):
-            return self._inner.acheckpoint_history(config, start_config=start_config, limit=limit)
+        def acheckpoint_history(self, config, *, start_config=None, metadata_filter=None, limit=20):
+            return self._inner.acheckpoint_history(config, start_config=start_config, metadata_filter=metadata_filter, limit=limit)
 
         async def apending_writes(self, config):
             return await self._inner.apending_writes(config)

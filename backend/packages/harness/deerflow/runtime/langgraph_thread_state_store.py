@@ -103,10 +103,21 @@ class LangGraphThreadStateStore:
         saved = await self.checkpointer.aget_tuple(config)
         return _record(saved) if saved is not None else None
 
-    async def acheckpoint_history(self, config: dict[str, Any], *, start_config: dict[str, Any] | None = None, limit: int | None = 20) -> AsyncIterator[ThreadCheckpointRecord]:
+    async def acheckpoint_history(
+        self,
+        config: dict[str, Any],
+        *,
+        start_config: dict[str, Any] | None = None,
+        metadata_filter: Mapping[str, Any] | None = None,
+        limit: int | None = 20,
+    ) -> AsyncIterator[ThreadCheckpointRecord]:
         if limit is not None and limit <= 0:
             return
         if start_config is None:
+            if metadata_filter is not None:
+                async for saved in self.checkpointer.alist(config, filter=dict(metadata_filter), limit=limit):
+                    yield _record(saved)
+                return
             # Only bounded approval searches may degrade to a head-only read.
             history = self.checkpointer.alist(config, limit=None) if limit is None else recent_checkpoint_history(self.checkpointer, config, limit=limit)
             async for saved in history:
@@ -116,9 +127,10 @@ class LangGraphThreadStateStore:
         # A selected snapshot may already have a new sibling. Never fall back
         # to the latest head or chronological history after selecting a parent.
         visited = set()
+        yielded = 0
         base = config.get("configurable", {})
         current = start_config
-        while limit is None or len(visited) < limit:
+        while limit is None or yielded < limit:
             if not isinstance(current, Mapping):
                 return
             selector = current.get("configurable")
@@ -133,7 +145,9 @@ class LangGraphThreadStateStore:
             record = await self.aget_checkpoint({**current, "configurable": configurable})
             if record is None:
                 return
-            yield record
+            if metadata_filter is None or all(record.metadata.get(key) == value for key, value in metadata_filter.items()):
+                yield record
+                yielded += 1
             current = record.parent_config
 
     async def apending_writes(self, config: dict[str, Any]) -> tuple[Any, ...]:
