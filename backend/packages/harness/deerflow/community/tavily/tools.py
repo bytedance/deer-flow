@@ -3,8 +3,10 @@ import json
 import logging
 import os
 
+import httpx
 from langchain.tools import tool
 from tavily import AsyncTavilyClient
+from tavily.errors import TimeoutError as _SDKTimeoutError
 
 from deerflow.community.provider_credentials import resolve_api_key
 from deerflow.community.search_time_range import SearchTimeRange
@@ -17,6 +19,31 @@ logger = logging.getLogger(__name__)
 
 _FORMAT_ERROR = "Tavily returned an unexpected response format"
 _UNSET = object()
+
+
+async def _call_tavily(client: AsyncTavilyClient, fn, *args: object, **kwargs: object):
+    """Run one SDK request while preserving wire HTTP status and builtin TimeoutError."""
+    status_code: int | None = None
+    http_client = getattr(client, "_client", None)
+    hooks = http_client.event_hooks.get("response") if isinstance(http_client, httpx.AsyncClient) else None
+
+    async def _on_response(response: httpx.Response) -> None:
+        nonlocal status_code
+        status_code = response.status_code
+
+    try:
+        if hooks is not None:
+            hooks.append(_on_response)
+        return await fn(*args, **kwargs)
+    except _SDKTimeoutError as exc:
+        raise TimeoutError(str(exc)) from exc
+    except Exception as exc:
+        if status_code is not None and 400 <= status_code <= 599 and getattr(exc, "status_code", None) is None:
+            exc.status_code = status_code
+        raise
+    finally:
+        if hooks is not None and _on_response in hooks:
+            hooks.remove(_on_response)
 
 
 def _get_tavily_client(tool_name: str = "web_search", config: ToolConfig | None = _UNSET) -> AsyncTavilyClient:
@@ -100,7 +127,7 @@ async def web_search_tool(query: str, time_range: SearchTimeRange | None = None)
         search_kwargs["time_range"] = time_range
     client = await _open_tavily_client(config=config)
     try:
-        res = await client.search(query, **search_kwargs)
+        res = await _call_tavily(client, client.search, query, **search_kwargs)
     finally:
         await client.close()
     results = _response_objects(res, "results")
@@ -135,7 +162,7 @@ async def web_fetch_tool(url: str) -> str:
     # Config resolution stats and hashes the config files; keep it off the event loop.
     client = await _open_tavily_client("web_fetch")
     try:
-        res = await client.extract([url])
+        res = await _call_tavily(client, client.extract, [url])
     finally:
         await client.close()
     failed = _response_objects(res, "failed_results")
