@@ -38,7 +38,7 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
 
     This middleware:
     1. Wraps each LLM call
-    2. Checks if the last assistant message contains view_image tool calls
+    2. Checks whether the last AIMessage of the current user turn contains view_image tool calls
     3. Verifies all tool calls in that message have been completed (have corresponding ToolMessages)
     4. If conditions are met, appends a human message with recent viewed image details (including base64 data)
     5. Hands the augmented request to the model so it can see and analyze the images
@@ -86,7 +86,7 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
         return isinstance(message, HumanMessage) and bool(message.id) and message.id.startswith(_IMAGE_CONTEXT_MESSAGE_ID_PREFIX) and message.additional_kwargs.get(_IMAGE_CONTEXT_MESSAGE_MARKER_KEY) is True
 
     def _get_last_assistant_message(self, messages: list) -> AIMessage | None:
-        """Get the last assistant message from the message list.
+        """Get the last assistant message in the current user turn.
 
         Args:
             messages: List of messages
@@ -95,6 +95,8 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
             Last AIMessage or None if not found
         """
         for msg in reversed(messages):
+            if is_genuine_user_message(msg):
+                break
             if isinstance(msg, AIMessage):
                 return msg
         return None
