@@ -173,7 +173,7 @@ async def retry_run_input(thread_id: ThreadId, run_id: str, input_id: str, reque
 
 
 REGENERATE_HISTORY_SCAN_LIMIT = 200
-STOPPED_EDIT_JOURNAL_PAGE_LIMIT = 20
+STOPPED_REPLAY_JOURNAL_PAGE_LIMIT = 20
 REGENERATE_RUN_FALLBACK_LIMIT = 50
 # Doubled to keep ~200 effective checkpoints when duration-only checkpoints
 # (one per successful run in steady state) consume roughly half of history.
@@ -1138,15 +1138,20 @@ def _run_status_value(record: Any) -> str | None:
     return str(status) if status is not None else None
 
 
-async def _require_terminal_source_run(thread_id: str, run_id: str, request: Request) -> RunRecord:
+async def _replay_source_record(thread_id: str, run_id: str, request: Request, *, user_id: str | None) -> RunRecord | None:
     run_mgr = get_run_manager(request)
-    user_id = await _run_scope_user_id(request, thread_id)
     record = await run_mgr.get(run_id, user_id=user_id)
     if record is None:
         # The run-event journal is the authoritative lookup above. This fallback
         # only covers recent in-memory/store hydration gaps for the latest turn.
         records = await run_mgr.list_by_thread(thread_id, user_id=user_id, limit=20)
         record = next((candidate for candidate in records if getattr(candidate, "run_id", None) == run_id), None)
+    return record
+
+
+async def _require_terminal_source_run(thread_id: str, run_id: str, request: Request) -> RunRecord:
+    user_id = await _run_scope_user_id(request, thread_id)
+    record = await _replay_source_record(thread_id, run_id, request, user_id=user_id)
     if record is None:
         raise HTTPException(status_code=409, detail="Could not find source run for assistant message")
     record_thread_id = getattr(record, "thread_id", None)
@@ -1176,37 +1181,26 @@ async def _find_interrupted_target_run_id(
     if not isinstance(source_run_id, str) or not source_run_id:
         return None
 
-    run_mgr = get_run_manager(request)
     user_id = await _run_scope_user_id(request, thread_id)
-    record = await run_mgr.get(source_run_id, user_id=user_id)
-    if record is None:
-        records = await run_mgr.list_by_thread(thread_id, user_id=user_id, limit=20)
-        record = next(
-            (candidate for candidate in records if getattr(candidate, "run_id", None) == source_run_id),
-            None,
-        )
+    record = await _replay_source_record(thread_id, source_run_id, request, user_id=user_id)
     if record is None:
         return None
     if getattr(record, "thread_id", None) != thread_id:
         return None
     if _run_status_value(record) != RunStatus.interrupted.value:
         return None
-    if source_run_id in await _replay_hidden_run_ids(run_mgr, thread_id, user_id=user_id):
+    if source_run_id in await _replay_hidden_run_ids(get_run_manager(request), thread_id, user_id=user_id):
         return None
     return source_run_id
 
 
-async def _find_interrupted_edit_response(thread_id: str, source_human: Any, request: Request) -> tuple[str, str] | None:
-    run_id = await _find_interrupted_target_run_id(thread_id, source_human, request)
-    if run_id is None:
-        return None
-
+async def _latest_interrupted_reply_id(thread_id: str, run_id: str, request: Request, *, for_edit: bool = False) -> str | None:
     user_id = await _run_scope_user_id(request, thread_id)
     event_store = get_run_event_store(request)
     before_seq = None
     messages_newest_first = []
     latest_visible_ai = None
-    for _ in range(STOPPED_EDIT_JOURNAL_PAGE_LIMIT):
+    for _ in range(STOPPED_REPLAY_JOURNAL_PAGE_LIMIT):
         rows = await event_store.list_messages_by_run(thread_id, run_id, limit=REGENERATE_HISTORY_SCAN_LIMIT, before_seq=before_seq, user_id=user_id)
         for row in reversed(rows):
             if _is_thread_history_hidden_message_row(row, thread_id=thread_id):
@@ -1217,6 +1211,10 @@ async def _find_interrupted_edit_response(thread_id: str, source_human: Any, req
             messages_newest_first.append(message)
             if latest_visible_ai is None and row.get("event_type") in {"ai_message", "llm.ai.response"} and _is_visible_ai_message(message):
                 latest_visible_ai = message
+        # Regenerate selects a specific reply. Older pages cannot change its
+        # identity or add a trailing clarification. Edit still checks the full run.
+        if not for_edit and latest_visible_ai is not None:
+            break
         if len(rows) < REGENERATE_HISTORY_SCAN_LIMIT:
             break
         next_before_seq = rows[0].get("seq")
@@ -1224,13 +1222,13 @@ async def _find_interrupted_edit_response(thread_id: str, source_human: Any, req
             return None
         before_seq = next_before_seq
     else:
-        # An incomplete journal scan cannot establish that the turn is editable.
+        # An incomplete journal scan cannot establish that the turn is replayable.
         return None
 
     if extract_unanswered_human_input_request(messages_newest_first[::-1]) is not None:
         return None
-    if latest_visible_ai is not None and _is_terminal_assistant_text_message(latest_visible_ai) and (message_id := _message_id(latest_visible_ai)):
-        return run_id, message_id
+    if latest_visible_ai is not None and _is_terminal_assistant_text_message(latest_visible_ai):
+        return _message_id(latest_visible_ai)
     return None
 
 
@@ -1259,23 +1257,22 @@ async def _prepare_regenerate_payload(thread_id: str, message_id: str, request: 
     target_index = next((i for i, message in enumerate(messages) if _message_id(message) == message_id), None)
     seed_metadata = None
     if target_index is None:
-        # A response interrupted during an LLM call can be visible in the live
-        # stream without ever reaching a checkpoint. The server-stamped run ID
-        # on the latest user message is the durable link to that partial turn.
+        # Streamed text may only be in the journal. The prompt's run ID alone
+        # cannot establish that the selected reply belongs to that run.
         previous_human = next(
             (message for message in reversed(messages) if _is_regenerate_human_message(message)),
             None,
         )
         target_run_id = await _find_interrupted_target_run_id(thread_id, previous_human, request) if previous_human is not None else None
-        if target_run_id is None:
+        if target_run_id is None or await _latest_interrupted_reply_id(thread_id, target_run_id, request) != message_id:
             raise HTTPException(status_code=404, detail=f"Message {message_id} not found")
     else:
         target_message = messages[target_index]
         if not _is_visible_ai_message(target_message):
             raise HTTPException(status_code=409, detail="Only visible assistant messages can be regenerated")
 
-        latest_visible_ai = next((message for message in reversed(messages) if _is_visible_ai_message(message)), None)
-        if _message_id(latest_visible_ai) != message_id:
+        # A newer prompt can be checkpointed before its first assistant reply.
+        if any(_is_visible_ai_message(message) or _is_regenerate_human_message(message) for message in messages[target_index + 1 :]):
             raise HTTPException(status_code=409, detail="Only the latest assistant message can be regenerated")
 
         previous_human = next((message for message in reversed(messages[:target_index]) if _is_regenerate_human_message(message)), None)
@@ -1293,8 +1290,17 @@ async def _prepare_regenerate_payload(thread_id: str, message_id: str, request: 
         raise HTTPException(status_code=409, detail="Could not find the user message for this assistant response")
     if target_run_id is None:
         raise HTTPException(status_code=409, detail="Could not find source run for assistant message")
+    user_id = await _run_scope_user_id(request, thread_id)
+    if target_index is not None:
+        # A goal continuation can stream a newer reply in this same run
+        # without advancing the checkpoint. An unseeded branch can still
+        # carry its parent's run ID, whose journal does not belong here.
+        record = await _replay_source_record(thread_id, target_run_id, request, user_id=user_id)
+        if record is not None and _run_status_value(record) == RunStatus.interrupted.value and record.thread_id == thread_id:
+            if await _latest_interrupted_reply_id(thread_id, target_run_id, request) != message_id:
+                raise HTTPException(status_code=409, detail="Only the latest assistant message can be regenerated")
     base_checkpoint_tuple = await _checked_replay_base(thread_id, request, latest_checkpoint, messages, previous_human, target_index, seed_metadata)
-    await _reject_multi_input_replay(target_run_id, request, user_id=await _run_scope_user_id(request, thread_id))
+    await _reject_multi_input_replay(target_run_id, request, user_id=user_id)
     checkpoint = _checkpoint_response(base_checkpoint_tuple)
     metadata = {
         "regenerate_from_message_id": message_id,
@@ -1346,10 +1352,10 @@ async def _edit_source(thread_id: str, human_message_id: str, request: Request, 
             raise HTTPException(status_code=409, detail="The source assistant message is missing an id")
         source_message_ids = [message_id for message in messages[latest_human_index : last_ai_index + 1] if (message_id := _message_id(message))]
     else:
-        stopped_response = await _find_interrupted_edit_response(thread_id, source_human, request)
-        if stopped_response is None:
+        target_run_id = await _find_interrupted_target_run_id(thread_id, source_human, request)
+        source_ai_id = await _latest_interrupted_reply_id(thread_id, target_run_id, request, for_edit=True) if target_run_id is not None else None
+        if not source_ai_id:
             raise HTTPException(status_code=409, detail="Only completed assistant text turns can be edited")
-        target_run_id, source_ai_id = stopped_response
         checkpoint_message_ids = [message_id for message in messages[latest_human_index:] if (message_id := _message_id(message))]
         source_message_ids = list(dict.fromkeys([*checkpoint_message_ids, source_ai_id]))
 

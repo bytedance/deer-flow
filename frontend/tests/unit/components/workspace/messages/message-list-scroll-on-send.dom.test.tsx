@@ -110,6 +110,8 @@ function view({
     >
       <MessageList
         threadId={threadId}
+        canRegenerate
+        onRegenerateMessage={async () => true}
         thread={
           {
             messages,
@@ -137,6 +139,46 @@ function idle(threadId = "thread-1") {
 }
 
 describe("MessageList scroll-on-send", () => {
+  it.each([
+    { kind: "prompt", tail: [HUMAN_2] },
+    {
+      kind: "clarification reply",
+      tail: [
+        {
+          id: "ask",
+          type: "ai",
+          content: "",
+          tool_calls: [{ id: "call", name: "ask_clarification", args: {} }],
+        },
+        {
+          id: "request",
+          type: "tool",
+          name: "ask_clarification",
+          tool_call_id: "call",
+          content: "Which environment?",
+        },
+        { ...HUMAN_2, additional_kwargs: { hide_from_ui: true } },
+      ],
+    },
+  ])(
+    "hides regenerate on the prior answer after an interrupted $kind",
+    ({ tail }) => {
+      const { rerender } = render(idle());
+      const regenerate = () =>
+        screen.queryByRole("button", { name: enUS.common.regenerate });
+      expect(regenerate()).not.toBeNull();
+
+      rerender(
+        view({
+          threadId: "thread-1",
+          messages: [HUMAN_1, AI_1, ...tail] as Message[],
+          isLoading: false,
+        }),
+      );
+      expect(regenerate()).toBeNull();
+    },
+  );
+
   it("pins a newly sent user turn to the top of the viewport", () => {
     const { rerender } = render(idle());
     expect(lastPinnedGroup()).toBeNull();
