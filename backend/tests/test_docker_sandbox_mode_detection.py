@@ -51,9 +51,9 @@ PROVISIONER_VALUES = [
 ]
 
 
-def _sandbox_config(value: str | None, provider: str = "deerflow.community.aio_sandbox:AioSandboxProvider") -> str:
-    config = f"sandbox:\n  use: {provider}\n"
-    return config if value is None else config + f"  provisioner_url: {value}\n"
+def _sandbox_config(provisioner_url: str | None, sandbox_use: str = "deerflow.community.aio_sandbox:AioSandboxProvider") -> str:
+    config = f"sandbox:\n  use: {sandbox_use}\n"
+    return config if provisioner_url is None else config + f"  provisioner_url: {provisioner_url}\n"
 
 
 def _isolated_shell_env(tmp_path: Path) -> dict[str, str]:
@@ -84,6 +84,55 @@ detect_sandbox_mode
     result = subprocess.run([BASH_EXECUTABLE, "-c", command], cwd=tmp_path, env=_isolated_shell_env(tmp_path), capture_output=True, text=True, encoding="utf-8", timeout=10)
     assert result.returncode == 0, result.stderr
     return result.stdout.strip()
+
+
+SANDBOX_USE_DETECTION = [
+    pytest.param("aio", None, "aio", id="short-aio"),
+    pytest.param('"aio"', None, "aio", id="double-quoted-short-aio"),
+    pytest.param("'aio'", None, "aio", id="single-quoted-short-aio"),
+    pytest.param("deerflow.community.aio_sandbox:AioSandboxProvider", None, "aio", id="canonical-aio"),
+    pytest.param('"deerflow.community.aio_sandbox:AioSandboxProvider"', None, "aio", id="double-quoted-canonical-aio"),
+    pytest.param("'deerflow.community.aio_sandbox:AioSandboxProvider'", None, "aio", id="single-quoted-canonical-aio"),
+    pytest.param("deerflow.community.aio_sandbox.aio_sandbox_provider:AioSandboxProvider", None, "aio", id="legacy-aio-alias"),
+    pytest.param('"deerflow.community.aio_sandbox.aio_sandbox_provider:AioSandboxProvider"', None, "aio", id="double-quoted-legacy-aio-alias"),
+    pytest.param("'deerflow.community.aio_sandbox.aio_sandbox_provider:AioSandboxProvider'", None, "aio", id="single-quoted-legacy-aio-alias"),
+    pytest.param("aio", "http://provisioner:8002", "provisioner", id="short-aio-with-provisioner"),
+    pytest.param('"aio"', "http://provisioner:8002", "provisioner", id="quoted-short-aio-with-provisioner"),
+    pytest.param("deerflow.community.aio_sandbox.aio_sandbox_provider:AioSandboxProvider", "http://provisioner:8002", "provisioner", id="legacy-aio-with-provisioner"),
+    pytest.param('" aio "', None, "aio", id="padded-quoted-short-aio"),
+    pytest.param("' aio '", None, "aio", id="padded-single-quoted-short-aio"),
+    pytest.param('" aio "', "http://provisioner:8002", "provisioner", id="padded-quoted-short-aio-with-provisioner"),
+    pytest.param('" deerflow.community.aio_sandbox:AioSandboxProvider "', None, "aio", id="padded-quoted-canonical-aio"),
+    pytest.param("local", None, "local", id="local-short-id"),
+    pytest.param("e2b", None, "local", id="e2b-short-id"),
+]
+
+
+def _run_sandbox_mode_helper(config_path: Path, tmp_path: Path) -> str:
+    result = subprocess.run(
+        [BASH_EXECUTABLE, str(REPO_ROOT / "scripts" / "sandbox-mode.sh"), str(config_path)],
+        cwd=tmp_path,
+        env=_isolated_shell_env(tmp_path),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+@pytest.mark.parametrize(("sandbox_use", "provisioner_url", "expected"), SANDBOX_USE_DETECTION)
+def test_helper_detects_aio_short_ids_aliases_and_fallbacks(sandbox_use, provisioner_url, expected, tmp_path):
+    config_path = tmp_path / "synthetic config.yaml"
+    config_path.write_text(_sandbox_config(provisioner_url, sandbox_use=sandbox_use), encoding="utf-8")
+    assert _run_sandbox_mode_helper(config_path, tmp_path) == expected
+
+
+@pytest.mark.parametrize("script_name", ["docker.sh", "deploy.sh"])
+@pytest.mark.parametrize(("sandbox_use", "provisioner_url", "expected"), SANDBOX_USE_DETECTION)
+def test_start_detects_aio_short_ids_aliases_and_fallbacks(script_name, sandbox_use, provisioner_url, expected, tmp_path):
+    _assert_launcher_selects_sandbox_services(script_name, _sandbox_config(provisioner_url, sandbox_use=sandbox_use), expected, tmp_path)
 
 
 @pytest.mark.parametrize("script_name", ["docker.sh", "deploy.sh"])

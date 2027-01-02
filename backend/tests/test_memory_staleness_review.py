@@ -365,6 +365,33 @@ class TestSelectStaleCandidates:
 
         assert _select_stale_candidates(memory, _memory_config(staleness_age_days=90)) == []
 
+    def test_public_confirm_path_resets_review_clock(self, tmp_path):
+        from contextlib import closing
+
+        from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
+
+        fact = _make_fact("fact_stale", category="preference", days_ago=400, expected_valid_days=90)
+        document = _make_memory([fact])
+        scope = {"user_id": "alice", "agent_name": "researcher"}
+        with closing(
+            DeerMem(
+                backend_config={
+                    "storage_path": str(tmp_path),
+                    "retrieval_adapter": "",
+                    "token_counting": "char",
+                }
+            )
+        ) as manager:
+            manager.import_memory(document, **scope)
+            before = manager.get_memory(**scope)
+            assert _select_stale_candidates(before, _memory_config(staleness_age_days=90))
+            after = manager.confirm_fact("fact_stale", **scope)
+
+        assert after["facts"][0]["confirmationCount"] == 1
+        assert after["facts"][0]["lastConfirmedAt"]
+        assert after["facts"][0]["content"] == fact["content"]
+        assert _select_stale_candidates(after, _memory_config(staleness_age_days=90)) == []
+
     def test_huge_evd_does_not_abort_selection(self):
         # A huge persisted expected_valid_days (10**400) makes the review window
         # unrepresentable in datetime arithmetic. The fact cannot yet be stale

@@ -230,6 +230,26 @@ def test_every_gateway_location_overwrites_x_real_ip(path: str):
     assert missing == [], f"{path}: gateway locations that pass the client's X-Real-IP through: {missing}"
 
 
+@pytest.mark.parametrize("path", NGINX_CONFIGS)
+def test_every_gateway_location_preserves_x_forwarded_proto(path: str):
+    """An outer TLS proxy's HTTPS scheme must survive every maintained nginx config."""
+    content = read_config(path)
+    forwarded_proto_map = re.search(
+        r"^\s*map\s+\$http_x_forwarded_proto\s+\$forwarded_proto\s*\{(?P<body>.*?)^\s*\}",
+        content,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert forwarded_proto_map, f"{path}: missing $forwarded_proto map"
+    map_body = forwarded_proto_map.group("body")
+    assert re.search(r"^\s*default\s+\$scheme\s*;\s*$", map_body, re.MULTILINE)
+    assert re.search(r'^\s*"~\*\^https"\s+https\s*;\s*$', map_body, re.MULTILINE)
+
+    locations = _gateway_locations(content)
+    assert len(locations) >= 10, f"{path}: found only {len(locations)} gateway locations; did the parser break?"
+    missing = [selector for selector, block in locations if not re.search(r"^\s*proxy_set_header\s+X-Forwarded-Proto\s+\$forwarded_proto\s*;", block, re.MULTILINE)]
+    assert missing == [], f"{path}: gateway locations that fail to preserve the outer proxy scheme: {missing}"
+
+
 # --- test_compose_credentials_key ---
 
 EXPECTED_CREDENTIALS_KEY_ENTRY = "DEER_FLOW_CREDENTIALS_KEY=${DEER_FLOW_CREDENTIALS_KEY:-}"

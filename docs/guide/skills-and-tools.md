@@ -116,6 +116,51 @@ establish that a package is valid or readable. The scope note remains visible
 even when there are no YAML warnings; check Gateway logs for other load failures.
 Parsing remains strict and invalid skills stay unavailable to agents.
 
+## Request a file in Web chat
+
+If an agent needs a missing file, it can call `ask_clarification` with a
+`file` field. For example, an order-processing skill can ask for its input
+after the user has already started a conversation.
+
+```json
+{
+  "question": "Please upload the orders JSON file.",
+  "clarification_type": "missing_info",
+  "fields": [
+    {
+      "name": "orders",
+      "label": "Orders JSON",
+      "type": "file",
+      "required": true,
+      "accept": [".json"]
+    }
+  ]
+}
+```
+
+Choose or drop one file per field. Wait for the card to show **Uploaded**,
+then select **Submit**. You can cancel an upload in progress or choose a
+replacement. Removing an attachment from the card leaves any completed
+upload in the thread. Uploading alone never resumes the agent.
+
+The Gateway accepts UTF-8 JSON, CSV, Markdown and plain text, PDF, PNG,
+JPEG, DOCX and XLSX. Use `accept` to narrow that list. Both `json` and
+`.json` work. An invalid filter turns only that field into a text field.
+The thread's upload limits apply across the submitted fields. The agent receives ordinary
+thread attachments and their stored filenames, so it can distinguish
+`orders_1.json` from an earlier `orders.json`.
+
+Regular Web chat supports file requests when you have thread write access.
+Managed workers and messaging channels ask for a description instead.
+If the required files exceed `uploads.max_files` (10 by default), the form
+also asks for text. You can ask the agent to request files in smaller groups.
+
+If the worker fails to start, you can retry the open card or replace the
+upload first. Once processing starts, the card accepts only the original
+answer. Ask for a fresh card to submit a different file.
+After the agent responds, **Regenerate** reuses the original files. If a file
+has changed or is no longer available, ask for a new card and upload it again.
+
 ## Read-only knowledge sources
 
 Three retrieval tools can be configured independently in `tools[]`: document
@@ -214,6 +259,28 @@ separately when needed.
 Skills are what make DeerFlow do *almost anything*.
 
 A standard Agent Skill is a structured capability module — a Markdown file that defines a workflow, best practices, and references to supporting resources. DeerFlow ships with built-in skills for research, report generation, slide creation, web pages, image and video generation, and more. But the real power is extensibility: add your own skills, replace the built-in ones, or combine them into compound workflows.
+
+**Deep-research evidence mapping.** For substantial research reports with
+important numerical, disputed or multi-source claims, or when you need traceable
+evidence, ask the built-in deep-research Skill to
+map each key claim to the evidence. For example, attach your weekly reports and
+ask for exact supporting passages and their locations, contradictory evidence,
+and remaining gaps. The optional [claim-to-evidence workflow](../../skills/public/deep-research/references/claim-evidence.md)
+separates observations, calculations and inferences. If the supplied documents
+suffice, no web search is needed. Ordinary short answers do not need an evidence
+table, extra tool calls or an extra review round.
+
+The Skill's optional offline percentage-change helper checks signed changes from
+a positive baseline against the supplied values. For example, a decrease from
+10 to 8 minutes is -20%, so a claim of -40% returns `mismatch` and -20% returns
+`match`. Both input units must match (normalize compatible units first). Missing
+inputs, a zero or negative baseline, or incompatible units return `not_checkable`.
+A `match` means only that the arithmetic agrees at the reported precision; it is
+not proof that the inputs were copied accurately, the source is authentic or the
+claim is supported. Malformed command-line arguments also return `not_checkable`
+JSON with a diagnostic on stderr and exit code 2. For repository-only prompts
+and grading instructions, see the [evaluation walkthrough](../../skills/public/deep-research/evals/acceptance.md).
+The runnable CLI examples are in the claim-to-evidence workflow above.
 
 For BytePlus Agent Plan, the [video-generation skill](../../skills/public/video-generation/SKILL.md)
 accepts `BYTEPLUS_AGENTPLAN_API_KEY` (auto-selected when neither Gemini nor
@@ -618,7 +685,7 @@ Invalid YAML dates or timestamps in frontmatter produce a `structure.invalid-fro
 
 Public-skill CI waivers are exact, expiring exceptions in `.github/skill-review-waivers.v1.json`. Because only the trusted base manifest can suppress a finding, a file-changing pull request can be preauthorized safely by first merging a manifest-only change that lists the reviewed future full-file SHA-256 in `preapproved_file_sha256s`; the file change can then land in a later pull request.
 
-Tools follow the same philosophy. DeerFlow comes with a core toolset — web search, web fetch, rendered web capture, file operations, bash execution — and supports custom tools via MCP servers and Python functions. The bundled DDG, Brave, Tavily, SearXNG, and Serper search providers accept an optional `time_range` of `day`, `week`, `month`, or `year`; omitting it preserves existing search behavior. For DDG recency searches, DeerFlow excludes DDGS backends that ignore time limits. Swap anything. Add anything.
+Tools follow the same philosophy. DeerFlow comes with a core toolset — web search, web fetch, rendered web capture, file operations, bash execution — and supports custom tools via MCP servers and Python functions. The bundled DDG, Brave, Tavily, SearXNG, Serper, and You.com search providers accept an optional `time_range` of `day`, `week`, `month`, or `year`; omitting it preserves existing search behavior. For DDG recency searches, DeerFlow excludes DDGS backends that ignore time limits. Swap anything. Add anything.
 
 For DDG web search and DDG image search, `max_results` in `config.yaml` can be a positive integer or an environment-variable reference such as `max_results: $DDG_MAX_RESULTS` with `DDG_MAX_RESULTS=5`. The configured value takes precedence over the tool call's `max_results` argument. Invalid values (for example, `abc`, an empty string, or `3.5`), zero, and negative counts produce a warning and fall back to the default of 5 results. DDG, Brave, and Serper image search share one result-URL screen that omits non-HTTP(S), localhost, cloud-metadata hostnames, and non-public address literals, including multicast and IPv6 spellings embedding private IPv4 addresses. The screen does not resolve DNS; downloaders must validate the resolved address when connecting. A result with neither a safe full image URL nor a safe thumbnail is omitted.
 

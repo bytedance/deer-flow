@@ -65,11 +65,13 @@ lookup cost one generation instead of the run. REST
 reads (`GET /threads/{id}/state`, `POST /threads/{id}/history`) stamp through
 `events/message_seq.py::stamp_messages_with_seq`, the request-scoped
 counterpart: everything a checkpoint still holds is already persisted, so one
-batched lookup resolves the whole list. The db store prefilters candidate rows
-in SQL (a LIKE clause per wanted raw id, wildcards escaped; an id `json.dumps`
-would escape falls the set back to the full scan) so a wanted identity absent
-from the feed — a message still streaming — does not force a full
-fetch-and-decode of every message row's tool outputs on long threads.
+batched lookup resolves the whole list. The database store filters candidates
+in SQL so a missing id does not force the client to fetch every tool output.
+Small lookups and PostgreSQL use one escaped `LIKE` per id. For large lookups
+SQLite reads a single bound array with `json_each` to stay within its expression
+depth limit. The array includes both `X` and `X__user` so the same human turn
+matches either spelling. Ids that require JSON escaping still trigger a full
+scan. Python checks the exact message identity and keeps the earliest seq.
 `deerflow_seq` is server-owned display metadata: the gateway strips it from
 client input, because a welded-in seq goes stale when a fork re-seeds the feed
 (#4380).

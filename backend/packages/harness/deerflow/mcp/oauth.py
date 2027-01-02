@@ -6,14 +6,19 @@ import asyncio
 import logging
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Collection
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from weakref import WeakValueDictionary
+
+from deerflow_extension_api import canonical_hash
 
 from deerflow.config.extensions_config import ExtensionsConfig, McpOAuthConfig
 from deerflow.mcp import oauth_store
+from deerflow.mcp.config_normalization import normalize_mcp_server_config
 from deerflow.mcp.headers import apply_header_overrides, header_spellings, illegal_header_value_reason
 from deerflow.mcp.oauth_store import (
     McpOAuthTokenKey,
@@ -99,6 +104,34 @@ class _OAuthState:
     # adopted or refreshed with.
     unsaved_base_version: int | None = None
     unsaved_retry_at: float = 0.0
+
+
+class DiscoveryOAuthStates:
+    """Keep recent rotations across discovery retries for one session pool."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._live: WeakValueDictionary[tuple[McpOAuthTokenKey, str], _OAuthState] = WeakValueDictionary()
+        self._recent: OrderedDict[tuple[McpOAuthTokenKey, str], _OAuthState] = OrderedDict()
+
+    def bind(self, manager: OAuthTokenManager, config: ExtensionsConfig, names: Collection[str]) -> None:
+        if manager._token_store is not None or get_mcp_oauth_token_store() is not None:
+            return
+        for name in names:
+            state = manager._states.get(name)
+            if state is None or state.store_key is None:
+                continue
+            server = config.mcp_servers[name]
+            if state.store_key.scope == "deployment" and server.task_toolsets:
+                continue  # The frozen task runtime already owns this state.
+            key = state.store_key, canonical_hash(normalize_mcp_server_config(server, task_runtime=True))
+            with self._lock:
+                # Eviction must not split the refresh lock of a still-live tool or discovery.
+                shared = self._live.setdefault(key, state)
+                manager._states[name] = self._recent[key] = shared
+                self._recent.move_to_end(key)
+                if len(self._recent) > 128:
+                    self._recent.popitem(last=False)
 
 
 class OAuthTokenManager:
@@ -197,6 +230,10 @@ class OAuthTokenManager:
                         fresh = await self._refresh_shared(state, store, server_name)
                     except McpOAuthTokenKeyUnavailable:
                         logger.warning("Keeping OAuth tokens for MCP server '%s' in this process only: the credentials key cannot be loaded", server_name)
+                if fresh is None and oauth.grant_type == "refresh_token":
+                    caller = asyncio.current_task()
+                    initial_cancels = caller.cancelling() if caller is not None else 0
+                    return await await_drained(self._rotate_in_memory(state, server_name, caller, initial_cancels))
                 if fresh is None:
                     fresh = await self._fetch_token(oauth)
                     logger.info(f"Refreshed OAuth access token for MCP server: {server_name}")
@@ -212,6 +249,34 @@ class OAuthTokenManager:
             # Wake every loop even when this caller fails or is cancelled. They
             # recheck the cache and may elect a new owner. Notify outside the lock.
             refresh_done.set_result(None)
+
+    async def _rotate_in_memory(self, state: _OAuthState, server_name: str, caller: asyncio.Task[Any] | None, initial_cancels: int) -> str:
+        # Skip a rotation cancelled while queued. Once started, publish it before waking waiters.
+        if caller is not None and caller.cancelling() > initial_cancels:
+            raise asyncio.CancelledError
+        async with asyncio.timeout(oauth_store.REFRESH_MAX_SECONDS):
+            fresh = await self._fetch_token(state.config)
+        with state.lock:
+            state.token = fresh
+        logger.info("Refreshed OAuth access token for MCP server: %s", server_name)
+        return self._authorization_value(fresh, server_name)
+
+    async def _claim_refresh(self, store: McpOAuthTokenStore, key: McpOAuthTokenKey, fingerprint: str, version: int | None) -> str | None:
+        # Cancellation cannot stop a running SQL worker. Retain its result
+        # so we can release a late claim without starting a token exchange.
+        owner: str | None = None
+
+        async def claim() -> None:
+            nonlocal owner
+            owner = await asyncio.to_thread(store.claim, key, fingerprint=fingerprint, expected_version=version)
+
+        try:
+            await await_drained(claim())
+        except asyncio.CancelledError:
+            if owner is not None:
+                await await_drained(asyncio.to_thread(self._release_quietly, store, key, owner))
+            raise
+        return owner
 
     async def _refresh_shared(self, state: _OAuthState, store: McpOAuthTokenStore, server_name: str) -> _OAuthToken:
         """Adopt a peer's token from the shared row, or refresh once for every process.
@@ -239,7 +304,7 @@ class OAuthTokenManager:
             if state.unsaved_base_version is not None:
                 # The row still holds the refresh token this process consumed;
                 # store the live one first, then continue from the row.
-                if await self._store_unsaved_rotation(state, store, version):
+                if await await_drained(self._store_unsaved_rotation(state, store, version)):
                     continue
             else:
                 if stored is not None:
@@ -250,7 +315,7 @@ class OAuthTokenManager:
                         token = _OAuthToken(access_token=stored.access_token, token_type=stored.token_type or oauth.default_token_type, expires_at=stored.expires_at)
                         if not self._is_expiring(token, oauth):
                             return token
-                lease_owner = await asyncio.to_thread(store.claim, key, fingerprint=fingerprint, expected_version=version)
+                lease_owner = await self._claim_refresh(store, key, fingerprint, version)
                 if lease_owner is not None:
                     break
             if time.monotonic() >= deadline:
@@ -370,7 +435,7 @@ class OAuthTokenManager:
             if version != state.unsaved_base_version:
                 state.unsaved_base_version = None
                 return
-            await self._store_unsaved_rotation(state, store, version)
+            await await_drained(self._store_unsaved_rotation(state, store, version))
         except McpOAuthTokenStoreUnavailable:
             pass  # Logged by the store.
 
@@ -555,10 +620,10 @@ async def get_initial_oauth_headers(
         return {}
 
     headers: dict[str, str] = {}
-    requested = set(server_names) if server_names is not None else None
-    for server_name in token_manager.oauth_server_names():
-        if requested is not None and server_name not in requested:
-            continue
+    # Discovery requests one server at a time. The manager already looks up
+    # names in its state map and returns None for servers without OAuth.
+    names = token_manager.oauth_server_names() if server_names is None else dict.fromkeys(server_names)
+    for server_name in names:
         try:
             value = await token_manager.get_authorization_header(server_name)
         except Exception:
