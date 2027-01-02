@@ -124,6 +124,8 @@ _BOOTSTRAP_OK_MARKER = "DEERFLOW_VEFAAS_BOOTSTRAP_OK"
 _BOOTSTRAP_COMMAND = "set +e; ( mkdir -p -- /mnt/user-data/workspace /mnt/user-data/uploads /mnt/user-data/outputs && printf 'DEERFLOW_VEFAAS_%s\\n' 'BOOTSTRAP_OK' )"
 _SYNC_LIST_BEGIN_MARKER = "DEERFLOW_VEFAAS_SYNC_LIST_BEGIN"
 _SYNC_LIST_OK_MARKER = "DEERFLOW_VEFAAS_SYNC_LIST_OK"
+_SYNC_MODES_BEGIN_MARKER = "DEERFLOW_VEFAAS_SYNC_MODES_BEGIN"
+_SYNC_MODES_OK_MARKER = "DEERFLOW_VEFAAS_SYNC_MODES_OK"
 _INIT_MARKER_PATH = "/tmp/.deerflow-vefaas-initialized"
 _ADOPT_INIT_WAIT_SECONDS = 10.0
 _ADOPT_INIT_POLL_INTERVAL_SECONDS = 0.2
@@ -220,6 +222,7 @@ class _TrackedVeFaaSSandbox:
     sandbox: AioSandbox
     thread_id: str | None
     user_id: str | None
+    workspace_restore_complete: bool = True
 
 
 @dataclass(frozen=True)
@@ -364,6 +367,7 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
         self._thread_sandboxes: dict[tuple[str, str], str] = {}
         self._warm_pool: dict[str, tuple[_TrackedVeFaaSSandbox, float]] = {}
         self._quarantined_remote_ids: dict[str, set[str]] = {}
+        self._unsynced_remote_ids: dict[str, set[str]] = {}
         self._quarantined_scopes: set[str] = set()
         self._pending_sync_releases: dict[str, _TrackedVeFaaSSandbox] = {}
         self._pending_destroys: dict[str, _TrackedVeFaaSSandbox] = {}
@@ -845,7 +849,7 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
 
     def _has_local_owned_generation_locked(self, sandbox_id: str) -> bool:
         """Return True if this worker still tracks a live or pending generation for ``sandbox_id``."""
-        if sandbox_id in self._sandboxes or sandbox_id in self._warm_pool or sandbox_id in self._pending_sync_releases:
+        if sandbox_id in self._sandboxes or sandbox_id in self._warm_pool or sandbox_id in self._pending_sync_releases or sandbox_id in self._quarantined_scopes:
             return True
         if any(entry.sandbox_id == sandbox_id for entry in self._pending_destroys.values()):
             return True
@@ -1011,10 +1015,19 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
     def _renew_leases_once(self) -> None:
         with self._lock:
             is_req = self._config["lifecycle"] == "request"
-            tracked_ids = sorted(set(self._sandboxes) | set(self._warm_pool) | set(self._pending_sync_releases) | {entry.sandbox_id for rid, entry in self._pending_destroys.items() if is_req or rid in self._snapshotting_remote_ids})
+            quarantined_scopes = sorted(self._quarantined_scopes)
+            quarantined_scope_set = set(quarantined_scopes)
+            tracked_ids = sorted(
+                (set(self._sandboxes) | set(self._warm_pool) | set(self._pending_sync_releases) | {entry.sandbox_id for rid, entry in self._pending_destroys.items() if is_req or rid in self._snapshotting_remote_ids}) - quarantined_scope_set
+            )
             fenced_remotes = sorted(self._remote_snapshot_fences)
         for remote_id in fenced_remotes:
             self._refresh_snapshot_fence(remote_id)
+        for scope in quarantined_scopes:
+            try:
+                self._ownership.claim(scope, for_destroy=True)
+            except OwnershipBackendError as exc:
+                logger.warning("Failed to renew uncertain-create fence lease for veFaaS scope %s: %s", scope, exc)
         for sandbox_id in tracked_ids:
             with self._lock:
                 if sandbox_id in self._local_teardown or sandbox_id in self._acquire_inflight:
@@ -1472,18 +1485,30 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
         sandbox_id: str,
         thread_id: str | None,
         user_id: str | None,
-    ) -> None:
-        """Create workspace directories, restore host thread files/skills, and write init marker."""
+        replace_workspace: bool = False,
+    ) -> bool:
+        """Create workspace directories, restore host thread files/skills, and write init marker.
+
+        Returns ``True`` only when 100% of host ``workspace/`` entries were packed and restored
+        without truncation, skip, or error (or when host workspace restoration does not apply).
+        """
         bootstrap_output = sandbox.execute_command(_BOOTSTRAP_COMMAND)
         if not any(line.strip() == _BOOTSTRAP_OK_MARKER for line in bootstrap_output.splitlines()):
             raise RuntimeError(f"veFaaS sandbox bootstrap failed for {sandbox_id}: {bootstrap_output[:200]}")
 
+        workspace_restore_complete = True
         if thread_id is not None and user_id:
             if not self._uses_tos_for_user_data():
-                self._restore_thread_files(sandbox, thread_id=thread_id, user_id=user_id)
+                if replace_workspace:
+                    workspace_restore_complete = self._replace_thread_workspace(sandbox, thread_id=thread_id, user_id=user_id)
+                    self._restore_thread_uploads(sandbox, thread_id=thread_id, user_id=user_id)
+                    self._restore_thread_outputs(sandbox, thread_id=thread_id, user_id=user_id)
+                else:
+                    workspace_restore_complete = self._restore_thread_files(sandbox, thread_id=thread_id, user_id=user_id)
             self._upload_shared_skills(sandbox, thread_id=thread_id, user_id=user_id)
 
         self._write_init_marker(sandbox, sandbox_id)
+        return workspace_restore_complete
 
     def _release_ownership_best_effort(self, sandbox_id: str, *, context: str) -> None:
         try:
@@ -1506,6 +1531,7 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
         sandbox = self._build_aio_sandbox(sandbox_id, remote_id)
         adopt_deadline = time.monotonic() + min(self._config["ready_timeout"], _ADOPT_INIT_WAIT_SECONDS)
         adopted = False
+        workspace_restore_complete = True
         while True:
             with self._remote_init_lock(remote_id):
                 try:
@@ -1559,7 +1585,7 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
                     if init_state == "missing":
                         logger.info("Completing DeerFlow initialization before adopting veFaaS sandbox %s (remote=%s)", sandbox_id, remote_id)
                         try:
-                            self._initialize_remote_sandbox(
+                            workspace_restore_complete = self._initialize_remote_sandbox(
                                 sandbox,
                                 sandbox_id=sandbox_id,
                                 thread_id=thread_id,
@@ -1600,6 +1626,7 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
             sandbox=sandbox,
             thread_id=thread_id,
             user_id=user_id,
+            workspace_restore_complete=workspace_restore_complete,
         )
 
     def _wait_for_transition_settled(self, function_id: str, remote_sandbox_id: str, *, deadline: float) -> VeFaaSSandboxRecord | None:
@@ -2062,23 +2089,28 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
             if not ready:
                 raise TimeoutError(f"veFaaS sandbox {remote_sandbox_id} did not become HTTP-ready within {self._config['ready_timeout']}s")
 
+            workspace_restore_complete = True
             with self._remote_init_lock(remote_sandbox_id):
                 sandbox = self._build_aio_sandbox(sandbox_id, remote_sandbox_id)
                 init_state = self._probe_init_marker(sandbox, sandbox_id)
                 if init_state == "invalid":
                     raise RuntimeError(f"Refused to hand out veFaaS sandbox {sandbox_id}: invalid initialization marker")
                 if init_state == "missing":
-                    self._initialize_remote_sandbox(
+                    workspace_restore_complete = self._initialize_remote_sandbox(
                         sandbox,
                         sandbox_id=sandbox_id,
                         thread_id=thread_id,
                         user_id=user_id,
+                        replace_workspace=is_request_lifecycle and booted_from_snapshot,
                     )
                 elif booted_from_snapshot and thread_id is not None and user_id:
                     # A restored disk/full snapshot may preserve /tmp/.deerflow-vefaas-initialized.
-                    # Keep the snapshot's workspace/outputs intact while syncing newer host uploads
-                    # and refreshing shared skills so post-snapshot host changes take effect.
+                    # In request lifecycle mode, host workspace/ is authoritative over the snapshot's
+                    # workspace/, so replace remote workspace/ unconditionally. In thread mode, keep
+                    # the snapshot's workspace/outputs intact while syncing newer host uploads.
                     if not self._uses_tos_for_user_data():
+                        if is_request_lifecycle:
+                            workspace_restore_complete = self._replace_thread_workspace(sandbox, thread_id=thread_id, user_id=user_id)
                         self._restore_thread_uploads(sandbox, thread_id=thread_id, user_id=user_id)
                     self._upload_shared_skills(sandbox, thread_id=thread_id, user_id=user_id)
 
@@ -2088,6 +2120,7 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
                 sandbox=sandbox,
                 thread_id=thread_id,
                 user_id=user_id,
+                workspace_restore_complete=workspace_restore_complete,
             )
         except Exception:
             if sandbox is not None:
@@ -2183,8 +2216,9 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
         if not isinstance(raw, Mapping) or raw.get("version") != _QUARANTINE_STATE_VERSION:
             raise RuntimeError(f"Invalid veFaaS quarantine state format in {state_path}")
         raw_remotes = raw.get("remote_ids") or {}
+        raw_unsynced = raw.get("unsynced_remote_ids") or {}
         raw_scopes = raw.get("scopes") or []
-        if not isinstance(raw_remotes, Mapping) or not isinstance(raw_scopes, list):
+        if not isinstance(raw_remotes, Mapping) or not isinstance(raw_unsynced, Mapping) or not isinstance(raw_scopes, list):
             raise RuntimeError(f"Invalid veFaaS quarantine state entries in {state_path}")
         loaded_remotes: dict[str, set[str]] = {}
         for sid, rids in raw_remotes.items():
@@ -2192,10 +2226,18 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
                 raise RuntimeError(f"Invalid veFaaS quarantine remote_ids entry in {state_path}")
             if rids:
                 loaded_remotes[sid] = set(rids)
+        loaded_unsynced: dict[str, set[str]] = {}
+        for sid, rids in raw_unsynced.items():
+            if not isinstance(sid, str) or not isinstance(rids, list) or not all(isinstance(r, str) and r for r in rids):
+                raise RuntimeError(f"Invalid veFaaS quarantine unsynced_remote_ids entry in {state_path}")
+            if rids:
+                loaded_unsynced[sid] = set(rids)
+                loaded_remotes.setdefault(sid, set()).update(rids)
         if not all(isinstance(sid, str) and sid for sid in raw_scopes):
             raise RuntimeError(f"Invalid veFaaS quarantine scopes entry in {state_path}")
         with self._lock:
             self._quarantined_remote_ids = loaded_remotes
+            self._unsynced_remote_ids = loaded_unsynced
             self._quarantined_scopes = set(raw_scopes)
 
     def _persist_quarantine_state(self) -> None:
@@ -2205,12 +2247,14 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
         with self._quarantine_file_lock:
             with self._lock:
                 remote_ids = {sid: sorted(rids) for sid, rids in sorted(self._quarantined_remote_ids.items()) if rids}
+                unsynced_remote_ids = {sid: sorted(rids) for sid, rids in sorted(self._unsynced_remote_ids.items()) if rids}
                 scopes = sorted(self._quarantined_scopes)
             state_path.parent.mkdir(parents=True, exist_ok=True)
             payload = json.dumps(
                 {
                     "version": _QUARANTINE_STATE_VERSION,
                     "remote_ids": remote_ids,
+                    "unsynced_remote_ids": unsynced_remote_ids,
                     "scopes": scopes,
                 },
                 sort_keys=True,
@@ -2238,19 +2282,28 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
     def _fence_unknown_create(self, sandbox_id: str) -> None:
         with self._lock:
             self._quarantined_scopes.add(sandbox_id)
+        try:
+            self._ownership.claim(sandbox_id, for_destroy=True)
+        except OwnershipBackendError as exc:
+            logger.warning("Failed to retain shared fence lease for uncertain create on %s: %s", sandbox_id, exc)
         logger.warning("Fencing veFaaS scope %s after CreateSandbox returned an unknown outcome", sandbox_id)
         self._persist_quarantine_state()
 
     def release_quarantine(self, sandbox_id: str, *, confirm_absent: bool = False) -> None:
         """Operator recovery helper to clear a scope fence after external absence proof.
 
-        Any tracked remote IDs are still verified via ``DescribeSandbox`` before
-        clearing so an active remote instance can never be unfenced early.
+        Any tracked remote IDs (including pending sync and persisted unsynced entries)
+        are verified via ``DescribeSandbox`` before clearing so an active remote
+        instance can never be unfenced early.
         """
         if not confirm_absent:
             raise ValueError("release_quarantine requires confirm_absent=True")
         with self._lock:
             quarantined_set = set(self._quarantined_remote_ids.get(sandbox_id, set()))
+            quarantined_set.update(self._unsynced_remote_ids.get(sandbox_id, set()))
+            pending_sync = self._pending_sync_releases.get(sandbox_id)
+            if pending_sync is not None:
+                quarantined_set.add(pending_sync.remote_sandbox_id)
             quarantined_set.update(rid for rid, entry in self._pending_destroys.items() if entry.sandbox_id == sandbox_id)
             quarantined_set.update(rid for rid, rb in self._pending_rollbacks.items() if rb.sandbox_id == sandbox_id)
             quarantined = sorted(quarantined_set)
@@ -2270,6 +2323,10 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
                 if dropped is not None:
                     detached_entries.append(dropped)
                 self._pending_rollbacks.pop(remote_id, None)
+            dropped_sync = self._pending_sync_releases.pop(sandbox_id, None)
+            if dropped_sync is not None:
+                detached_entries.append(dropped_sync)
+            self._unsynced_remote_ids.pop(sandbox_id, None)
             self._quarantined_remote_ids.pop(sandbox_id, None)
             self._quarantined_scopes.discard(sandbox_id)
             release_lease = not self._has_local_owned_generation_locked(sandbox_id)
@@ -2278,6 +2335,16 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
         if release_lease:
             self._release_ownership_best_effort(sandbox_id, context="release_quarantine")
         self._persist_quarantine_state()
+
+    def _confirm_absent_best_effort(self, function_id: str | None, remote_sandbox_id: str) -> bool:
+        """Return True only when ``DescribeSandbox`` authoritatively confirms absence."""
+        if not function_id:
+            return False
+        try:
+            return self._confirm_remote_absent(function_id, remote_sandbox_id)
+        except Exception as exc:
+            logger.warning("Failed to confirm absence for veFaaS remote %s: %s", remote_sandbox_id, self._redact(exc))
+            return False
 
     def _confirm_remote_absent(self, function_id: str, remote_sandbox_id: str) -> bool:
         """Confirm absence authoritatively via ``DescribeSandbox`` (API errors raise)."""
@@ -2743,23 +2810,51 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
                 tracked.sandbox.close()
         return not deferred_by_snapshot
 
+    def _clear_unsynced_remote_locked(self, sandbox_id: str, remote_id: str) -> bool:
+        bucket = self._unsynced_remote_ids.get(sandbox_id)
+        if bucket is None or remote_id not in bucket:
+            return False
+        bucket.discard(remote_id)
+        if not bucket:
+            self._unsynced_remote_ids.pop(sandbox_id, None)
+        return True
+
     def _drain_quarantine_for_scope(self, sandbox_id: str) -> None:
         with self._lock:
             pending_sync = self._pending_sync_releases.get(sandbox_id)
         if pending_sync is not None:
-            if not self._attempt_user_data_sync(pending_sync):
+            if self._attempt_user_data_sync(pending_sync):
+                with self._lock:
+                    if self._pending_sync_releases.get(sandbox_id) is pending_sync:
+                        self._pending_sync_releases.pop(sandbox_id, None)
+                        self._pending_destroys[pending_sync.remote_sandbox_id] = pending_sync
+                        self._clear_unsynced_remote_locked(sandbox_id, pending_sync.remote_sandbox_id)
+                self._persist_quarantine_state()
+            elif self._confirm_absent_best_effort(self._config.get("function_id"), pending_sync.remote_sandbox_id):
+                with self._lock:
+                    if self._pending_sync_releases.get(sandbox_id) is pending_sync:
+                        self._pending_sync_releases.pop(sandbox_id, None)
+                    self._clear_unsynced_remote_locked(sandbox_id, pending_sync.remote_sandbox_id)
+                    q_bucket = self._quarantined_remote_ids.get(sandbox_id)
+                    if q_bucket is not None:
+                        q_bucket.discard(pending_sync.remote_sandbox_id)
+                        if not q_bucket:
+                            self._quarantined_remote_ids.pop(sandbox_id, None)
+                    release_empty = not self._has_local_owned_generation_locked(sandbox_id) and not self._quarantined_remote_ids.get(sandbox_id)
+                pending_sync.sandbox.close()
+                self._persist_quarantine_state()
+                if release_empty:
+                    self._release_ownership_best_effort(sandbox_id, context="absent pending sync sandbox")
+            else:
                 raise VeFaaSWriterFencedError(
                     f"Cannot replace veFaaS sandbox {sandbox_id}: release synchronization for remote {pending_sync.remote_sandbox_id} has not completed",
                     sandbox_id=sandbox_id,
                     remote_ids=(pending_sync.remote_sandbox_id,),
                 )
-            with self._lock:
-                if self._pending_sync_releases.get(sandbox_id) is pending_sync:
-                    self._pending_sync_releases.pop(sandbox_id, None)
-                    self._pending_destroys[pending_sync.remote_sandbox_id] = pending_sync
 
         with self._lock:
             quarantined_set = set(self._quarantined_remote_ids.get(sandbox_id, set()))
+            quarantined_set.update(self._unsynced_remote_ids.get(sandbox_id, set()))
             quarantined_set.update(rid for rid, entry in self._pending_destroys.items() if entry.sandbox_id == sandbox_id)
             quarantined_set.update(rid for rid, rb in self._pending_rollbacks.items() if rb.sandbox_id == sandbox_id)
             quarantined = sorted(quarantined_set)
@@ -2785,10 +2880,6 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
             try:
                 records = client.list_sandboxes(function_id, metadata=expected_metadata)
             except Exception as exc:
-                with self._lock:
-                    release_empty = not self._has_local_owned_generation_locked(sandbox_id) and not self._quarantined_remote_ids.get(sandbox_id)
-                if release_empty:
-                    self._release_ownership_best_effort(sandbox_id, context="failed quarantine discovery")
                 raise VeFaaSWriterFencedError(
                     f"Cannot reconcile quarantined veFaaS scope {sandbox_id}: {self._redact(exc)}",
                     sandbox_id=sandbox_id,
@@ -2809,20 +2900,38 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
                     quarantined = sorted(bucket | set(quarantined))
                 self._persist_quarantine_state()
             elif not quarantined:
-                self._release_ownership_best_effort(sandbox_id, context="fenced unknown-create scope")
                 # Unknown-outcome CreateSandbox without a returned ID cannot be
-                # unlocked from a single empty ListSandboxes response.
+                # unlocked from a single empty ListSandboxes response. Keep the
+                # shared cross-worker claim held until reconciliation or release_quarantine().
                 raise VeFaaSWriterFencedError(
                     f"veFaaS scope {sandbox_id} is writer-fenced after an unknown-outcome CreateSandbox; confirm absence before calling release_quarantine()",
                     sandbox_id=sandbox_id,
                 )
 
         still_present: list[str] = []
+        unsynced_still_present: list[str] = []
         deferred_snapshot_fence = False
         for remote_id in quarantined:
             with self._lock:
                 pending_rollback = self._pending_rollbacks.get(remote_id)
                 pending_destroy = self._pending_destroys.get(remote_id)
+                is_unsynced = remote_id in self._unsynced_remote_ids.get(sandbox_id, set())
+            if is_unsynced:
+                # Never auto-kill an unsynced remote sandbox after reload/restart; only
+                # clear it automatically if DescribeSandbox confirms it is already absent.
+                if self._confirm_absent_best_effort(function_id, remote_id):
+                    with self._lock:
+                        self._clear_unsynced_remote_locked(sandbox_id, remote_id)
+                        bucket = self._quarantined_remote_ids.get(sandbox_id)
+                        if bucket is not None:
+                            bucket.discard(remote_id)
+                            if not bucket:
+                                self._quarantined_remote_ids.pop(sandbox_id, None)
+                    self._persist_quarantine_state()
+                else:
+                    still_present.append(remote_id)
+                    unsynced_still_present.append(remote_id)
+                continue
             if pending_rollback is not None:
                 if not self._cleanup_rollback(pending_rollback, reason="drain_quarantine", require_pending=True):
                     with self._lock:
@@ -2862,6 +2971,12 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
                     remote_ids=(remote_id,),
                 ) from exc
         if still_present:
+            if unsynced_still_present:
+                raise VeFaaSWriterFencedError(
+                    f"Unsynced veFaaS sandbox generation(s) remain preserved for {sandbox_id}: {', '.join(unsynced_still_present)}; confirm absence before calling release_quarantine()",
+                    sandbox_id=sandbox_id,
+                    remote_ids=tuple(still_present),
+                )
             if deferred_snapshot_fence:
                 self._restore_deferred_teardown_lease(sandbox_id, context="deferred snapshot teardown during quarantine drain")
             raise VeFaaSWriterFencedError(
@@ -2871,7 +2986,6 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
             )
         if scope_fenced:
             if not discovered_any:
-                self._release_ownership_best_effort(sandbox_id, context="fenced unknown-create scope")
                 raise VeFaaSWriterFencedError(
                     f"veFaaS scope {sandbox_id} remains writer-fenced after an unknown-outcome CreateSandbox; confirm absence before calling release_quarantine()",
                     sandbox_id=sandbox_id,
@@ -3117,6 +3231,8 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
             killed_remote_ids: list[str] = []
             still_present: list[str] = []
             teardown_reserved = False
+            release_on_exit = False
+            delete_succeeded = False
             with self._lock:
                 detached_active = self._sandboxes.pop(scope, None)
                 detached_warm = self._warm_pool.pop(scope, None)
@@ -3138,79 +3254,103 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
                     self._local_teardown[scope] = self._local_teardown.get(scope, 0) + 1
                     teardown_reserved = True
                     self._quarantined_remote_ids.setdefault(scope, set()).update(remote_ids)
+            heartbeat: dict[str, bool] = {"lost": False, "exited": True}
             try:
-                for entry in tracked_entries:
-                    entry.sandbox.close()
-                if remote_ids:
-                    self._persist_quarantine_state()
-                for remote_id in sorted(remote_ids):
+                with self._teardown_lease_heartbeat(scope) as hb:
+                    heartbeat = hb
                     try:
-                        client.kill_sandbox(function_id, remote_id)
-                        if self._confirm_remote_absent(function_id, remote_id):
-                            killed_remote_ids.append(remote_id)
-                            with self._lock:
-                                self._pending_destroys.pop(remote_id, None)
-                                self._pending_rollbacks.pop(remote_id, None)
-                                bucket = self._quarantined_remote_ids.get(scope)
-                                if bucket is not None:
-                                    bucket.discard(remote_id)
-                                    if not bucket:
-                                        self._quarantined_remote_ids.pop(scope, None)
+                        for entry in tracked_entries:
+                            entry.sandbox.close()
+                        if remote_ids:
                             self._persist_quarantine_state()
-                        else:
-                            still_present.append(remote_id)
-                    except Exception as exc:
-                        raise VeFaaSWriterFencedError(
-                            f"Failed to confirm veFaaS sandbox {remote_id} absent during delete of {scope}: {self._redact(exc)}",
-                            sandbox_id=scope,
-                            remote_ids=(remote_id,),
-                        ) from exc
-                if still_present:
-                    raise VeFaaSWriterFencedError(
-                        f"Cannot finish deleting veFaaS unit {scope}: remote generation(s) still active: {', '.join(still_present)}",
-                        sandbox_id=scope,
-                        remote_ids=tuple(still_present),
-                    )
-                if scope_fenced and discovered_non_terminal:
-                    with self._lock:
-                        self._quarantined_scopes.discard(scope)
-                    self._persist_quarantine_state()
+                        for remote_id in sorted(remote_ids):
+                            try:
+                                client.kill_sandbox(function_id, remote_id)
+                                if self._confirm_remote_absent(function_id, remote_id):
+                                    killed_remote_ids.append(remote_id)
+                                    with self._lock:
+                                        self._pending_destroys.pop(remote_id, None)
+                                        self._pending_rollbacks.pop(remote_id, None)
+                                        self._clear_unsynced_remote_locked(scope, remote_id)
+                                        bucket = self._quarantined_remote_ids.get(scope)
+                                        if bucket is not None:
+                                            bucket.discard(remote_id)
+                                            if not bucket:
+                                                self._quarantined_remote_ids.pop(scope, None)
+                                    self._persist_quarantine_state()
+                                else:
+                                    still_present.append(remote_id)
+                            except Exception as exc:
+                                raise VeFaaSWriterFencedError(
+                                    f"Failed to confirm veFaaS sandbox {remote_id} absent during delete of {scope}: {self._redact(exc)}",
+                                    sandbox_id=scope,
+                                    remote_ids=(remote_id,),
+                                ) from exc
+                        if still_present:
+                            raise VeFaaSWriterFencedError(
+                                f"Cannot finish deleting veFaaS unit {scope}: remote generation(s) still active: {', '.join(still_present)}",
+                                sandbox_id=scope,
+                                remote_ids=tuple(still_present),
+                            )
+                        if scope_fenced and discovered_non_terminal:
+                            with self._lock:
+                                self._quarantined_scopes.discard(scope)
+                            self._persist_quarantine_state()
+                    finally:
+                        if teardown_reserved:
+                            with self._lock:
+                                remaining_teardowns = self._local_teardown.get(scope, 1) - 1
+                                if remaining_teardowns <= 0:
+                                    self._local_teardown.pop(scope, None)
+                                else:
+                                    self._local_teardown[scope] = remaining_teardowns
+
+                    # Keep the destructive claim held across snapshot discovery,
+                    # snapshot deletion, and storage purge so no peer can mount the
+                    # same writable TOS prefix before purge finishes.
+                    release_on_exit = True
+                    snapshots = self._list_scoped_snapshots(function_id, scope)
+                    deleted_snapshot_ids: list[str] = []
+                    snapshot_errors: list[str] = []
+                    for snap in snapshots:
+                        try:
+                            client.delete_sandbox_snapshot(function_id, snap.id)
+                            deleted_snapshot_ids.append(snap.id)
+                        except Exception as exc:
+                            snapshot_errors.append(f"{snap.id}: {self._redact(exc)}")
+                    if snapshot_errors:
+                        raise RuntimeError(f"Failed to delete metadata-verified snapshots for veFaaS unit {scope}: {'; '.join(snapshot_errors)}")
+
+                    storage_prefix = self._storage_prefix_for_scope(scope)
+                    storage_purged = False
+                    if purge_storage is not None:
+                        if heartbeat["lost"] or not self._ownership.claim(scope, for_destroy=True):
+                            raise VeFaaSWriterFencedError(
+                                f"Cannot purge storage for veFaaS unit {scope}: lost destructive ownership claim",
+                                sandbox_id=scope,
+                            )
+                        purge_storage(storage_prefix)
+                        storage_purged = True
+
+                    delete_succeeded = True
+                    return {
+                        "sandbox_id": scope,
+                        "killed_remote_ids": killed_remote_ids,
+                        "deleted_snapshot_ids": deleted_snapshot_ids,
+                        "storage_prefix": storage_prefix,
+                        "storage_purged": storage_purged,
+                    }
             finally:
-                if teardown_reserved:
-                    with self._lock:
-                        remaining_teardowns = self._local_teardown.get(scope, 1) - 1
-                        if remaining_teardowns <= 0:
-                            self._local_teardown.pop(scope, None)
-                        else:
-                            self._local_teardown[scope] = remaining_teardowns
-
-            self._ownership.release(scope)
-
-            snapshots = self._list_scoped_snapshots(function_id, scope)
-            deleted_snapshot_ids: list[str] = []
-            snapshot_errors: list[str] = []
-            for snap in snapshots:
-                try:
-                    client.delete_sandbox_snapshot(function_id, snap.id)
-                    deleted_snapshot_ids.append(snap.id)
-                except Exception as exc:
-                    snapshot_errors.append(f"{snap.id}: {self._redact(exc)}")
-            if snapshot_errors:
-                raise RuntimeError(f"Failed to delete metadata-verified snapshots for veFaaS unit {scope}: {'; '.join(snapshot_errors)}")
-
-            storage_prefix = self._storage_prefix_for_scope(scope)
-            storage_purged = False
-            if purge_storage is not None:
-                purge_storage(storage_prefix)
-                storage_purged = True
-
-            return {
-                "sandbox_id": scope,
-                "killed_remote_ids": killed_remote_ids,
-                "deleted_snapshot_ids": deleted_snapshot_ids,
-                "storage_prefix": storage_prefix,
-                "storage_purged": storage_purged,
-            }
+                # Release only after _teardown_lease_heartbeat has stopped its thread so
+                # a late heartbeat beat cannot re-claim the scope after deletion finishes.
+                if release_on_exit and heartbeat["exited"] and not heartbeat["lost"]:
+                    if delete_succeeded:
+                        self._ownership.release(scope)
+                    else:
+                        with self._lock:
+                            keep_claim = self._has_local_owned_generation_locked(scope)
+                        if not keep_claim:
+                            self._release_ownership_best_effort(scope, context="delete_scoped_unit exit")
 
     def delete_thread_storage(self, thread_id: str, *, user_id: str | None) -> None:
         """Verifiably kill remote sandboxes and delete metadata-verified snapshots for a thread."""
@@ -3230,6 +3370,7 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
 
     @staticmethod
     def _add_tree_to_tar(archive: tarfile.TarFile, source: Path, arc_prefix: str, budget: _UploadBudget) -> bool:
+        complete = True
         for dirpath, dirnames, filenames in os.walk(source, followlinks=False):
             dirnames.sort()
             filenames.sort()
@@ -3251,17 +3392,25 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
                 try:
                     st = file_path.stat()
                 except OSError:
+                    logger.warning("Skipping unreadable file %r while packing veFaaS %s", file_path, arc_prefix)
+                    complete = False
                     continue
                 if not stat.S_ISREG(st.st_mode):
+                    complete = False
                     continue
                 if not budget.admit(st.st_size):
                     return False
                 rel_file = (rel_dir / fname).as_posix() if rel_dir != Path(".") else fname
                 arcname = f"{arc_prefix}/{rel_file}"
-                archive.add(file_path, arcname=arcname, recursive=False)
-        return True
+                try:
+                    archive.add(file_path, arcname=arcname, recursive=False)
+                except OSError:
+                    logger.warning("Skipping unreadable file %r while adding to veFaaS %s archive", file_path, arc_prefix)
+                    complete = False
+                    continue
+        return complete
 
-    def _upload_trees(
+    def _upload_trees_detailed(
         self,
         sandbox: AioSandbox,
         sources: list[tuple[Path, str]],
@@ -3269,25 +3418,31 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
         dest_root: str,
         replace: tuple[str, ...] = (),
         read_only: bool = False,
-    ) -> bool:
+    ) -> tuple[bool, dict[str, bool]]:
         budget = _UploadBudget(max_files=_MAX_UPLOAD_FILES, max_bytes=_MAX_UPLOAD_BYTES)
         complete = True
+        per_source: dict[str, bool] = {}
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
             for source, arc_prefix in sources:
                 for part in (source, *source.parents):
                     if part.is_symlink():
                         raise ValueError(f"Refusing symlinked upload root for {arc_prefix}")
-                if not source.is_dir():
+                if not complete:
+                    per_source[arc_prefix] = False
                     continue
-                if not self._add_tree_to_tar(archive, source, arc_prefix, budget):
+                if not source.is_dir():
+                    per_source[arc_prefix] = True
+                    continue
+                src_ok = self._add_tree_to_tar(archive, source, arc_prefix, budget)
+                per_source[arc_prefix] = src_ok
+                if not src_ok:
                     complete = False
-                    break
 
         if not complete and replace:
-            return False
+            return False, per_source
         if budget.files == 0 and not replace:
-            return complete
+            return complete, per_source
 
         token = uuid.uuid4().hex
         remote_tar = f"/tmp/deerflow-vefaas-{token}.tar.gz"
@@ -3297,6 +3452,7 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
         quoted_tar = shlex.quote(remote_tar)
         # Always run in a subshell with ``set +e`` outside so ``set -e``, ``trap EXIT``,
         # and ``exit`` never poison AioSandbox's persistent PTY shell session.
+        # Pass ``-p`` to preserve POSIX executable bits regardless of container umask.
         if replace:
             staging_dir = f"{dest_root}/.vefaas-stage-{token}"
             quoted_stage = shlex.quote(staging_dir)
@@ -3311,7 +3467,7 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
                 f"set +e; ( set -e; trap 'rm -rf -- {quoted_tar} {quoted_stage}' EXIT; "
                 f"if [ -L {quoted_root} ]; then echo 'Refusing symlinked destination' >&2; exit 2; fi; "
                 f"mkdir -p -- {quoted_root} {quoted_stage} {stage_dirs}; "
-                f"tar -xzf {quoted_tar} -C {quoted_stage} --no-same-owner; "
+                f"tar -xzpf {quoted_tar} -C {quoted_stage} --no-same-owner; "
                 f"{swap_steps} echo UPLOAD_OK )"
             )
         else:
@@ -3322,26 +3478,82 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
                 f"if [ -L {quoted_root} ]; then echo 'Refusing symlinked destination' >&2; exit 2; fi; "
                 f"mkdir -p -- {quoted_root}; "
                 f"{unlock_root}"
-                f"tar -xzf {quoted_tar} -C {quoted_root} --no-same-owner; "
+                f"tar -xzpf {quoted_tar} -C {quoted_root} --no-same-owner; "
                 f"{lock_root}echo UPLOAD_OK )"
             )
         output = sandbox.execute_command(script)
         if "UPLOAD_OK" not in output:
             raise RuntimeError(f"veFaaS upload into {dest_root} failed: {output[:200]}")
+        return complete, per_source
+
+    def _upload_trees(
+        self,
+        sandbox: AioSandbox,
+        sources: list[tuple[Path, str]],
+        *,
+        dest_root: str,
+        replace: tuple[str, ...] = (),
+        read_only: bool = False,
+    ) -> bool:
+        complete, _ = self._upload_trees_detailed(
+            sandbox,
+            sources,
+            dest_root=dest_root,
+            replace=replace,
+            read_only=read_only,
+        )
         return complete
 
-    def _restore_thread_files(self, sandbox: AioSandbox, *, thread_id: str, user_id: str) -> None:
+    def _restore_thread_files(self, sandbox: AioSandbox, *, thread_id: str, user_id: str) -> bool:
         from deerflow.config.paths import get_paths
 
         paths = get_paths()
+        # Pack workspace/ BEFORE uploads/ so large uploads cannot starve workspace restoration.
         sources = [
-            (paths.sandbox_uploads_dir(thread_id, user_id=user_id), "uploads"),
             (paths.sandbox_work_dir(thread_id, user_id=user_id), "workspace"),
+            (paths.sandbox_uploads_dir(thread_id, user_id=user_id), "uploads"),
             (paths.sandbox_outputs_dir(thread_id, user_id=user_id), "outputs"),
         ]
-        if not self._upload_trees(sandbox, sources, dest_root=USER_DATA_ROOT):
+        complete, per_source = self._upload_trees_detailed(sandbox, sources, dest_root=USER_DATA_ROOT)
+        if not complete:
             logger.warning(
                 "Thread files for veFaaS sandbox %s exceed %d files or %d bytes; remaining files were skipped",
+                sandbox.id,
+                _MAX_UPLOAD_FILES,
+                _MAX_UPLOAD_BYTES,
+            )
+        return per_source.get("workspace", False)
+
+    def _replace_thread_workspace(self, sandbox: AioSandbox, *, thread_id: str, user_id: str) -> bool:
+        """Replace remote workspace/ with the authoritative host workspace/."""
+        from deerflow.config.paths import get_paths
+
+        paths = get_paths()
+        sources = [(paths.sandbox_work_dir(thread_id, user_id=user_id), "workspace")]
+        complete, per_source = self._upload_trees_detailed(
+            sandbox,
+            sources,
+            dest_root=USER_DATA_ROOT,
+            replace=("workspace",),
+        )
+        if not complete:
+            logger.warning(
+                "Host workspace for veFaaS sandbox %s could not be fully restored (exceeded %d files, %d bytes, or skipped entries); keeping remote workspace intact",
+                sandbox.id,
+                _MAX_UPLOAD_FILES,
+                _MAX_UPLOAD_BYTES,
+            )
+        return complete and per_source.get("workspace", False)
+
+    def _restore_thread_outputs(self, sandbox: AioSandbox, *, thread_id: str, user_id: str) -> None:
+        """Sync host outputs into a sandbox without overwriting workspace."""
+        from deerflow.config.paths import get_paths
+
+        paths = get_paths()
+        sources = [(paths.sandbox_outputs_dir(thread_id, user_id=user_id), "outputs")]
+        if not self._upload_trees(sandbox, sources, dest_root=USER_DATA_ROOT):
+            logger.warning(
+                "Thread outputs for veFaaS sandbox %s exceed %d files or %d bytes; remaining files were skipped",
                 sandbox.id,
                 _MAX_UPLOAD_FILES,
                 _MAX_UPLOAD_BYTES,
@@ -3749,7 +3961,12 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
             outputs_ok = self._sync_outputs_to_host(tracked.sandbox, thread_id=tracked.thread_id, user_id=tracked.user_id)
             workspace_ok = True
             if self._config["sync_workspace_on_release"]:
-                workspace_ok = self._sync_workspace_to_host(tracked.sandbox, thread_id=tracked.thread_id, user_id=tracked.user_id)
+                workspace_ok = self._sync_workspace_to_host(
+                    tracked.sandbox,
+                    thread_id=tracked.thread_id,
+                    user_id=tracked.user_id,
+                    prune_deleted=tracked.workspace_restore_complete,
+                )
             return outputs_ok and workspace_ok
         except Exception:
             logger.warning("Failed to synchronize veFaaS user data for %s", tracked.sandbox_id, exc_info=True)
@@ -3769,16 +3986,50 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
             return
         is_request_lifecycle = self._config["lifecycle"] == "request"
         needs_recycle = self._is_sandbox_dirty(tracked.sandbox)
+        has_host_user_data = not self._uses_tos_for_user_data() and bool(tracked.thread_id and tracked.user_id)
         sync_complete = True
-        if not needs_recycle and not self._uses_tos_for_user_data() and tracked.thread_id and tracked.user_id:
-            if not is_request_lifecycle:
-                with self._lock:
-                    if self._shutdown_called or self._sandboxes.get(sandbox_id) is not tracked:
-                        return
-            sync_complete = self._attempt_user_data_sync(tracked)
-            needs_recycle = self._is_sandbox_dirty(tracked.sandbox)
+        if has_host_user_data:
+            if needs_recycle:
+                # Never silently destroy an unsynced dirty sandbox in request mode.
+                if is_request_lifecycle:
+                    sync_complete = False
+            else:
+                if not is_request_lifecycle:
+                    with self._lock:
+                        if self._shutdown_called or self._sandboxes.get(sandbox_id) is not tracked:
+                            return
+                sync_complete = self._attempt_user_data_sync(tracked)
+                needs_recycle = self._is_sandbox_dirty(tracked.sandbox)
 
-        if is_request_lifecycle and not sync_complete and not needs_recycle:
+        if is_request_lifecycle and not sync_complete:
+            # If the remote sandbox is already absent/expired on veFaaS, drop the
+            # pending/unsynced entry so the scope is not permanently wedged.
+            if self._confirm_absent_best_effort(self._config.get("function_id"), tracked.remote_sandbox_id):
+                with self._lock:
+                    if not from_pending_sync and self._sandboxes.get(sandbox_id) is not tracked:
+                        return
+                    if from_pending_sync and self._pending_sync_releases.get(sandbox_id) is not tracked:
+                        return
+                    self._sandboxes.pop(sandbox_id, None)
+                    self._pending_sync_releases.pop(sandbox_id, None)
+                    for key in [k for k, v in self._thread_sandboxes.items() if v == sandbox_id]:
+                        self._thread_sandboxes.pop(key, None)
+                    self._clear_unsynced_remote_locked(sandbox_id, tracked.remote_sandbox_id)
+                    q_bucket = self._quarantined_remote_ids.get(sandbox_id)
+                    if q_bucket is not None:
+                        q_bucket.discard(tracked.remote_sandbox_id)
+                        if not q_bucket:
+                            self._quarantined_remote_ids.pop(sandbox_id, None)
+                    release_lease = not self._has_local_owned_generation_locked(sandbox_id)
+                tracked.sandbox.close()
+                if release_lease:
+                    self._release_ownership_best_effort(sandbox_id, context="absent unsynced sandbox on release")
+                try:
+                    self._persist_quarantine_state()
+                except OSError as exc:
+                    logger.warning("Could not persist veFaaS quarantine state after dropping absent unsynced sandbox %s: %s", sandbox_id, exc)
+                return
+
             with self._lock:
                 if not from_pending_sync and self._sandboxes.get(sandbox_id) is not tracked:
                     return
@@ -3789,6 +4040,7 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
                     self._thread_sandboxes.pop(key, None)
                 self._pending_sync_releases[sandbox_id] = tracked
                 self._quarantined_remote_ids.setdefault(sandbox_id, set()).add(tracked.remote_sandbox_id)
+                self._unsynced_remote_ids.setdefault(sandbox_id, set()).add(tracked.remote_sandbox_id)
             try:
                 self._persist_quarantine_state()
             except OSError as exc:
@@ -3799,6 +4051,7 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
                 remote_ids=(tracked.remote_sandbox_id,),
             )
 
+        cleared_unsynced = False
         with self._lock:
             if not from_pending_sync and self._sandboxes.get(sandbox_id) is not tracked:
                 return
@@ -3806,6 +4059,7 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
                 return
             self._sandboxes.pop(sandbox_id, None)
             self._pending_sync_releases.pop(sandbox_id, None)
+            cleared_unsynced = self._clear_unsynced_remote_locked(sandbox_id, tracked.remote_sandbox_id)
             for key in [k for k, v in self._thread_sandboxes.items() if v == sandbox_id]:
                 self._thread_sandboxes.pop(key, None)
             destroy_now = needs_recycle or is_request_lifecycle or self._shutdown_called or not self._accepting
@@ -3815,6 +4069,11 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
                 self._pending_destroys[tracked.remote_sandbox_id] = tracked
             else:
                 self._warm_pool[sandbox_id] = (tracked, time.monotonic())
+        if cleared_unsynced:
+            try:
+                self._persist_quarantine_state()
+            except OSError as exc:
+                logger.warning("Could not persist cleared veFaaS unsynced state for %s: %s", sandbox_id, exc)
         if destroy_now:
             if needs_recycle:
                 reason = "recycle_corrupted"
@@ -3942,6 +4201,55 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
             remote_paths.append(stripped)
         return True, remote_paths
 
+    def _fetch_remote_file_modes(self, sandbox: AioSandbox, *, remote_root: str) -> dict[str, int]:
+        """Fetch POSIX permission bits (masked to ``0o777``) for regular files under ``remote_root``."""
+        quoted_root = shlex.quote(remote_root)
+        script = (
+            "set +e; ( "
+            f"if [ -L {quoted_root} ] || [ ! -d {quoted_root} ]; then exit 2; fi; "
+            "printf 'DEERFLOW_VEFAAS_%s\\n' 'SYNC_MODES_BEGIN'; "
+            "if stat -c '%a %n' /dev/null >/dev/null 2>&1; then "
+            f"find {quoted_root} -type f -exec stat -c '%a %n' {{}} + 2>/dev/null || exit 3; "
+            "else "
+            f"find {quoted_root} -type f -exec stat -f '%Lp %N' {{}} + 2>/dev/null || exit 3; "
+            "fi; "
+            "printf '\\nDEERFLOW_VEFAAS_%s\\n' 'SYNC_MODES_OK' )"
+        )
+        try:
+            raw_output = sandbox.execute_command(script)
+        except Exception as exc:
+            logger.debug("Could not fetch remote file modes under %r: %s", remote_root, exc)
+            return {}
+        lines = raw_output.splitlines()
+        try:
+            begin_idx = next(i for i, line in enumerate(lines) if line.strip() == _SYNC_MODES_BEGIN_MARKER)
+        except StopIteration:
+            return {}
+        end_idx: int | None = None
+        for i in range(len(lines) - 1, begin_idx, -1):
+            if lines[i].strip() == _SYNC_MODES_OK_MARKER:
+                end_idx = i
+                break
+        if end_idx is None:
+            return {}
+        prefix = f"{remote_root}/"
+        modes: dict[str, int] = {}
+        for raw_line in lines[begin_idx + 1 : end_idx]:
+            line = raw_line.rstrip("\r\n")
+            if not line.strip():
+                continue
+            parts = line.split(" ", 1)
+            if len(parts) != 2:
+                continue
+            raw_mode, remote_path = parts
+            if not remote_path.startswith(prefix):
+                continue
+            try:
+                modes[remote_path] = int(raw_mode, 8) & 0o777
+            except ValueError:
+                continue
+        return modes
+
     def _sync_directory_to_host(
         self,
         sandbox: AioSandbox,
@@ -3959,6 +4267,8 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
         if not listing_ok:
             logger.warning("Incomplete or failed veFaaS %s listing under %r", label, remote_root)
             return False
+
+        remote_modes = self._fetch_remote_file_modes(sandbox, remote_root=remote_root) if remote_paths and remote_root == WORKSPACE_ROOT else {}
 
         # The preflight covers the whole listing, including records beyond the
         # transfer caps below: publishing the first of two aliases would expose
@@ -3984,6 +4294,8 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
                     with tempfile.NamedTemporaryFile(prefix=".vefaas-sync-", dir=target.parent, delete=False) as tmp:
                         staged = Path(tmp.name)
                         tmp.write(data)
+                    if remote_path in remote_modes:
+                        os.chmod(staged, remote_modes[remote_path])
                     if remote_root == OUTPUTS_ROOT:
                         self._output_destination(host_root, remote_path)
                     else:
@@ -4004,13 +4316,21 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
         if not remote_paths and not host_root.exists():
             return True
 
+        # Reject any unsafe/unmappable remote path BEFORE staging or pruning so
+        # original host files can never be deleted due to a skipped remote entry.
+        validated_parts: dict[str, tuple[str, ...]] = {}
+        for remote_path in remote_paths:
+            try:
+                validated_parts[remote_path] = self._tree_parts(remote_path, remote_root=remote_root)
+            except ValueError:
+                logger.warning("Refusing to prune veFaaS %s: rejected unsafe remote path %r", label, remote_path)
+                return False
+
         protected_keys: set[tuple[str, ...]] = set()
         for skipped_path in ambiguous_paths:
-            try:
-                skipped_parts = self._tree_parts(skipped_path, remote_root=remote_root)
+            skipped_parts = validated_parts.get(skipped_path)
+            if skipped_parts is not None:
                 protected_keys.add(tuple(self._output_name_key(p) for p in skipped_parts))
-            except ValueError:
-                continue
 
         try:
             host_root.parent.mkdir(parents=True, exist_ok=True)
@@ -4024,17 +4344,15 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
                     if remote_path in ambiguous_paths:
                         logger.warning("Skipping ambiguous veFaaS %s %r", label, remote_path)
                         continue
-                    try:
-                        parts = self._tree_parts(remote_path, remote_root=remote_root)
-                    except ValueError:
-                        logger.warning("Skipping unsafe veFaaS %s %r", label, remote_path)
-                        continue
+                    parts = validated_parts[remote_path]
                     try:
                         data = sandbox.download_file(remote_path, max_bytes=min(DEFAULT_DOWNLOAD_LIMIT, _MAX_SYNC_TOTAL_BYTES - total))
                         total += len(data)
                         stage_target = stage_root.joinpath(*PurePosixPath(*parts).parts)
                         stage_target.parent.mkdir(parents=True, exist_ok=True)
                         stage_target.write_bytes(data)
+                        if remote_path in remote_modes:
+                            os.chmod(stage_target, remote_modes[remote_path])
                         staged_files[parts] = stage_target
                     except Exception:
                         logger.warning("Could not synchronize veFaaS %s %r", label, remote_path, exc_info=True)
@@ -4094,11 +4412,18 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
         root = get_paths().sandbox_outputs_dir(thread_id, user_id=user_id)
         return self._sync_directory_to_host(sandbox, remote_root=OUTPUTS_ROOT, host_root=root, label="output", prune_deleted=False)
 
-    def _sync_workspace_to_host(self, sandbox: AioSandbox, *, thread_id: str, user_id: str) -> bool:
+    def _sync_workspace_to_host(
+        self,
+        sandbox: AioSandbox,
+        *,
+        thread_id: str,
+        user_id: str,
+        prune_deleted: bool = True,
+    ) -> bool:
         from deerflow.config.paths import get_paths
 
         root = get_paths().sandbox_work_dir(thread_id, user_id=user_id)
-        return self._sync_directory_to_host(sandbox, remote_root=WORKSPACE_ROOT, host_root=root, label="workspace", prune_deleted=True)
+        return self._sync_directory_to_host(sandbox, remote_root=WORKSPACE_ROOT, host_root=root, label="workspace", prune_deleted=prune_deleted)
 
     # ── Reset & Shutdown ─────────────────────────────────────────────────
 
@@ -4133,63 +4458,116 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
                     raise _VeFaaSShutdownIncompleteError(f"veFaaS shutdown incomplete: {len(self._mirroring_output_ids)} output mirror(s) and {len(self._snapshotting_remote_ids)} snapshot(s) active; retry shutdown")
                 pending_sync_items = list(self._pending_sync_releases.items())
 
+            failed_sync_items: list[tuple[str, str]] = []
             for sid, tracked in pending_sync_items:
-                if not self._attempt_user_data_sync(tracked, allow_during_shutdown=True):
-                    raise _VeFaaSShutdownIncompleteError(f"veFaaS shutdown incomplete: unsynchronized request sandbox {sid} (remote={tracked.remote_sandbox_id}) pending release; retry shutdown")
-                with self._lock:
-                    if self._pending_sync_releases.get(sid) is tracked:
-                        self._pending_sync_releases.pop(sid, None)
-                        self._pending_destroys[tracked.remote_sandbox_id] = tracked
+                try:
+                    synced = self._attempt_user_data_sync(tracked, allow_during_shutdown=True)
+                except Exception as exc:
+                    logger.warning("Unexpected error syncing veFaaS sandbox %s during shutdown: %s", sid, self._redact(exc))
+                    synced = False
+                if synced:
+                    with self._lock:
+                        if self._pending_sync_releases.get(sid) is tracked:
+                            self._pending_sync_releases.pop(sid, None)
+                            self._pending_destroys[tracked.remote_sandbox_id] = tracked
+                        cleared = self._clear_unsynced_remote_locked(sid, tracked.remote_sandbox_id)
+                    if cleared:
+                        try:
+                            self._persist_quarantine_state()
+                        except OSError as exc:
+                            logger.warning("Could not persist cleared veFaaS unsynced state for %s: %s", sid, exc)
+                elif self._confirm_absent_best_effort(self._config.get("function_id"), tracked.remote_sandbox_id):
+                    with self._lock:
+                        if self._pending_sync_releases.get(sid) is tracked:
+                            self._pending_sync_releases.pop(sid, None)
+                        self._clear_unsynced_remote_locked(sid, tracked.remote_sandbox_id)
+                        q_bucket = self._quarantined_remote_ids.get(sid)
+                        if q_bucket is not None:
+                            q_bucket.discard(tracked.remote_sandbox_id)
+                            if not q_bucket:
+                                self._quarantined_remote_ids.pop(sid, None)
+                        release_lease = not self._has_local_owned_generation_locked(sid)
+                    tracked.sandbox.close()
+                    if release_lease:
+                        self._release_ownership_best_effort(sid, context="absent pending sync sandbox on shutdown")
+                    try:
+                        self._persist_quarantine_state()
+                    except OSError as exc:
+                        logger.warning("Could not persist veFaaS quarantine state on shutdown for %s: %s", sid, exc)
+                else:
+                    failed_sync_items.append((sid, tracked.remote_sandbox_id))
 
+            failed_sync_remote_ids = {rid for _, rid in failed_sync_items}
             with self._lock:
                 tracked_remote_scopes = {
                     entry.remote_sandbox_id: entry.sandbox_id
                     for entry in (list(self._sandboxes.values()) + [entry for entry, _ in self._warm_pool.values()] + list(self._pending_sync_releases.values()) + list(self._pending_destroys.values()))
                 }
-            fenced_owned_remotes = [rid for rid, sid in sorted(tracked_remote_scopes.items()) if self._is_remote_snapshot_fenced(rid) and self._may_own_for_teardown(sid)]
-            if fenced_owned_remotes:
-                raise _VeFaaSShutdownIncompleteError(f"veFaaS shutdown incomplete: {len(fenced_owned_remotes)} peer snapshot fence(s) active; retry shutdown")
-
-            self._acquire_serializer.close()
+            fenced_owned_remotes = [rid for rid, sid in sorted(tracked_remote_scopes.items()) if rid not in failed_sync_remote_ids and self._is_remote_snapshot_fenced(rid) and self._may_own_for_teardown(sid)]
+            blocked_remote_ids = failed_sync_remote_ids | set(fenced_owned_remotes)
 
             threads_stopped = True
-            try:
-                self._stop_idle_checker()
-            except RuntimeError:
-                threads_stopped = False
-            try:
-                self._stop_renewal_thread()
-            except RuntimeError:
-                threads_stopped = False
-            try:
-                self._stop_precache_thread()
-            except RuntimeError:
-                threads_stopped = False
-            try:
-                self._join_snapshot_watchers()
-            except RuntimeError:
-                threads_stopped = False
+            if not blocked_remote_ids:
+                self._acquire_serializer.close()
+                try:
+                    self._stop_idle_checker()
+                except RuntimeError:
+                    threads_stopped = False
+                try:
+                    self._stop_renewal_thread()
+                except RuntimeError:
+                    threads_stopped = False
+                try:
+                    self._stop_precache_thread()
+                except RuntimeError:
+                    threads_stopped = False
+                try:
+                    self._join_snapshot_watchers()
+                except RuntimeError:
+                    threads_stopped = False
 
             with self._lock:
-                active = list(self._sandboxes.values())
-                warm = [entry for entry, _ in self._warm_pool.values()]
-                pending = list(self._pending_destroys.values())
+                active = [entry for entry in self._sandboxes.values() if entry.remote_sandbox_id not in blocked_remote_ids]
+                warm = [entry for entry, _ in self._warm_pool.values() if entry.remote_sandbox_id not in blocked_remote_ids]
+                pending = [entry for entry in self._pending_destroys.values() if entry.remote_sandbox_id not in blocked_remote_ids]
                 pending_rollbacks = list(self._pending_rollbacks.values())
-                self._sandboxes.clear()
-                self._warm_pool.clear()
-                self._thread_sandboxes.clear()
+                for entry in active:
+                    if self._sandboxes.get(entry.sandbox_id) is entry:
+                        self._sandboxes.pop(entry.sandbox_id, None)
+                    for key in [k for k, v in self._thread_sandboxes.items() if v == entry.sandbox_id]:
+                        self._thread_sandboxes.pop(key, None)
+                for entry in warm:
+                    if self._warm_pool.get(entry.sandbox_id, (None, 0.0))[0] is entry:
+                        self._warm_pool.pop(entry.sandbox_id, None)
 
+            teardown_errors: list[str] = []
             unique = {entry.remote_sandbox_id: entry for entry in active + warm + pending}
             for tracked in unique.values():
-                self._destroy_tracked(tracked, reason="shutdown")
+                try:
+                    self._destroy_tracked(tracked, reason="shutdown")
+                except Exception as exc:
+                    teardown_errors.append(f"{tracked.sandbox_id} ({tracked.remote_sandbox_id}): {self._redact(exc)}")
             for rollback in pending_rollbacks:
-                self._cleanup_rollback(rollback, reason="shutdown", require_pending=True)
+                try:
+                    self._cleanup_rollback(rollback, reason="shutdown", require_pending=True)
+                except Exception as exc:
+                    teardown_errors.append(f"{rollback.sandbox_id} ({rollback.remote_sandbox_id}): {self._redact(exc)}")
 
             with self._lock:
                 still_pending = len(self._pending_destroys) + len(self._pending_rollbacks)
+                still_pending_sync = len(self._pending_sync_releases)
                 in_flight_acquires = self._acquires
-                if in_flight_acquires or still_pending or not threads_stopped or self._snapshotting_remote_ids:
-                    raise _VeFaaSShutdownIncompleteError(f"veFaaS shutdown incomplete: {in_flight_acquires} acquire(s) active, {still_pending} teardown(s) pending, threads_stopped={threads_stopped}; retry shutdown")
+                if in_flight_acquires or still_pending or still_pending_sync or not threads_stopped or self._snapshotting_remote_ids or failed_sync_items or fenced_owned_remotes or teardown_errors:
+                    reasons: list[str] = []
+                    if failed_sync_items:
+                        formatted = ", ".join(f"{sid} (remote={rid})" for sid, rid in failed_sync_items)
+                        reasons.append(f"unsynchronized request sandbox(es) pending release: {formatted}")
+                    if fenced_owned_remotes:
+                        reasons.append(f"{len(fenced_owned_remotes)} peer snapshot fence(s) active")
+                    if teardown_errors:
+                        reasons.append(f"teardown errors: {'; '.join(teardown_errors)}")
+                    reasons.append(f"{in_flight_acquires} acquire(s) active, {still_pending} teardown(s) pending, {still_pending_sync} sync release(s) pending, threads_stopped={threads_stopped}")
+                    raise _VeFaaSShutdownIncompleteError(f"veFaaS shutdown incomplete: {'; '.join(reasons)}; retry shutdown")
                 self._shutdown_complete = True
 
             if self._client is not None and self._client_override is None:
