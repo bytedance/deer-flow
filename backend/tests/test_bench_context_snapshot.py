@@ -170,6 +170,29 @@ def test_capped_artifact_is_not_normal_completion_and_stays_in_costs():
     assert result["mean_total_tokens"] == 20
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("args", [{"description": "missing prompt"}, {"prompt": None}])
+async def test_snapshot_records_invalid_dispatch_instead_of_aborting(tmp_path, monkeypatch, args):
+    import httpx
+
+    from scripts.benchmark.context_snapshot.runner import ROOT, load_config, run_one
+
+    async def reply(self, request):
+        call = {"id": "call_1", "type": "function", "function": {"name": "task", "arguments": json.dumps(args)}}
+        message = {"role": "assistant", "content": None, "tool_calls": [call]}
+        return httpx.Response(200, json={"choices": [{"index": 0, "message": message, "finish_reason": "tool_calls"}]})
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", reply)
+    row = await run_one(CASES[0], "snapshot", 0, tmp_path, load_config(ROOT / "config.json"), ("https://provider.invalid/v1", "", "synthetic-model"))
+
+    assert row["error_type"] == "ValidationError"
+    assert row["brief_policy_adhered"] is None
+    assert row["lead_usage"]["requests"] == 1
+    assert row["worker_usage"]["requests"] == 0
+    assert not row["clean_success"]
+    assert json.loads((tmp_path / f"{CASES[0].name}__0__snapshot" / "result.json").read_text(encoding="utf-8")) == row
+
+
 def test_offline_summary_cli_needs_no_provider_config(tmp_path):
     target = tmp_path / "rows.jsonl"
     target.write_text("", encoding="utf-8")

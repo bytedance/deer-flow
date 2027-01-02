@@ -219,6 +219,8 @@ async def run_one(case, arm, repetition, output, config, provider):
         await transport.client.aclose()
     grade = await asyncio.to_thread(score, case, contents[-1] if contents else None)
     first_grade = await asyncio.to_thread(score, case, contents[0] if contents else None)
+    # A rejected task call may have no usable prompt. Preserve its failure row.
+    prompt = dispatch.get("prompt") if dispatch else None
     row = {
         "case": case.name,
         "arm": arm,
@@ -234,7 +236,7 @@ async def run_one(case, arm, repetition, output, config, provider):
         "usage": usage(transport.calls),
         "lead_usage": usage([call for call in transport.calls if call["stage"] == "lead_dispatch"]),
         "worker_usage": usage([call for call in transport.calls if call["stage"] == "worker"]),
-        "brief_policy_adhered": dispatch["prompt"].strip() == case.brief.strip() if dispatch and arm == "snapshot" else None,
+        "brief_policy_adhered": prompt.strip() == case.brief.strip() if arm == "snapshot" and isinstance(prompt, str) else None,
         "acceptance_criteria_added": bool(dispatch and dispatch.get("acceptance_criteria")),
     }
     row["clean_success"] = clean_success(row)
