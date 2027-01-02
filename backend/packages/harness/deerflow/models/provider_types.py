@@ -20,6 +20,14 @@ def _loaded_class(module_name: str, class_name: str) -> type | None:
     return provider_class if isinstance(provider_class, type) else None
 
 
+def _loaded_class_from(module_names: tuple[str, ...], class_name: str) -> type | None:
+    for module_name in module_names:
+        provider_class = _loaded_class(module_name, class_name)
+        if provider_class is not None:
+            return provider_class
+    return None
+
+
 def is_loaded_instance(obj: Any, *targets: str) -> bool:
     """``isinstance(obj, ...)`` over ``"module.path:ClassName"`` targets that are already imported."""
     for target in targets:
@@ -32,7 +40,7 @@ def is_loaded_instance(obj: Any, *targets: str) -> bool:
 
 def is_chat_anthropic(obj: Any) -> bool:
     """``isinstance(obj, langchain_anthropic.ChatAnthropic)``."""
-    provider_class = _loaded_class("langchain_anthropic", "ChatAnthropic")
+    provider_class = _loaded_class_from(("langchain_anthropic.chat_models", "langchain_anthropic"), "ChatAnthropic")
     return provider_class is not None and isinstance(obj, provider_class)
 
 
@@ -50,5 +58,5 @@ def is_base_chat_openai_class(model_class: type) -> bool:
 
 def is_chat_openai_class(model_class: type) -> bool:
     """``model_class is langchain_openai.ChatOpenAI``."""
-    provider_class = _loaded_class("langchain_openai", "ChatOpenAI")
+    provider_class = _loaded_class_from(("langchain_openai.chat_models.base", "langchain_openai"), "ChatOpenAI")
     return provider_class is not None and model_class is provider_class
