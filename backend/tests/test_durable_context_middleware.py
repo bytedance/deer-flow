@@ -4,12 +4,14 @@ import re
 from html import escape, unescape
 from types import SimpleNamespace
 from typing import Annotated
+from unittest.mock import Mock
 
 import anthropic
 import httpx
 import pytest
 from _agent_e2e_helpers import FakeToolCallingModel
 from langchain.agents import create_agent
+from langchain.agents.middleware.types import ModelRequest
 from langchain.tools import InjectedToolCallId
 from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
@@ -36,6 +38,7 @@ from deerflow.config.model_config import ModelConfig
 from deerflow.config.pii_redaction_config import PiiRedactionConfig
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.models.claude_provider import ClaudeChatModel
+from deerflow.models.gemini import GeminiChatModel
 from deerflow.runtime.context_keys import CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY
 from deerflow.runtime.goal import build_goal_state
 from deerflow.subagents.status_contract import make_subagent_additional_kwargs
@@ -942,8 +945,8 @@ def _order_tokens(text: str) -> int:
 
 
 class TokenCountingModel(RecordingFakeModel):
-    def get_num_tokens(self, text: str) -> int:
-        return _order_tokens(text)
+    def __init__(self, **kwargs):
+        super().__init__(custom_get_token_ids=lambda text: [0] * _order_tokens(text), **kwargs)
 
 
 def _assert_summary_fits(messages, input_budget):
@@ -1572,21 +1575,40 @@ class TestDurableContextInjection:
         if model_type is TokenCountingModel:
             assert _order_tokens(section) > 3_500
 
-    @pytest.mark.parametrize("invalid", [NotImplementedError(), 0, -1, True, "1"])
-    def test_invalid_tokenizer_uses_conservative_estimate(self, invalid):
-        def count(text):
-            if isinstance(invalid, Exception):
-                raise invalid
-            return invalid
+    @pytest.mark.parametrize("size", [24, 36_000])
+    def test_gemini_summary_rendering_never_calls_count_tokens(self, size):
+        count_tokens = Mock(side_effect=lambda *, model, contents: SimpleNamespace(total_tokens=len(contents[0].parts[0].text) // 3))
+        client = SimpleNamespace(models=SimpleNamespace(count_tokens=count_tokens))
+        model = GeminiChatModel.model_construct(model="gemini-2.5-flash", client=client)
+        summary = "ab<&>c" * (size // 6)
+        messages = [HumanMessage(content="Summarize")]
+        request = ModelRequest(model=model, messages=messages, state={"messages": messages, "summary_text": summary})
 
-        budget = DurableContextMiddleware(context_window=4_000)._summary_budget(SimpleNamespace(get_num_tokens=count))
+        prepared, *_ = DurableContextMiddleware(context_window=16_384)._prepare_request(request)
+
+        assert count_tokens.call_count == 0
+        (block,) = [message.content for message in prepared.messages if durable_context_module.is_durable_context_data(message)]
+        section = block.split("\n", 1)[1].removesuffix("\n</durable_context_data>")
+        assert section.startswith(durable_context_module._SUMMARY_HEADING)
+        assert escape(unescape(section), quote=False) == section
+        if size == 24:
+            assert section == f"{durable_context_module._SUMMARY_HEADING}\n{escape(summary, quote=False)}"
+        else:
+            assert "chars omitted from the middle" in section
+            assert durable_context_module._estimate_summary_tokens(section) <= 14_746 // 4
+
+    @pytest.mark.parametrize("invalid", [NotImplementedError(), [], None, True, "1"])
+    def test_invalid_tokenizer_uses_conservative_estimate(self, invalid):
+        tokenize = Mock(side_effect=invalid) if isinstance(invalid, Exception) else Mock(return_value=invalid)
+        budget = DurableContextMiddleware(context_window=4_000)._summary_budget(SimpleNamespace(custom_get_token_ids=tokenize))
         section = budget.render("訂單編號" * 500, task_continuity_enabled=False)
+        tokenize.assert_called_once()
         assert "chars omitted" in section
         assert _order_tokens(section) <= 744
 
     @pytest.mark.parametrize("cap", [16_224, 16_384, 20_000])
     def test_tiny_summary_budget_never_splits_an_entity_or_exceeds_limit(self, cap):
-        model = SimpleNamespace(get_num_tokens=len)
+        model = SimpleNamespace(custom_get_token_ids=lambda text: [0] * len(text))
         budget = DurableContextMiddleware(context_window=16_384, output_reserve_tokens=cap)._summary_budget(model)
         section = budget.render("&<>" * 100, task_continuity_enabled=False)
         assert budget.limit == (40 if cap == 16_224 else 1)

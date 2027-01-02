@@ -50,7 +50,6 @@ from deerflow_extension_api import ContentKind, provenance_kwargs
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ExtendedModelResponse, ModelCallResult, ModelRequest, ModelResponse
-from langchain_core.language_models import BaseLanguageModel
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.runtime import Runtime
 from langgraph.types import Command
@@ -200,28 +199,26 @@ def _estimate_summary_tokens(text: str) -> int:
 
 
 def _summary_token_counter(model: object) -> Callable[[str], int]:
-    """Use a model-specific text tokenizer, not LangChain's generic GPT-2 loader.
+    """Use only an explicitly supplied local tokenizer for the render search.
 
-    Message counting can make a provider request (e.g. Anthropic) and must
-    not be called for each candidate in a binary search.
+    Even text-only get_num_tokens can make an RPC (Gemini), and loading a
+    default tokenizer can download its vocabulary on a cache miss.
     """
-    counter = getattr(model, "get_num_tokens", None)
-    if not callable(counter):
+    tokenize = getattr(model, "custom_get_token_ids", None)
+    if not callable(tokenize):
         return _estimate_summary_tokens
-    if getattr(counter, "__func__", None) is BaseLanguageModel.get_num_tokens:
-        if getattr(type(model), "get_token_ids", None) is BaseLanguageModel.get_token_ids and getattr(model, "custom_get_token_ids", None) is None:
-            return _estimate_summary_tokens
 
     def count(text: str) -> int:
-        nonlocal counter
-        try:
-            tokens = _positive_int(counter(text))
-        except Exception:
-            tokens = None
-        if tokens is not None:
-            return tokens
-        counter = _estimate_summary_tokens
-        return counter(text)
+        nonlocal tokenize
+        if tokenize is not None:
+            try:
+                ids = tokenize(text)
+                if isinstance(ids, list) and ids:
+                    return len(ids)
+            except Exception:
+                pass
+            tokenize = None
+        return _estimate_summary_tokens(text)
 
     return count
 
