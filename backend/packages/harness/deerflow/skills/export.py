@@ -24,6 +24,7 @@ from deerflow.skills.package_files import is_executable_binary_prefix
 from deerflow.skills.parser import parse_allowed_tools
 from deerflow.skills.projection import skill_projection_read_lock
 from deerflow.skills.validation import validate_skill_frontmatter_text
+from deerflow.utils.host_paths import windows_incompatible_segment
 
 MAX_ENTRIES = 4096
 MAX_FILE_BYTES = 64 * 1024 * 1024
@@ -39,7 +40,6 @@ LOCK_TIMEOUT_SECONDS = 5.0
 CHUNK_SIZE = 65536
 _REVISION = re.compile(r"^[a-f0-9]{64}$")
 _NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
-_RESERVED = re.compile(r"^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)", re.IGNORECASE)
 _SENSITIVE = {".env", ".npmrc", ".pypirc", ".netrc", ".git", ".svn", ".hg", "credentials.json", "id_rsa", "id_ed25519"}
 
 
@@ -111,7 +111,7 @@ def _link(info):
 
 
 def _invalid_path(path):
-    return any(p in ("", ".", "..") or p.endswith((" ", ".")) or _RESERVED.match(p) or any(unicodedata.category(c) == "Cc" or c in '\\<>:"|?*' for c in p) for p in path.split("/"))
+    return any(p in ("", ".", "..") or windows_incompatible_segment(p) is not None or any(unicodedata.category(c) == "Cc" or c in '\\<>:"|?*' for c in p) for p in path.split("/"))
 
 
 def _walk(root_fd, root_stat, snapshot, budget, skill_name):

@@ -15,12 +15,12 @@ from pathlib import Path
 from typing import BinaryIO
 
 from deerflow.constants import BROWSER_FRAMES_DIRNAME, TOOL_RESULTS_DIRNAME
+from deerflow.utils.host_paths import windows_incompatible_segment
 
 _VIRTUAL_PREFIX = "mnt/user-data/outputs/"
 _EDIT_TEMP_PREFIX = ".artifact-edit-"
 _ALLOWED_FORMAT_CHARS = frozenset({"\u200c", "\u200d"})
 _WINDOWS_INVALID_CHARS = frozenset('<>:"|?*')
-_WINDOWS_DEVICE_NAMES = frozenset({"con", "prn", "aux", "nul"} | {f"com{number}" for number in range(1, 10)} | {f"lpt{number}" for number in range(1, 10)})
 MAX_FILES = 50
 MAX_FILE_BYTES = 50 * 1024 * 1024
 MAX_TOTAL_BYTES = 100 * 1024 * 1024
@@ -86,7 +86,7 @@ def _member(
     parts = stripped.removeprefix(_VIRTUAL_PREFIX).split("/")
     if any(part in {"", ".", ".."} for part in parts):
         raise _reject()
-    if any(any(char in _WINDOWS_INVALID_CHARS for char in part) or part.endswith((" ", ".")) or part.split(".", 1)[0].rstrip().casefold() in _WINDOWS_DEVICE_NAMES for part in parts):
+    if any(any(char in _WINDOWS_INVALID_CHARS for char in part) or windows_incompatible_segment(part) is not None for part in parts):
         raise _reject()
     if any(any(unicodedata.category(char).startswith("C") and char not in _ALLOWED_FORMAT_CHARS for char in part) for part in parts):
         raise _reject()

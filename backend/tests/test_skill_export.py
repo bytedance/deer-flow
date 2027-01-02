@@ -587,3 +587,37 @@ def test_yaml_event_preflight_observes_cancellation(package, monkeypatch):
     with pytest.raises(export.SkillExportError) as error:
         export.export_manifest(storage, "sample", event)
     assert error.value.code == "skill_export_cancelled"
+
+
+@pytest.mark.parametrize(
+    "relative_path",
+    [
+        "CONIN$",
+        "CONIN$.txt",
+        "CONOUT$",
+        "conout$.log",
+        "NUL .txt",
+        "CON .md",
+        "COM1 .py",
+        "LPT¹ .json",
+        "COM².txt",
+        "nested/CONIN$.txt",
+        "conout$/file.txt",
+        "COM¹/file.txt",
+    ],
+)
+def test_invalid_path_rejects_windows_reserved_device_aliases(relative_path: str) -> None:
+    assert export._invalid_path(relative_path)
+
+
+@pytest.mark.parametrize(
+    "relative_path",
+    [
+        "config.yaml",
+        "conin$extra.txt",
+        "references/notes.md",
+        "dir/my com1.txt",
+    ],
+)
+def test_invalid_path_allows_non_reserved_lookalike_names(relative_path: str) -> None:
+    assert not export._invalid_path(relative_path)
