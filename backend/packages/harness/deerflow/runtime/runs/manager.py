@@ -79,10 +79,13 @@ def agent_delete_operation_thread_id(owner_user_id: str, agent_name: str) -> str
     return f"agdel:{digest}"
 
 
+_AGENT_RUN_HOLD_PREFIX = "agrun:"
+
+
 def agent_run_hold_operation_thread_id(owner_user_id: str, agent_name: str, hold_id: str) -> str:
     """Unique synthetic thread ID (<=64 chars) for an agent-admission hold."""
     digest = hashlib.sha256(f"{owner_user_id}\0{agent_name.lower()}\0{hold_id}".encode()).hexdigest()[:48]
-    return f"agrun:{digest}"
+    return f"{_AGENT_RUN_HOLD_PREFIX}{digest}"
 
 
 def _resolve_record_user_id(user_id: str | None) -> str | None:
@@ -2804,6 +2807,15 @@ class RunManager:
                 if self._pending_operation_releases.get(agent_delete_tid):
                     async with self._admission_locks.hold(agent_delete_tid):
                         await self._release_completed_thread_operations(agent_delete_tid)
+            if self._store is not None and operation_kind == ThreadOperationKind.agent_delete:
+                # Each hold has its own thread ID, so no later admission retries
+                # its failed release. Retry here; the store check still decides.
+                for hold_tid in [tid for tid in self._pending_operation_releases if tid.startswith(_AGENT_RUN_HOLD_PREFIX)]:
+                    async with self._admission_locks.hold(hold_tid):
+                        try:
+                            await self._release_completed_thread_operations(hold_tid)
+                        except ConflictError:
+                            logger.warning("Failed to retry release of agent admission hold %s", hold_tid, exc_info=True)
             store_tracks_agent_scope = self._store is not None and _store_accepts_idempotency_parameter(self._store, "agent_name") and _store_accepts_idempotency_parameter(self._store, "agent_owner_user_id")
             async with self._lock:
 

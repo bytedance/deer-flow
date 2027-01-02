@@ -1011,7 +1011,7 @@ still list each user as an owner.
   - `agent_delete_conflict`: the deletion reservation lease was lost or conflicted before the delete ran
   - Legacy shared-layout file agents and memory-only directories without `config.yaml` still return `409` without cancelling buffered memory
   - Runs admitted during a concurrent deletion return `409` with `agent_deletion_in_progress`, `agent_deleted`, or `agent_target_changed` (if ownership/sharing changed before admission)
-  - *Rolling-upgrade note:* Runs admitted by older Gateway versions prior to migration `0073_run_agent_identity` have `agent_name = NULL` and do not block agent deletion; drain active runs before performing a rolling upgrade if strict enforcement during cutover is required
+  - *Rolling-upgrade note:* Runs admitted by older Gateway versions prior to migration `0074_run_agent_identity` have `agent_name = NULL` and do not block agent deletion; drain active runs before performing a rolling upgrade if strict enforcement during cutover is required
 - `/api/agents` and `/api/user-profile` routes answer unexpected failures with a fixed `500` detail such as `{"detail": "Failed to get agent"}`; an unparsable agent `config.yaml` or a filesystem error names host paths, so the full exception stays in server logs
 - Scheduled-task create and update return `invalid_assistant` (422) with a fixed message when the selected agent's config cannot be loaded
 

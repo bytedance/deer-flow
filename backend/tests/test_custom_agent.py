@@ -3244,6 +3244,85 @@ class TestDeleteAgentActiveRunGuard:
             await self._teardown_backend_env(engine, previous_api_config)
 
     @pytest.mark.asyncio
+    async def test_cancel_during_admission_hold_release_closes_admitted_run(self, tmp_path: Path, monkeypatch):
+        """Cancelling while the hold is released must not strand the admitted run without a worker."""
+        from app.gateway.routers import agents as agents_router
+        from app.gateway.routers.thread_runs import RunCreateRequest
+        from app.gateway.services import start_run
+        from deerflow.persistence.agents import get_agent_store
+        from deerflow.runtime import RunManager
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, _sf, run_repo, app_config = await self._setup_backend_env(tmp_path, "file", monkeypatch)
+        token = set_current_user(SimpleNamespace(id="alice"))
+        try:
+            store = get_agent_store()
+            store.create("hold-cancel", {"description": "x"}, "soul", user_id="alice")
+            run_manager = RunManager(store=run_repo, worker_id="gw-1")
+            req = self._make_start_run_request(run_manager, user_id="alice", app_config=app_config)
+
+            releasing = asyncio.Event()
+            resume = asyncio.Event()
+            real_release = run_repo.delete_thread_operation
+
+            async def paused_release(run_id, *, user_id):
+                releasing.set()
+                await resume.wait()
+                await real_release(run_id, user_id=user_id)
+
+            monkeypatch.setattr(run_repo, "delete_thread_operation", paused_release)
+            with (
+                patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+                patch("app.gateway.services.run_agent", side_effect=AssertionError("must not start")),
+            ):
+                task = asyncio.create_task(
+                    start_run(
+                        RunCreateRequest(assistant_id="hold-cancel", input={"messages": [{"role": "user", "content": "hi"}]}),
+                        "t-hold-cancel",
+                        req,
+                    )
+                )
+                await asyncio.wait_for(releasing.wait(), timeout=5)
+                task.cancel()
+                await asyncio.sleep(0)
+                resume.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+            rows = await run_repo.list_by_thread("t-hold-cancel", user_id="alice")
+            assert [row["status"] for row in rows] == ["interrupted"]
+            await agents_router.delete_agent("hold-cancel", req)
+            assert not store.exists("hold-cancel", user_id="alice")
+        finally:
+            reset_current_user(token)
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    async def test_delete_retries_failed_admission_hold_release(self, tmp_path: Path, monkeypatch):
+        """A hold whose release failed must not block deletion once the store recovers."""
+        from deerflow.runtime import AgentActiveRunsConflictError, RunManager
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, _sf, run_repo, _app_config = await self._setup_backend_env(tmp_path, "file", monkeypatch)
+        try:
+            run_manager = RunManager(store=run_repo, worker_id="gw-1")
+            with patch.object(run_repo, "delete_thread_operation", side_effect=RuntimeError("db down")):
+                async with run_manager.reserve_agent_admission("hold-leak", owner_user_id="alice"):
+                    pass
+                # While the store still fails, the leftover hold keeps blocking.
+                with pytest.raises(AgentActiveRunsConflictError):
+                    async with run_manager.reserve_agent_deletion("hold-leak", owner_user_id="alice"):
+                        pass
+
+            async with run_manager.reserve_agent_deletion("hold-leak", owner_user_id="alice"):
+                pass
+            assert run_manager._pending_operation_releases == {}
+            assert await run_repo.list_inflight() == []
+        finally:
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("backend", ["file", "db"])
     async def test_concurrent_delete_returns_same_conflict_code_on_same_and_peer_gateway(
         self,

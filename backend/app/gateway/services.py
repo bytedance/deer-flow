@@ -3623,6 +3623,7 @@ async def start_run_reporting_reuse(
                                 if existing is not None:
                                     existing.idempotency_reused = True
                                     return existing
+                            created: RunRecord | None = None
                             try:
                                 async with run_mgr.reserve_agent_admission(
                                     resolved_agent_name,
@@ -3640,7 +3641,14 @@ async def start_run_reporting_reuse(
                                     )
                                     if target_status != "ok":
                                         _raise_agent_target_changed_409(resolved_agent_name, target_status)
-                                    return await _create_run(required_agent_hold_run_id=agent_hold.run_id)
+                                    created = await _create_run(required_agent_hold_run_id=agent_hold.run_id)
+                                return created
+                            except asyncio.CancelledError:
+                                # Releasing the hold awaits after the run is admitted. No
+                                # worker is attached yet, so close the run here.
+                                if created is not None and not created.idempotency_reused:
+                                    await await_drained(run_mgr.cancel(created.run_id))
+                                raise
                             except AgentDeletionInProgressError:
                                 if idempotency_key is not None:
                                     existing = await existing_run()
