@@ -1,7 +1,8 @@
 import type { Message } from "@langchain/langgraph-sdk";
-import { describe, expect, it } from "@rstest/core";
+import { describe, expect, it, rs } from "@rstest/core";
 
 import {
+  exportThread,
   formatThreadAsJSON,
   formatThreadAsMarkdown,
 } from "@/core/threads/export";
@@ -370,3 +371,30 @@ it("exports serialized calls as structured calls only when opted in", () => {
     JSON.parse(formatThreadAsJSON(makeThread(), [message])).messages,
   ).toEqual([]);
 });
+
+it.each(["markdown", "json"] as const)(
+  "preserves combining marks in %s download names",
+  (format) => {
+    const anchor = { download: "", click: rs.fn() };
+    rs.stubGlobal("document", {
+      createElement: () => anchor,
+      body: { appendChild: rs.fn(), removeChild: rs.fn() },
+    });
+    try {
+      const thread = makeThread();
+      thread.values.title = "हिन्दी / Cafe\u0301?";
+      exportThread(thread, [], format);
+      expect(anchor.click).toHaveBeenCalledOnce();
+      expect(anchor.download).toBe(
+        "हिन्दी  Café." + (format === "markdown" ? "md" : "json"),
+      );
+      thread.values.title = "\u0301 / ?";
+      exportThread(thread, [], format);
+      expect(anchor.download).toBe(
+        format === "markdown" ? "conversation.md" : "conversation.json",
+      );
+    } finally {
+      rs.unstubAllGlobals();
+    }
+  },
+);

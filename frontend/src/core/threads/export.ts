@@ -187,7 +187,10 @@ export function formatThreadAsJSON(
 }
 
 function sanitizeFilename(name: string): string {
-  return name.replace(/[^\p{L}\p{N}_\- ]/gu, "").trim() || "conversation";
+  // Keep vowel signs and accents with their base characters in exported titles.
+  const parts = name.normalize("NFC").match(/[\p{L}\p{N}]\p{M}*|[_\- ]/gu);
+  const filename = parts?.join("").trim() ?? "";
+  return filename || "conversation";
 }
 
 export function downloadAsFile(
