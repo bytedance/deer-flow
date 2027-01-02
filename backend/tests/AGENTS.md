@@ -56,7 +56,8 @@ with a reason when the binary is missing.
 - **Use the helpers in `support/`.** `support.postgres` builds the isolated schema
   URL, `support.symlinks.symlink_or_skip` handles hosts without symlink rights,
   `support.shell` finds a POSIX shell or Git Bash, and `support.compose` detects
-  the Compose version.
+  the Compose version. `support.no_network.deny_connect` fails every connect
+  except the loopback pair asyncio creates on Windows.
 - **Guard POSIX-only cases with `os.name`** so that Windows collection succeeds.
   Permission tests also skip as root, where mode bits do not restrict access.
 - **Write fixtures with an explicit newline mode and encoding.** Platform
