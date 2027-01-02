@@ -89,7 +89,9 @@ test.describe("real backend render (replay, no API key)", () => {
 
     await page.goto("/workspace/chats/new");
 
-    const textarea = page.getByPlaceholder(/how can i assist you/i);
+    const textarea = page.getByRole("textbox", {
+      name: /how can i assist you/i,
+    });
     await expect(textarea).toBeVisible({ timeout: 30_000 });
     await textarea.fill(PROMPT);
     await textarea.press("Enter");
@@ -110,7 +112,7 @@ test.describe("real backend render (replay, no API key)", () => {
     await expect(chat.getByText(EXPECTED_TITLE)).toBeVisible({
       timeout: 60_000,
     });
-    await expect(chat.getByText(EXPECTED_SUGGESTION)).toBeVisible({
+    await expect(textarea).toHaveAttribute("placeholder", EXPECTED_SUGGESTION, {
       timeout: 30_000,
     });
 

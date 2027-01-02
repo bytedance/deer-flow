@@ -3,16 +3,21 @@ import { expect, test, type Page } from "@playwright/test";
 import { mockLangGraphAPI } from "./utils/mock-api";
 import { setLocaleCookie } from "./utils/scheduled-fixtures";
 
-const defaults = { feishu: true, wecom: true, wechat: true, qq: true };
-const channelProviders = ["feishu", "wecom", "wechat", "qq"].map(
-  (provider) => ({
-    provider,
-    display_name: provider,
-    auth_mode: "connect_code",
-    connection_status: "connected",
-    proactive_notifications: true,
-  }),
-);
+const defaults = {
+  feishu: true,
+  wecom: true,
+  wechat: true,
+  qq: true,
+  dingtalk: false,
+};
+const channelProviders = Object.keys(defaults).map((provider) => ({
+  provider,
+  display_name: provider,
+  auth_mode: "binding_code",
+  connection_status: "connected",
+  proactive_notifications: true,
+  private_notification_ready: provider === "dingtalk" ? true : undefined,
+}));
 
 async function openSettings(page: Page, chinese = false) {
   await page.goto("/workspace/chats/new");
@@ -104,7 +109,7 @@ test("failed saves keep the confirmed value and offer a retry through the switch
   await expect(toggle).toBeEnabled();
 });
 
-test("Chinese settings show all four supported channels and no unavailable event types", async ({
+test("Chinese settings show DingTalk private notifications as opt-in", async ({
   page,
 }) => {
   await setLocaleCookie(page, "zh");
@@ -121,6 +126,12 @@ test("Chinese settings show all four supported channels and no unavailable event
       }),
     ).toBeChecked();
   }
+  const dingtalk = dialog.getByRole("switch", {
+    name: "钉钉（仅私聊）定时任务通知",
+    exact: true,
+  });
+  await expect(dingtalk).toBeVisible();
+  await expect(dingtalk).not.toBeChecked();
   await expect(dialog.getByText(/关闭通知不影响聊天/)).toBeVisible();
 });
 

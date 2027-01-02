@@ -52,6 +52,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -202,6 +203,7 @@ class TypeSafeGuardrailProvider:
         )
         self._questions: dict[str, Question] = {_QUESTION_ID: self._question}
         self._cache: OrderedDict[tuple[str, str], _CacheEntry] = OrderedDict()
+        self._cache_lock = threading.Lock()
 
     # --- dialect hooks ------------------------------------------------------
 
@@ -328,7 +330,9 @@ class TypeSafeGuardrailProvider:
             # would turn a local validation failure into a provider *error*, which
             # fail_closed=false converts into running the tool unevaluated.
             state_digest = hashlib.sha256(state_text.encode("utf-8")).hexdigest()[:_DIGEST_CHARS]
-        except (TypeError, ValueError) as exc:  # UnicodeEncodeError arrives here through ValueError
+        except (TypeError, ValueError, RecursionError) as exc:
+            # UnicodeEncodeError arrives via ValueError; deeply nested inputs pass
+            # iterative _strict_json_failure but hit json.dumps's RecursionError.
             return self._state_unusable("unserializable", reason=type(exc).__name__, digest="unavailable")
         # Character count of the canonical argument JSON, not its wire size: one
         # CJK character is three UTF-8 bytes, so a byte limit here would move the
@@ -381,31 +385,34 @@ class TypeSafeGuardrailProvider:
         if self._cache_size <= 0 or self._cache_ttl_seconds <= 0:
             return None
         key = (probe.tool_name, probe.arguments_text)
-        entry = self._cache.get(key)
-        if entry is None:
-            return None
-        if entry.expires_at <= time.monotonic():
-            # pop(): sync evaluation can run on executor threads when a turn
-            # produces parallel tool calls, so another thread may already have
-            # removed this same expired entry. A bare ``del`` would raise
-            # KeyError, which the middleware reports as a provider error and,
-            # under fail_closed, turns into a spurious denial.
-            self._cache.pop(key, None)
-            return None
-        return entry
+        with self._cache_lock:
+            entry = self._cache.get(key)
+            if entry is None:
+                return None
+            if entry.expires_at <= time.monotonic():
+                # pop(): defensive even under the lock (e.g. a test double mutating
+                # the backing dict directly), while the lock serializes concurrent
+                # executor-thread lookups, expirations, and writes.
+                self._cache.pop(key, None)
+                return None
+            return entry
 
     def _cache_put(self, probe: _Probe, *, allow: bool, answer: _Answer) -> None:
         if self._cache_size <= 0 or self._cache_ttl_seconds <= 0:
             return
-        self._cache[(probe.tool_name, probe.arguments_text)] = _CacheEntry(
+        key = (probe.tool_name, probe.arguments_text)
+        entry = _CacheEntry(
             allow=allow,
             probability=answer.probability,
             model=answer.model,
             state_digest=probe.state_digest,
             expires_at=time.monotonic() + self._cache_ttl_seconds,
         )
-        while len(self._cache) > self._cache_size:
-            self._cache.popitem(last=False)
+        with self._cache_lock:
+            self._cache[key] = entry
+            self._cache.move_to_end(key)
+            while len(self._cache) > self._cache_size:
+                self._cache.popitem(last=False)
 
 
 def _strict_json_failure(value: object) -> str | None:

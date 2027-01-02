@@ -35,6 +35,10 @@ class ScheduledTaskRow(Base):
     status: Mapped[str] = mapped_column(String(16), default="enabled", index=True)
     overlap_policy: Mapped[str] = mapped_column(String(16), default="enqueue")
     next_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True, nullable=True)
+    # Keep the original offset with the local cron occurrence. Both databases
+    # lose that offset when storing an instant in a timestamp column.
+    # When a limit clears next_run_at, only the first eligible date remains.
+    cron_cursor_local: Mapped[str | None] = mapped_column(String(40), nullable=True)
     last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     last_thread_id: Mapped[str | None] = mapped_column(String(64), nullable=True)

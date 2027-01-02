@@ -19,7 +19,7 @@ from typing import Annotated, Self
 
 from langchain.tools import tool
 from langchain_core.messages import ToolMessage
-from langchain_core.tools import BaseTool, StructuredTool
+from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StrictBool, ValidationError, model_validator, with_config
 from pydantic.json_schema import SkipJsonSchema
 from typing_extensions import TypedDict
@@ -4176,8 +4176,8 @@ def _omitted_str_replace_arg() -> None:
 
 # These callbacks belong to one tool call and receive the tool's locked
 # snapshot. The middleware owns each policy and its structured error.
-_BATCH_VERSION_CHECK: ContextVar[tuple[str | None, str, Callable[[str | OSError | UnicodeDecodeError], ToolMessage | None]] | None] = ContextVar("str_replace_batch_version_check", default=None)
-_BATCH_SYNTAX_CHECK: ContextVar[tuple[str | None, str, Callable[[str, str], ToolMessage | None]] | None] = ContextVar("str_replace_batch_syntax_check", default=None)
+_STR_REPLACE_VERSION_CHECK: ContextVar[tuple[str | None, str, Callable[[str | OSError | UnicodeDecodeError], ToolMessage | None]] | None] = ContextVar("str_replace_version_check", default=None)
+_STR_REPLACE_SYNTAX_CHECK: ContextVar[tuple[str | None, str, Callable[[str, str], ToolMessage | None]] | None] = ContextVar("str_replace_syntax_check", default=None)
 
 
 def _validate_str_replace_args(old_str: str | None, new_str: str | None, replace_all: bool | None, edits: list[_StringEdit] | None) -> str | None:
@@ -4297,13 +4297,13 @@ def str_replace_tool(
     error = _validate_str_replace_args(old_str, new_str, replace_all, edits)
     if error is not None:
         return error
-    version_check = _BATCH_VERSION_CHECK.get()
-    syntax_check = _BATCH_SYNTAX_CHECK.get()
+    version_check = _STR_REPLACE_VERSION_CHECK.get()
+    syntax_check = _STR_REPLACE_SYNTAX_CHECK.get()
     tool_call_id = getattr(runtime, "tool_call_id", None)
     for name, check in (("read-before-write", version_check), ("syntax", syntax_check)):
-        if check is not None and (edits is None or not tool_call_id or check[:2] != (tool_call_id, path)):
-            logger.error("str_replace stopped because its batch %s check did not match the tool call", name)
-            return "Error: Could not verify the str_replace batch guards. No changes were written."
+        if check is not None and (not tool_call_id or check[:2] != (tool_call_id, path)):
+            logger.error("str_replace stopped because its %s check did not match the tool call", name)
+            return "Error: Could not verify the str_replace guards. No changes were written."
     try:
         requested_path = path
         _reject_readonly_virtual_write_path(path)
@@ -4330,15 +4330,13 @@ def str_replace_tool(
                 # does not mark its failures is judged by the older prefix
                 # check, so an unmarked error string cannot be written back.
                 return content
+            if version_check is not None and (blocked := version_check[2](content)) is not None:
+                return blocked
             if edits is not None:
-                if version_check is not None and (blocked := version_check[2](content)) is not None:
-                    return blocked
                 replaced, error = _batch_str_replace(content, edits)
                 if error is not None:
                     return error
                 assert replaced is not None
-                if syntax_check is not None and (blocked := syntax_check[2](content, replaced)) is not None:
-                    return blocked
             elif not old_str:
                 # A no-op edit. str.replace("", new_str) would insert new_str at
                 # every character boundary, so this cannot fall through.
@@ -4351,6 +4349,8 @@ def str_replace_tool(
                     if placeholder_error is not None:
                         return placeholder_error
                     return f"Error: String to replace not found in file: {requested_path}"
+            if syntax_check is not None and (blocked := syntax_check[2](content, replaced)) is not None:
+                return blocked
             sandbox.write_file(path, replaced)
         return "OK"
     except SandboxCapacityExceededError as e:
@@ -4414,7 +4414,3 @@ str_replace_tool = _StrReplaceTool.from_function(
     args_schema=_StrReplaceInput,
     handle_validation_error=_str_replace_validation_message,
 )
-
-
-def _uses_locked_str_replace_batch(tool: BaseTool | None, args: object) -> bool:
-    return tool is str_replace_tool and isinstance(args, dict) and "edits" in args

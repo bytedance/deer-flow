@@ -31,6 +31,16 @@ _HTTP_DATE = re.compile(
 )
 
 
+def _empty_reader_response(text: str) -> bool:
+    if not text.strip():
+        return True
+    # Reader can return HTTP 200 with only source metadata for a PDF.
+    if not text.startswith("Title:"):
+        return False
+    header, marker, body = text.partition("\nMarkdown Content:")
+    return bool(marker) and "\nURL Source:" in header and body.strip() == "undefined"
+
+
 def _retry_after(value: str | None) -> float | None:
     """Return a server floor, or None for an invalid HTTP Retry-After value."""
     if value is None:
@@ -260,7 +270,7 @@ class JinaClient:
                                     raise
                             else:
                                 if response.status_code == 200:
-                                    if response_text and response_text.strip():
+                                    if not _empty_reader_response(response_text):
                                         outcome, reason = "success", "success"
                                         pending_return = True
                                         return response_text

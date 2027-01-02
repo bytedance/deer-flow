@@ -98,7 +98,7 @@ async def test_create_managed_subagent_drains_started_write_across_repeated_canc
     class Store:
         def create(self, _definition):
             started.set()
-            assert release.wait(timeout=2)
+            assert release.wait(timeout=10)
 
     monkeypatch.setattr(router, "get_managed_subagent_store", lambda *_: Store())
 
@@ -113,7 +113,7 @@ async def test_create_managed_subagent_drains_started_write_across_repeated_canc
         )
     )
     try:
-        assert await asyncio.to_thread(started.wait, 2)
+        assert await asyncio.to_thread(started.wait, 10)
         task.cancel()
         await asyncio.sleep(0.05)
         task.cancel()

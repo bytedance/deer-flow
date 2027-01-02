@@ -8,6 +8,10 @@ from typing import Any, NotRequired, Protocol, TypedDict
 
 from deerflow.runtime.user_context import DEFAULT_USER_ID
 
+# The completion hook and SQL recovery handle rollback and hard stops separately.
+BATCH_CANCEL_RUN_STATUSES = ("interrupted", "timeout")
+BATCH_IGNORED_STOP_REASON = "goal_wakeup_superseded"
+
 BATCH_CONTINUATION_NAMESPACE = "native-subagent-batches"
 BATCH_SUBMISSION_KEY_PREFIX = "batch-v1:"
 BATCH_SUBMISSION_DIGEST_KEY = "_submission_digest"

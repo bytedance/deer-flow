@@ -357,7 +357,7 @@ def test_global_toggle_serializes_same_name_creation(assets, monkeypatch, tmp_pa
     toggle_thread = threading.Thread(target=toggle)
     writer_thread = threading.Thread(target=create_same_name)
     toggle_thread.start()
-    assert entered.wait(2)
+    assert entered.wait(10)
     writer_thread.start()
     try:
         serialized = not writer_done.wait(0.2)

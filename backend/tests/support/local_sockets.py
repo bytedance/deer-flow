@@ -92,10 +92,11 @@ class StalledWebSocketServer:
 
 
 class LocalHttpServer:
-    def __init__(self, *, status: int = 200, body: Any = None, stall: bool = False) -> None:
+    def __init__(self, *, status: int = 200, body: Any = None, stall: bool = False, drop_first_response_for: str | None = None) -> None:
         self.status = status
         self.body = body if body is not None else {}
         self.stall = stall
+        self.drop_first_response_for = drop_first_response_for
         self.requests: list[dict[str, Any]] = []
         self.calls: list[tuple[str, str, dict[str, str]]] = []
         self.accepted = asyncio.Event()
@@ -134,6 +135,9 @@ class LocalHttpServer:
             except ValueError:
                 self.requests.append({"raw": raw.decode("latin-1")})
             self.accepted.set()
+            if path == self.drop_first_response_for:
+                self.drop_first_response_for = None
+                return  # The request was fully read, but the peer will see EOF before any response.
             if self.stall:
                 while await reader.read(65536):
                     pass  # hold the request open until the client gives up

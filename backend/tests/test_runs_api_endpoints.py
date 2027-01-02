@@ -10,6 +10,7 @@ from _run_message_pagination_helpers import assert_run_message_page
 from fastapi.testclient import TestClient
 
 from app.gateway.routers import runs
+from deerflow.constants import MAX_EVENT_SEQ
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -221,6 +222,21 @@ def test_run_messages_rejects_non_positive_seq_cursors(cursor: str, value: int):
         response = client.get("/api/runs/run-6/messages", params={cursor: value})
 
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize("cursor", ["before_seq", "after_seq"])
+def test_run_messages_rejects_seq_cursors_beyond_sql_integer_range(cursor: str):
+    run_record = {"run_id": "run-6", "thread_id": "thread-6"}
+    app = _make_app(
+        run_store=_make_run_store(run_record),
+        event_store=_make_event_store([]),
+    )
+    with TestClient(app) as client:
+        at_limit = client.get("/api/runs/run-6/messages", params={cursor: MAX_EVENT_SEQ})
+        beyond = client.get("/api/runs/run-6/messages", params={cursor: MAX_EVENT_SEQ + 1})
+
+    assert at_limit.status_code == 200
+    assert beyond.status_code == 422
 
 
 def test_run_messages_empty_data():

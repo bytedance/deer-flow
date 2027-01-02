@@ -58,6 +58,9 @@ a running task when those controls are available.
 A steer pending at the final check before tool dispatch sends the agent back
 to the model with the new input so it can reconsider the planned actions.
 
+If your connection drops partway through a reply, keep the tab open. The chat
+tries to pick up where it left off without sending your question again.
+
 When a chat recovers a gap in its live stream, it keeps the submitted question
 visible while it reloads the saved conversation and resumes the same run.
 
@@ -65,12 +68,23 @@ If a chat cannot reconnect to a running task's live output, it keeps checking
 the task's status. When the task ends, the chat stops showing it as running and
 loads its final messages without a page reload.
 
-When follow-up suggestions are enabled, they can appear after a successful
-reply even if the settings finish loading later. Stopped or failed replies
-do not trigger suggestions. Switching chats discards pending suggestions.
+After a successful reply in a regular or custom-agent chat, you may see a
+suggested next message in gray in the empty composer. Press **Tab** or click
+**Accept** to copy it into your draft. You can edit the text before pressing
+**Enter** to send. Press **Esc** or start typing to dismiss it for this turn.
 
-Fill in selected template fields before sending, appending a follow-up, or
-using **Send update**. You can send bracketed text you type yourself, including
+[Suggestions](../../backend/docs/CONFIGURATION.md#follow-up-suggestions)
+can appear even if the settings finish loading after the reply. Stopped or
+failed replies do not trigger suggestions. Switching chats or models, attaching
+a file, or adding a quote dismisses the suggestion, even if it is still loading.
+Searching the model picker keeps the suggestion available.
+
+With the composer empty, press **Up** to recall earlier prompts from the
+loaded chat history and **Down** to move forward. Recall includes text from
+OpenAI `input_text` blocks but leaves out attachments.
+
+Fill in selected template fields before sending or using **Send update**.
+You can send bracketed text you type yourself, including
 a replacement of an entire field with the same spelling. An edit that covers
 only part of the field and preserves its text keeps the field unfinished.
 A partially changed field becomes unfinished again if consecutive edits in
@@ -155,12 +169,29 @@ into **More** changes only the sidebar, not the page's route or its permissions.
 **Search** can be collapsed into **More**, and **⌘K / Ctrl+K** continues to
 open search.
 
-The layout is saved in this browser, not on the account: accounts signed in to
-the same browser share it, and another browser or device keeps its own menu.
-Cleared storage or an unreadable layout falls back to the shipped order, and
-entries added in a newer version are inserted at the position their default
-order implies even when an older saved layout does not mention them. A saved
-entry whose visible neighbors are all hidden stays at the end of its group.
+For a signed-in account the layout is saved on the account and follows it
+across browsers and devices; an account without a saved layout shows the
+shipped order until it is customized. Clearing browser storage does not lose
+that layout: the cookie mirror keeps the saved order on the next first paint,
+and the workspace reads it back from the account. If the browser cache and the
+cookie are both gone, the layout stored in this browser (usually the shipped
+order) appears until that read completes.
+Simultaneous edits on two devices keep the last save. Right after an account
+switch the first server-rendered paint can briefly show the previous order
+until the account's layout loads. In the static demo, with authentication
+disabled, or against an older Gateway without account layout support, the
+layout is saved in this browser instead; cleared storage or an unreadable saved
+layout then falls back to the shipped order. A layout edit that has not reached
+the account, including one made before the account read completes or carried
+over from an earlier session or closed tab, stays saved in this browser when
+the Gateway or account layout cannot store it. A layout this client cannot read,
+such as one saved by a newer version, stays read-only against routine saves; an
+explicit layout edit or a readable layout replaces it. A malformed value stored
+in the account is reported by the Gateway as no layout. Entries added in a newer
+version are inserted at the position
+their default order implies even when an older saved layout does not mention
+them. A saved entry whose visible neighbors are all hidden stays at the end of
+its group.
 
 ## Search conversations and messages
 

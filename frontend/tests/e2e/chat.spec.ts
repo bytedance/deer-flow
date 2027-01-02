@@ -340,11 +340,183 @@ test.describe("Streaming message actions", () => {
   });
 });
 
+test("a Web file clarification uploads missing orders and submits only the stored reference", async ({
+  page,
+}) => {
+  const question = "Please upload the orders JSON file.";
+  const fields = [
+    {
+      name: "orders",
+      label: "Orders JSON",
+      type: "file",
+      required: true,
+      accept: [".json"],
+    },
+  ];
+  const requestId = "clarification-upload:orders";
+  const tool = {
+    name: "ask_clarification",
+    id: "call-orders",
+    args: { question, fields },
+  };
+  const submissions: unknown[] = [];
+  mockLangGraphAPI(page, {
+    threads: [
+      {
+        thread_id: MOCK_THREAD_ID,
+        title: "Process orders",
+        messages: [
+          { type: "human", id: "start", content: "Can you process the order?" },
+          { type: "ai", id: "ask", content: "", tool_calls: [tool] },
+          {
+            type: "tool",
+            id: requestId,
+            name: tool.name,
+            tool_call_id: tool.id,
+            content: question,
+            artifact: {
+              human_input: {
+                version: 2,
+                kind: "human_input_request",
+                source: tool.name,
+                request_id: requestId,
+                input_mode: "form",
+                question,
+                fields,
+              },
+            },
+          },
+        ],
+      },
+    ],
+    runStreamHandler: (route) => {
+      submissions.push(route.request().postDataJSON());
+      return handleRunStream(route);
+    },
+  });
+  const orders = '[{"order":42}]';
+  await page.route(
+    `**/api/threads/${MOCK_THREAD_ID}/uploads?*`,
+    async (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      expect(params.get("clarification_id")).toBe(requestId);
+      expect(params.get("clarification_field")).toBe("orders");
+      expect(route.request().postDataBuffer()?.toString()).toContain(orders);
+      return route.fulfill({
+        json: {
+          success: true,
+          files: [
+            {
+              filename: "orders_1.json",
+              size: orders.length,
+              clarification_receipt: "verified",
+            },
+          ],
+        },
+      });
+    },
+  );
+  await page.goto(`/workspace/chats/${MOCK_THREAD_ID}`);
+  const card = page.getByTestId("human-input-card");
+  const submit = card.getByRole("button", { name: "Submit" });
+  await expect(submit).toBeDisabled();
+  await card.getByLabel(/Orders JSON/).setInputFiles({
+    name: "orders.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(orders),
+  });
+  await expect(card.getByText("orders_1.json")).toBeVisible();
+  expect(submissions).toHaveLength(0);
+  await submit.click();
+  await expect.poll(() => submissions.length).toBe(1);
+  expect(submissions[0]).toMatchObject({
+    context: { client: { capabilities: { clarification_uploads: true } } },
+    input: {
+      messages: [
+        {
+          additional_kwargs: {
+            human_input_response: {
+              request_id: requestId,
+              value: expect.stringContaining("orders_1.json"),
+              uploads: {
+                orders: { filename: "orders_1.json", receipt: "verified" },
+              },
+            },
+          },
+        },
+      ],
+    },
+  });
+  expect(JSON.stringify(submissions)).not.toContain("42}]");
+});
+
 test.describe("Chat workspace", () => {
   test.beforeEach(async ({ page }) => {
     mockLangGraphAPI(page);
   });
 
+  for (const agent of [false, true]) {
+    test(`inline suggestion stays out of the draft and never submits on acceptance (${agent ? "agent" : "regular"})`, async ({
+      page,
+    }) => {
+      if (agent)
+        mockLangGraphAPI(page, {
+          agents: [
+            { name: "test-agent", description: "Test", system_prompt: "Test" },
+          ],
+        });
+      let runs = 0;
+      let requests = 0;
+      const suggestion = "Compare two examples";
+      page.on("request", (request) => {
+        if (
+          request.method() === "POST" &&
+          request.url().endsWith("/runs/stream")
+        )
+          runs++;
+      });
+      await page.route("**/api/suggestions/config", (route) =>
+        route.fulfill({
+          json: { enabled: true },
+        }),
+      );
+      await page.route("**/api/threads/*/suggestions", (route) => {
+        requests++;
+        const body = route.request().postDataJSON();
+        expect(body).not.toHaveProperty("mode");
+        expect(body).not.toHaveProperty("n");
+        return route.fulfill({ json: { suggestions: [suggestion] } });
+      });
+      await page.goto(
+        agent
+          ? "/workspace/agents/test-agent/chats/new"
+          : "/workspace/chats/new",
+      );
+      const input = page.getByRole("textbox", {
+        name: /how can i assist you/i,
+      });
+      await input.fill("Hello");
+      await sendComposerMessage(page, input);
+      await expect(input).toHaveAttribute("placeholder", suggestion);
+      await expect(input).toHaveValue("");
+      expect(runs).toBe(1);
+      if (agent)
+        await page.getByRole("button", { name: "Accept", exact: true }).click();
+      else await input.press("Tab");
+      await expect(input).toHaveValue(suggestion);
+      expect(await textareaSelection(input)).toEqual([
+        suggestion.length,
+        suggestion.length,
+      ]);
+      expect(runs).toBe(1);
+      expect(requests).toBe(1);
+      await input.pressSequentially(" please");
+      expect((await sendComposerMessage(page, input)).content).toEqual([
+        { type: "text", text: suggestion + " please" },
+      ]);
+      expect(runs).toBe(2);
+    });
+  }
   test("new chat page loads with input box", async ({ page }) => {
     await page.goto("/workspace/chats/new");
 

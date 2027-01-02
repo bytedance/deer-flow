@@ -10,7 +10,9 @@ from sqlalchemy.orm import Mapped, mapped_column
 from deerflow.persistence.base import Base
 from deerflow.persistence.notification_deliveries.model import NotificationDeliveryRow
 
-IM_NOTIFICATION_PROVIDERS = ("feishu", "wecom", "wechat", "qq")
+# Existing DingTalk chat connections predate push support and never opted in.
+_PROVIDER_DEFAULTS = {"feishu": True, "wecom": True, "wechat": True, "qq": True, "dingtalk": False}
+IM_NOTIFICATION_PROVIDERS = tuple(_PROVIDER_DEFAULTS)
 IM_RUNTIME_NOTIFICATION_EVENTS = ("run_completed", "run_failed", "human_input_requested")
 IM_NOTIFICATION_PREFERENCE_KEYS = (*IM_NOTIFICATION_PROVIDERS, *IM_RUNTIME_NOTIFICATION_EVENTS)
 RUNTIME_NOTIFICATION_SOURCE_KINDS = ("run", "human_input_request")
@@ -29,8 +31,7 @@ class ImNotificationPreferenceRow(Base):
 class ImNotificationPreferencesRepository:
     """Independent preference rows; disabling also permanently closes the backlog.
 
-    Missing values preserve the existing connected-channel default for providers
-    (True) while runtime task/goal notification events remain opt-in (False).
+    Missing values use the provider default. Runtime events remain opt-in.
     Browser notifications use a different preference and remain unchanged.
     """
 
@@ -57,12 +58,12 @@ class ImNotificationPreferencesRepository:
             if dialect in ("postgresql", "sqlite"):
                 insert_fn = pg_insert if dialect == "postgresql" else sqlite_insert
                 for key in sorted(IM_NOTIFICATION_PROVIDERS):
-                    await session.execute(insert_fn(ImNotificationPreferenceRow).values(owner_user_id=user_id, provider=key, enabled=True).on_conflict_do_nothing())
+                    await session.execute(insert_fn(ImNotificationPreferenceRow).values(owner_user_id=user_id, provider=key, enabled=_PROVIDER_DEFAULTS[key]).on_conflict_do_nothing())
                 if dialect == "postgresql":
                     statement = statement.order_by(ImNotificationPreferenceRow.provider).with_for_update()
         rows = await session.execute(statement)
         stored = dict(rows.all())
-        result = {provider: stored.get(provider, True) is True for provider in IM_NOTIFICATION_PROVIDERS}
+        result = {provider: stored.get(provider, default) is True for provider, default in _PROVIDER_DEFAULTS.items()}
         for event in IM_RUNTIME_NOTIFICATION_EVENTS:
             if include_events or event in stored:
                 result[event] = stored.get(event, False) is True
@@ -84,6 +85,7 @@ class ImNotificationPreferencesRepository:
             if dialect in ("postgresql", "sqlite"):
                 await self.get_in_session(session, user_id, lock_owner=True)
             insert = pg_insert if dialect == "postgresql" else sqlite_insert
+            disabled_providers = []
             for key, value in sorted(values.items()):
                 if key in IM_RUNTIME_NOTIFICATION_EVENTS and value is None:
                     await session.execute(
@@ -93,7 +95,9 @@ class ImNotificationPreferencesRepository:
                         )
                     )
                     continue
-                enabled = (value is not False) if key in IM_NOTIFICATION_PROVIDERS else (value is True)
+                enabled = _PROVIDER_DEFAULTS[key] if value is None else value
+                if key in IM_NOTIFICATION_PROVIDERS and not enabled:
+                    disabled_providers.append(key)
                 statement = insert(ImNotificationPreferenceRow).values(owner_user_id=user_id, provider=key, enabled=enabled)
                 await session.execute(
                     statement.on_conflict_do_update(
@@ -102,7 +106,6 @@ class ImNotificationPreferencesRepository:
                     )
                 )
             now = datetime.now(UTC)
-            disabled_providers = [key for key, value in values.items() if key in IM_NOTIFICATION_PROVIDERS and value is False]
             if disabled_providers:
                 # Do not merely defer: reopening must never release old notices.
                 # Clear tokens so a late worker cannot overwrite the opt-out.

@@ -117,6 +117,10 @@ class LocalAuthProvider(AuthProvider):
         """Get user by OAuth provider and ID."""
         return await self._repo.get_user_by_oauth(provider, oauth_id)
 
+    async def replace_groups(self, user_id: str, provider: str, groups: frozenset[str]) -> None:
+        """Store the groups the provider asserted at this login."""
+        await self._repo.replace_groups(user_id, provider, groups)
+
     async def count_users(self) -> int:
         """Return total number of registered users."""
         return await self._repo.count_users()

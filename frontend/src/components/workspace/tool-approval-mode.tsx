@@ -16,6 +16,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useI18n } from "@/core/i18n/hooks";
 import {
+  effectiveApprovalMode,
   revokeThreadGrants,
   useToolApprovalFeature,
   type ApprovalMode,
@@ -38,7 +39,7 @@ export function ToolApprovalMode({
   const [revoking, setRevoking] = useState(false);
   const copy = t.humanInput.approval;
   if (!feature.data?.enabled) return null;
-  const mode = value ?? feature.data.default_mode;
+  const mode = effectiveApprovalMode(value, feature.data);
   const labels = {
     ask: copy.modeAsk,
     auto: copy.modeAuto,

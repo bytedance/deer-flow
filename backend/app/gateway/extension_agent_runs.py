@@ -336,7 +336,7 @@ class _BoundAgentRuns:
                 raise AgentRunError(409, "Recipient conversation is busy") from exc
 
     async def configuration_revision(self, *, assistant_ids: list[str], durable: bool = False) -> str:
-        from deerflow.config.agents_config import load_agent_config, load_agent_soul
+        from deerflow.config.agents_config import load_agent_definition
         from deerflow.config.app_config import get_app_config
         from deerflow.config.extensions_config import get_extensions_config
 
@@ -351,13 +351,10 @@ class _BoundAgentRuns:
                     if name == "lead_agent":
                         continue
                     try:
-                        config = load_agent_config(name, user_id=self._user_id)
+                        agent = load_agent_definition(name, user_id=self._user_id)
                     except FileNotFoundError:
-                        config = None
-                    if config is None:
-                        agents[name] = None
-                        continue
-                    agents[name] = [config.model_dump(mode="python"), load_agent_soul(name, user_id=self._user_id)]
+                        agent = None
+                    agents[name] = [agent.config.model_dump(mode="python"), agent.soul] if agent is not None else None
                 value = [get_app_config().model_dump(mode="python"), get_extensions_config().model_dump(mode="python"), names, agents]
                 # JSON-mode Pydantic dumps turn sets into arbitrarily ordered lists.
                 # Keep set identity until encoding so independent hash seeds agree,
@@ -418,12 +415,12 @@ class _BoundAgentRuns:
         return await self._start(thread_id=thread_id, input=input, context=context, idempotency_key=idempotency_key, execution_fence=execution_fence, artifact_imports=artifact_imports)
 
     async def start_coordination_worker(self, *, task_id, execution_id, grant_id):
-        from app.gateway.coordination_workers import WORKER_CONTEXT_KEYS
+        from app.gateway.coordination_workers import WORKER_CONTEXT_KEYS, WORKER_RUN_PERMISSIONS
         from app.gateway.run_models import RunCreateRequest
         from app.gateway.services import start_run
         from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_KEY
         from deerflow.persistence.coordination.sql import TaskConflict, TaskNotFound
-        from deerflow.persistence.coordination.workers import RUN_KEY_PREFIX
+        from deerflow.persistence.coordination.workers import RUN_KEY_PREFIX, ArtifactHandoffError
         from deerflow.persistence.thread_meta.base import THREAD_PROJECT_METADATA_KEY
 
         async with self._request("runs:create") as request:
@@ -431,6 +428,8 @@ class _BoundAgentRuns:
                 worker, frozen, project_id, saved_settings, channel_origin = await request.app.state.coordination_workers.repo.admission(self._user_id, task_id, execution_id)
             except TaskNotFound as exc:
                 raise AgentRunError(404, "Worker task unavailable") from exc
+            except ArtifactHandoffError as exc:
+                raise AgentRunError(422, str(exc)) from exc
             except TaskConflict as exc:
                 raise AgentRunError(409, str(exc)) from exc
         thread_id = worker["thread_id"]
@@ -465,7 +464,7 @@ class _BoundAgentRuns:
                 request.state.run_origin = make_origin("im_channel", provider=channel_origin["provider"])
             request.state.coordination_execution_id = execution_id
             request.state.coordination_grant_id = grant_id
-            coordinator_factory = None
+            agent_factory = None
             if "expected_revision" in frozen:
                 from app.gateway.authz import authorize_model_use
                 from app.gateway.coordinator_agent import build_coordinator_factory
@@ -475,14 +474,27 @@ class _BoundAgentRuns:
                         await asyncio.to_thread(authorize_model_use, model_request.state.user, None, is_internal=False, app_config=app_config)
 
                 workers = request.app.state.coordination_workers
-                coordinator_factory = build_coordinator_factory(workers, self._user_id, task_id, execution_id, grant_id, worker["assistant_id"], check_model_access)
+                agent_factory = build_coordinator_factory(workers, self._user_id, task_id, execution_id, grant_id, worker["assistant_id"], check_model_access, allow_artifact_handoff=settings.get("allow_artifact_handoff") is True)
+            elif handoff := worker.get("artifact_handoff"):
+                from app.gateway.coordinator_agent import build_artifact_worker_factory
+
+                if self._plugin_namespace != "native-coordination" or self._delegation_validator is None:
+                    raise AgentRunError(403, "A delegated worker grant is required")
+
+                async def read_artifact(run_id: str, render: Callable[[bytes], str]) -> str:
+                    async with self._request("threads:read", thread_id) as reader:
+                        if not WORKER_RUN_PERMISSIONS.issubset(reader.state.auth.permissions):
+                            raise AgentRunError(403, "Worker permissions were revoked")
+                        return await reader.app.state.coordination_workers.repo.read_prerequisite_artifact(self._user_id, task_id, execution_id, run_id, grant_id, render=render)
+
+                agent_factory = build_artifact_worker_factory(self._user_id, thread_id, handoff.size, read_artifact)
             record = await start_run(
                 body,
                 thread_id,
                 request,
                 require_existing_thread=True,
                 idempotency_key=RUN_KEY_PREFIX + execution_id,
-                agent_factory_override=coordinator_factory,
+                agent_factory_override=agent_factory,
                 input_message_idempotency_key=planner_input_key,
             )
             return _view(record)
@@ -557,11 +569,17 @@ class _BoundAgentRuns:
         interrupts = [interrupt for task in state.get("tasks", []) for interrupt in task.get("interrupts", []) if isinstance(interrupt, dict)]
         approvals = [interrupt for interrupt in interrupts if is_hitl_approval_payload(interrupt.get("value"))]
         if approvals:
+            from app.gateway.hitl_approval import has_waiting_for_input_run
+
             interrupt_id = approvals[0].get("id")
+            payload = combine_approval_payloads([approval["value"] for approval in approvals])
+            async with self._request("runs:read", thread_id) as request:
+                if not await has_waiting_for_input_run(request, thread_id):
+                    payload = {**payload, "allowed_decisions": ["reject"]}
             return {
                 "kind": "hitl_approval",
                 "resumable_inline": False,
-                "request": combine_approval_payloads([approval["value"] for approval in approvals]),
+                "request": payload,
                 **({"interrupt_id": interrupt_id} if interrupt_id else {}),
             }
         if interrupts:
@@ -598,6 +616,7 @@ class _BoundAgentRuns:
                 read_config=config,
                 enabled=run_context.app_config.hitl_approval.enabled,
                 body=SimpleNamespace(command={"resume": value}),
+                worker=True,
             )
 
     async def coordination_recovery_checkpoint(self, *, thread_id, run_id):
@@ -614,6 +633,14 @@ class _BoundAgentRuns:
                 raise
             # A stopped Run can have no readable checkpoint after restart.
             return None
+
+    async def coordination_approval_pending(self, *, thread_id, checkpoint_id, frozen_input):
+        from app.gateway.deps import get_checkpointer
+        from app.gateway.hitl_approval import matches_unconsumed_approval, worker_approval_checkpoint
+
+        async with self._request("threads:read", thread_id) as request:
+            checkpoint = await worker_approval_checkpoint(get_checkpointer(request), thread_id, checkpoint_id)
+            return checkpoint is not None and matches_unconsumed_approval(checkpoint, frozen_input["command"], frozen_input.get("resumed_interrupt_id"))
 
     async def coordination_artifacts(self, *, thread_id, run_id):
         from app.gateway.artifact_archive import MAX_FILE_BYTES, MAX_FILES, MAX_TOTAL_BYTES
@@ -786,7 +813,18 @@ class _BoundAgentRuns:
                     row = await get_run_store(request).get(run_id, user_id=self._user_id)
                     if row is None or row["thread_id"] != thread_id or row.get("operation_kind", "run") != "run":
                         raise AgentRunError(404, f"Run {run_id} not found")
-                    if row["status"] not in ("pending", "running"):
+                    if row["status"] not in ("pending", "running") and not await self._blocks_next_run(request, run_id):
                         return AgentRun(thread_id, run_id, row["status"], row.get("assistant_id"), row.get("stop_reason"))
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 4)
+
+    async def _blocks_next_run(self, request: Request, run_id: str) -> bool:
+        """Whether this process still rejects a new run because of a stored outcome.
+
+        The worker finishes its cleanup, such as the finalization of a scheduled
+        goal, after the store commits the status.
+        """
+        from app.gateway.deps import get_run_manager
+
+        record = await get_run_manager(request).get(run_id, user_id=self._user_id)
+        return record is not None and (record.status in ("pending", "running") or record.finalizing or record.scheduled_goal_cleanup_pending)

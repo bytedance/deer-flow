@@ -438,6 +438,54 @@ async def test_outage_pause_waits_for_resume_before_dispatching_continuation(tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [False, True], ids=["pause", "resume"])
+async def test_sqlite_lease_recovery_observes_concurrent_outage_control(tmp_path, resume) -> None:
+    repo = await _repo(tmp_path)
+    await _create(repo, count=4, max_live=4, max_running=4, max_attempts=1, continuation={"prompt": "Summarize"})
+    now = datetime.now(UTC) - timedelta(seconds=10)
+    assert len(await repo.claim_items(now=now, lease_owner="lost", lease_seconds=5, limit=1)) == 1
+    first, second, third = await repo.claim_items(now=now, lease_owner="worker", lease_seconds=60, limit=3)
+
+    async def outage(item, at):
+        assert await repo.requeue_item_after_provider_outage(item["id"], lease_owner="worker", error="Unavailable", now=at, refund_attempt=False)
+
+    await outage(first, now)
+    await outage(second, now)
+    if resume:
+        await outage(third, now)
+
+    # Commit the pause or resume in a second session after recovery reads the
+    # parent but before it writes the last expired item.
+    observed = None
+
+    class RecoverySession(AsyncSession):
+        async def execute(self, statement, *args, **kwargs):
+            nonlocal observed
+            result = await super().execute(statement, *args, **kwargs)
+            if observed is None and statement.is_select and statement.column_descriptions[0].get("entity") is SubagentBatchRow:
+                if resume:
+                    await repo.resume_batch("batch-1", user_id="user-1")
+                else:
+                    await outage(third, now + timedelta(seconds=7))
+                observed = await repo.get_batch("batch-1", user_id="user-1")
+            return result
+
+    recovery = SubagentBatchRepository(async_sessionmaker(get_engine(), class_=RecoverySession, expire_on_commit=False))
+    assert await _claim_one(recovery, now + timedelta(seconds=6)) == []
+    assert observed is not None and observed["status"] == ("queued" if resume else "paused")
+    batch = await repo.get_batch("batch-1", user_id="user-1")
+    assert batch["counts"]["failed"] == 4
+    assert batch["status"] == ("failed" if resume else "paused")
+    if not resume:
+        assert batch["pause_reason"] == observed["pause_reason"]
+        assert batch["completed_at"] is None
+        assert await repo.claim_continuations(now=datetime.now(UTC), lease_owner="lead", lease_seconds=60) == []
+        await repo.resume_batch("batch-1", user_id="user-1")
+    claimed = await repo.claim_continuations(now=datetime.now(UTC), lease_owner="lead", lease_seconds=60)
+    assert [row["id"] for row in claimed] == ["batch-1"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("batch_repository", ["sqlite"], indirect=True)
 async def test_concurrent_provider_failures_pause_batch(batch_repository, monkeypatch) -> None:
     repo = batch_repository

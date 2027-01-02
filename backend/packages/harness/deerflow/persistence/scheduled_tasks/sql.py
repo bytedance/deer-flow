@@ -13,11 +13,11 @@ from deerflow.persistence.run import RunRepository
 from deerflow.persistence.run.model import RunRow
 from deerflow.persistence.scheduled_task_runs.finalization import CHECK_FAILURE_CODES, FinalizationObserver, automatic_runs_used, end_condition_reached, finalize_occurrence, finish_task_at_end_condition, is_host_pause_marker, utc
 from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
-from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project, run_metadata_links_occurrence, run_metadata_matches_occurrence
+from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project, cron_resume_day, has_later_cron_cursor, run_metadata_links_occurrence, run_metadata_matches_occurrence, set_next_run
 from deerflow.persistence.scheduled_tasks.model import ACTIVE_RUN_STATUSES, LIVE_TASK_STATUSES, ONCE_TASK_STATUS_BY_RUN_STATUS, TERMINAL_RUN_STATUSES, TERMINAL_TASK_STATUSES, ScheduledTaskRow
 from deerflow.runtime.events.terminal import RecoveryTerminalPublisher, RecoveryTerminalTarget
 from deerflow.scheduler.host_notes import RUN_ERROR_END_REACHED, RUN_ERROR_INTERRUPTED
-from deerflow.scheduler.schedules import canonical_once_run_at
+from deerflow.scheduler.schedules import canonical_once_run_at, comparable_cron_spec
 from deerflow.utils.goal_objective import normalize_goal_objective
 from deerflow.utils.time import coerce_iso
 
@@ -118,8 +118,10 @@ class ScheduledTaskRepository:
         self._finalization_observer = callback
 
     @staticmethod
-    def _row_to_dict(row: ScheduledTaskRow) -> dict[str, Any]:
+    def _row_to_dict(row: ScheduledTaskRow, *, for_dispatch: bool = False) -> dict[str, Any]:
         data = row.to_dict(exclude={"last_occurrence_seq", "unmet_streak_after_seq"})
+        if not for_dispatch:
+            data.pop("cron_cursor_local", None)
         data["subagent_enabled"] = row.subagent_enabled is True
         data["schedule_spec"] = _canonical_schedule_spec(row.schedule_type, row.schedule_spec)
         for key in _TIMESTAMP_KEYS:
@@ -202,10 +204,10 @@ class ScheduledTaskRepository:
             schedule_type=schedule_type,
             schedule_spec=_canonical_schedule_spec(schedule_type, schedule_spec),
             timezone=timezone,
-            next_run_at=next_run_at,
             created_at=now,
             updated_at=now,
         )
+        await set_next_run(row, next_run_at)
         async with self._sf() as session:
             if origin_thread_id is not None:
                 await self._serialize_owner_quota(session, user_id)
@@ -215,18 +217,21 @@ class ScheduledTaskRepository:
             await session.refresh(row)
             return self._row_to_dict(row)
 
-    async def get(self, task_id: str, *, user_id: str) -> dict[str, Any] | None:
+    async def get(self, task_id: str, *, user_id: str, for_schedule_change: bool = False) -> dict[str, Any] | None:
         async with self._sf() as session:
             row = await session.get(ScheduledTaskRow, task_id)
             if row is None or row.user_id != user_id:
                 return None
-            return self._row_to_dict(row)
+            data = self._row_to_dict(row)
+            if for_schedule_change and row.schedule_type == "cron" and row.status in {"paused", "completed"}:
+                data["cron_not_before"] = cron_resume_day(row)
+            return data
 
     async def get_internal(self, task_id: str) -> dict[str, Any] | None:
         """Load a task for the internal queue worker without an auth boundary."""
         async with self._sf() as session:
             row = await session.get(ScheduledTaskRow, task_id)
-            return self._row_to_dict(row) if row is not None else None
+            return self._row_to_dict(row, for_dispatch=True) if row is not None else None
 
     async def list_by_user(self, user_id: str, *, include_latest_occurrence: bool = True) -> list[dict[str, Any]]:
         stmt = select(ScheduledTaskRow).where(ScheduledTaskRow.user_id == user_id).order_by(ScheduledTaskRow.created_at.desc(), ScheduledTaskRow.id.desc())
@@ -406,6 +411,8 @@ class ScheduledTaskRepository:
         updates: dict[str, Any],
         require_mutable: bool = False,
         expected_schedule: dict[str, Any] | None = None,
+        expected_updated_at: datetime | None = None,
+        expected_next_run_at: datetime | None = None,
     ) -> dict[str, Any] | None:
         if updates.get("goal_objective") is not None:
             normalize_goal_objective(updates["goal_objective"])
@@ -421,7 +428,8 @@ class ScheduledTaskRepository:
                     quota_transition = True
             definition_changed = bool({"context_mode", "goal_objective", "prompt", "stop_condition"} & updates.keys())
             reactivation_requested = updates.get("status") == "enabled"
-            lock_required = require_mutable or expected_schedule is not None or quota_transition or definition_changed or reactivation_requested
+            check_times = expected_updated_at is not None or expected_next_run_at is not None
+            lock_required = require_mutable or expected_schedule is not None or check_times or quota_transition or definition_changed or reactivation_requested
             row = await self._lock_task(session, task_id) if lock_required else await session.get(ScheduledTaskRow, task_id)
             if row is None or row.user_id != user_id:
                 return None
@@ -451,20 +459,32 @@ class ScheduledTaskRepository:
                 if active_status is not None:
                     await session.rollback()
                     raise ActiveScheduledTaskMutationConflict(active_status)
+            # An editor can pin the task version or the current occurrence
+            # even on a title-only PATCH, which has no schedule snapshot.
+            for expected, actual in ((expected_updated_at, row.updated_at), (expected_next_run_at, row.next_run_at)):
+                if expected is not None and (actual is None or utc(actual) != utc(expected)):
+                    raise ScheduledTaskChanged("Scheduled task changed during validation. Refresh and try again.")
             if expected_schedule is not None:
                 # PATCH and resume validate the cadence, next occurrence and limits before taking this lock.
                 # Compare the same canonical values returned by get(), including legacy once schedules.
                 current = self._row_to_dict(row)
-                if any(current[key] != expected_schedule[key] for key in ("schedule_type", "schedule_spec", "timezone", "status", "next_run_at", "end_at", "max_runs")):
+                cursor_changed = "cron_not_before" in expected_schedule and cron_resume_day(row) != expected_schedule["cron_not_before"]
+                if cursor_changed or any(current[key] != expected_schedule[key] for key in ("schedule_type", "schedule_spec", "timezone", "status", "next_run_at", "end_at", "max_runs")):
                     raise ScheduledTaskChanged("Scheduled task changed during validation. Refresh and try again.")
+            rescheduled = any(key in updates and updates[key] != getattr(row, key) for key in ("schedule_type", "timezone"))
+            if not rescheduled and "schedule_spec" in updates:
+                spec = updates["schedule_spec"]
+                rescheduled = comparable_cron_spec(spec) != comparable_cron_spec(row.schedule_spec) if row.schedule_type == "cron" else spec != row.schedule_spec
             for key, value in updates.items():
-                if hasattr(row, key):
+                if key not in {"next_run_at", "cron_cursor_local"} and hasattr(row, key):
                     if key == "schedule_spec":
                         value = _canonical_schedule_spec(updates.get("schedule_type", row.schedule_type), value)
                     # Callers pass timestamps back in the serialized form
                     # ``_row_to_dict`` returned (the PATCH route reuses an
                     # interval task's ``next_run_at`` unchanged); bind datetimes.
                     setattr(row, key, _coerce_datetime(value) if key in _TIMESTAMP_KEYS else value)
+            if "next_run_at" in updates or rescheduled:
+                await set_next_run(row, _coerce_datetime(updates.get("next_run_at", row.next_run_at)), rescheduled=rescheduled)
             if moves_boundary:
                 row.unmet_streak_after_seq = row.last_occurrence_seq
             if reactivating:
@@ -551,7 +571,7 @@ class ScheduledTaskRepository:
                 row.status = "running"
                 row.updated_at = datetime.now(UTC)
             await session.commit()
-            return [self._row_to_dict(row) for row in rows]
+            return [self._row_to_dict(row, for_dispatch=True) for row in rows]
 
     async def release_dispatch_lease(
         self,
@@ -675,7 +695,8 @@ class ScheduledTaskRepository:
                 row.status = status
                 if not keep_pause_marker:
                     row.last_error = last_error
-            row.next_run_at = _coerce_datetime(next_run_at)
+            if occurrence is None or not has_later_cron_cursor(row, occurrence):
+                await set_next_run(row, _coerce_datetime(next_run_at), protect_terminal=protect_terminal)
             row.last_run_at = _coerce_datetime(last_run_at)
             row.last_run_id = last_run_id
             row.last_thread_id = last_thread_id

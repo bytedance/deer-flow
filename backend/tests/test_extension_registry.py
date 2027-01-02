@@ -2,10 +2,25 @@
 
 from __future__ import annotations
 
-import pytest
-from deerflow_extension_api import CapabilityLookup, DocumentConverterRegistry, RunEventStoreRegistry, lookup_capability, require_capability
+import functools
 
+import pytest
+from deerflow_extension_api import CapabilityLookup, DocumentConverterRegistry, MemoryBackendRegistry, RunEventStoreRegistry, lookup_capability, require_capability
+
+from deerflow.agents.memory.manager import MemoryManager
 from deerflow.extensions.registry import EMPTY_EXTENSIONS, ExtensionRegistry
+
+
+class _DummyMemoryBackend(MemoryManager):
+    @classmethod
+    def from_config(cls, backend_config, *, mode="middleware", **host_hooks):
+        return cls(backend_config=backend_config, mode=mode)
+
+    def add(self, thread_id, messages, *, agent_name=None, user_id=None, **kwargs):
+        return None
+
+    def get_context(self, user_id=None, *, agent_name=None, thread_id=None, **kwargs):
+        return ""
 
 
 class _Contributor:
@@ -121,6 +136,7 @@ def test_rollback_restores_all_registration_buckets_positionally():
         registry.service(_Contributor("drop-service"))
         registry.routers((_Contributor("drop-router"),))
         registry.run_event_store("drop-store", lambda cfg: object())
+        require_capability(registry, MemoryBackendRegistry).memory_backend("drop-mem", _DummyMemoryBackend)
 
     registry.rollback_to(mark)
     loaded = registry.build()
@@ -131,6 +147,7 @@ def test_rollback_restores_all_registration_buckets_positionally():
     assert loaded.services == ()
     assert loaded.routers == ()
     assert loaded.run_event_store_factories == ()
+    assert loaded.memory_backends == ()
 
 
 def test_registration_order_is_preserved():
@@ -158,6 +175,7 @@ def test_discard_removes_every_entry_of_one_source():
         registry.service(drop)
         registry.routers((drop,))
         registry.run_event_store("drop-store", lambda cfg: object())
+        require_capability(registry, MemoryBackendRegistry).memory_backend("drop-mem", _DummyMemoryBackend)
     registry.discard("bad:install")
     loaded = registry.build()
     assert loaded.middleware_contributors == (("good:install", keep),)
@@ -166,6 +184,7 @@ def test_discard_removes_every_entry_of_one_source():
     assert loaded.services == ()
     assert loaded.routers == ()
     assert loaded.run_event_store_factories == ()
+    assert loaded.memory_backends == ()
 
 
 def test_registering_outside_attributed_to_raises():
@@ -334,3 +353,95 @@ def test_document_converter_conflicts_name_the_first_registrant():
     with registry.attributed_to("ext-b"), pytest.raises(ValueError, match=r"'\.rtf' of converter 'second' is already converted by 'first' from extension ext-a"):
         converters.document_converter("second", [".odt", ".rtf"], _to_markdown)
     assert [name for _, (name, _, _) in registry.build().document_converters] == ["first"]
+
+
+class _AbstractMemoryBackend(MemoryManager):
+    @classmethod
+    def from_config(cls, backend_config, *, mode="middleware", **host_hooks):
+        return cls(backend_config=backend_config, mode=mode)
+
+    def add(self, thread_id, messages, *, agent_name=None, user_id=None, **kwargs):
+        return None
+
+
+class _MismatchedSearchBackend(_DummyMemoryBackend):
+    def search(self, query, top_k=5, *, user_id=None, agent_name=None, category=None):
+        return []
+
+
+def _memory_factory(backend_config, *, mode="middleware", **host_hooks):
+    return _DummyMemoryBackend(backend_config=dict(backend_config), mode=mode)
+
+
+async def _async_gen_factory(*args, **kwargs):
+    yield None
+
+
+def test_memory_backend_handle_is_scoped_and_uses_the_active_install():
+    registry = ExtensionRegistry()
+    backends = lookup_capability(registry, MemoryBackendRegistry)
+    assert backends is not None
+    assert {name for name in dir(backends) if not name.startswith("_")} == {"memory_backend"}
+    # Not part of the baseline registry: only the looked-up handle registers.
+    assert not hasattr(registry, "memory_backend")
+    with pytest.raises(RuntimeError, match="attributed_to"):
+        backends.memory_backend("outside", _DummyMemoryBackend)
+
+    with registry.attributed_to("ext-a"):
+        assert backends.memory_backend("first", _DummyMemoryBackend) is None
+    mark = registry.mark()
+    with registry.attributed_to("ext-a"):
+        backends.memory_backend("second", _DummyMemoryBackend, factory=_memory_factory)
+    registry.rollback_to(mark)
+    with registry.attributed_to("ext-b"):
+        backends.memory_backend("second", _DummyMemoryBackend, factory=_memory_factory)
+    assert registry.build().memory_backends == (
+        ("ext-a", ("first", _DummyMemoryBackend, None)),
+        ("ext-b", ("second", _DummyMemoryBackend, _memory_factory)),
+    )
+    registry.discard("ext-a")
+    assert registry.build().memory_backends == (("ext-b", ("second", _DummyMemoryBackend, _memory_factory)),)
+    assert EMPTY_EXTENSIONS.memory_backends == ()
+
+
+@pytest.mark.parametrize(
+    ("name", "manager_class", "factory", "message"),
+    [
+        ("", _DummyMemoryBackend, None, "Invalid or reserved memory backend name"),
+        ("BadName", _DummyMemoryBackend, None, "Invalid or reserved memory backend name"),
+        ("1bad", _DummyMemoryBackend, None, "Invalid or reserved memory backend name"),
+        ("bad.path", _DummyMemoryBackend, None, "Invalid or reserved memory backend name"),
+        ("a" * 65, _DummyMemoryBackend, None, "Invalid or reserved memory backend name"),
+        (None, _DummyMemoryBackend, None, "Invalid or reserved memory backend name"),
+        ("deermem", _DummyMemoryBackend, None, "Invalid or reserved memory backend name"),
+        ("honcho", _DummyMemoryBackend, None, "Invalid or reserved memory backend name"),
+        ("mem0", _DummyMemoryBackend, None, "Invalid or reserved memory backend name"),
+        ("noop", _DummyMemoryBackend, None, "Invalid or reserved memory backend name"),
+        ("openviking", _DummyMemoryBackend, None, "Invalid or reserved memory backend name"),
+        ("demo", object, None, "concrete MemoryManager subclass"),
+        ("demo", _DummyMemoryBackend(), None, "concrete MemoryManager subclass"),
+        ("demo", _AbstractMemoryBackend, None, "concrete MemoryManager subclass"),
+        ("demo", _MismatchedSearchBackend, None, "supports_search.*inconsistent"),
+        ("demo", _DummyMemoryBackend, "not callable", "synchronous callable"),
+        ("demo", _DummyMemoryBackend, _async_to_markdown, "synchronous callable"),
+        ("demo", _DummyMemoryBackend, _AsyncCallable(), "synchronous callable"),
+        ("demo", _DummyMemoryBackend, functools.partial(_AsyncCallable()), "synchronous callable"),
+        ("demo", _DummyMemoryBackend, _async_gen_factory, "synchronous callable"),
+    ],
+)
+def test_memory_backend_rejections_name_the_cause_and_register_nothing(name, manager_class, factory, message):
+    registry = ExtensionRegistry()
+    backends = require_capability(registry, MemoryBackendRegistry)
+    with registry.attributed_to("ext-a"), pytest.raises(ValueError, match=message):
+        backends.memory_backend(name, manager_class, factory=factory)
+    assert registry.build().memory_backends == ()
+
+
+def test_memory_backend_duplicate_name_names_the_first_registrant():
+    registry = ExtensionRegistry()
+    backends = require_capability(registry, MemoryBackendRegistry)
+    with registry.attributed_to("ext-a"):
+        backends.memory_backend("custom", _DummyMemoryBackend)
+    with registry.attributed_to("ext-b"), pytest.raises(ValueError, match="Duplicate memory backend name 'custom'.*ext-a"):
+        backends.memory_backend("custom", _DummyMemoryBackend, factory=_memory_factory)
+    assert registry.build().memory_backends == (("ext-a", ("custom", _DummyMemoryBackend, None)),)

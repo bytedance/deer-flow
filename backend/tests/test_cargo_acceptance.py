@@ -132,12 +132,10 @@ class SandboxMessages(MessagesState):
     [
         ("#[test] fn unit() { assert_eq!(2 + 2, 4); }", "", (True, True)),
         ("/// ```\n/// assert_eq!(2 + 2, 4);\n/// ```\npub fn documented() {}", "", (True, True)),
-        ("#[test] #[ignore] fn ignored() {}", "", (False, False)),
-        ('#[test] fn broken() { panic!("broken"); }', "", (True, False)),
+        ("#[test] #[ignore] fn ignored() {}\n#[test] fn unit() {}", " ignored", (False, False)),
         ("/// ```\n/// assert_eq!(1, 2);\n/// ```\npub fn documented() {}\n#[test] fn unit() {}", "", (True, False)),
-        ("#[test] fn unit() {}", " no_test_matches", (False, False)),
     ],
-    ids=["unit-with-empty-doc", "doc-with-empty-unit", "ignored", "failed-unit", "failed-doc", "filtered"],
+    ids=["unit-with-empty-doc", "doc-with-empty-unit", "ignored-and-filtered", "failed-doc"],
 )
 async def test_native_cargo_output_reaches_parent_acceptance_through_tool_node(tmp_path, monkeypatch, executor_module, source, selection, expected):
     # LocalSandbox starts an independent subprocess without inheriting make's

@@ -14,8 +14,10 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import socket
 import sqlite3
+import string
 import sys
 import time
 import uuid
@@ -52,7 +54,35 @@ class _InvalidHttpHeader(_InvalidHttpRequest):
     pass
 
 
-_HTTP_TOKEN_CHARS = frozenset("!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+_HTTP_TOKEN_RE = re.compile(r"\A[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z")
+_CTL_EXCEPT_TAB_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+_CTL_EXCEPT_TAB_BYTES_RE = re.compile(rb"[\x00-\x08\x0a-\x1f\x7f]")
+_ASCII_DIGITS_RE = re.compile(r"\A[0-9]+\Z")
+_ASCII_HEX_BYTES_RE = re.compile(rb"\A[0-9A-Fa-f]+\Z")
+_REQUEST_TARGET_RE = re.compile(r"\A[^\x00-\x20\x7f]+\Z")
+_INVALID_HOST_CHARS_RE = re.compile(r"[\x00-\x20\x7f/\\?#@%]")
+_INVALID_AUTHORITY_CHARS_RE = re.compile(r"[\x00-\x20\x7f/\\?#@]")
+_IDNA_DOT_TRANSLATION = str.maketrans("\u3002\uff0e\uff61", "...")
+_IPV4_BASE_DIGITS = {
+    8: frozenset(string.octdigits),
+    10: frozenset(string.digits),
+    16: frozenset(string.hexdigits),
+}
+_FORBIDDEN_TRAILER_HEADERS = frozenset(
+    {
+        "connection",
+        "content-length",
+        "host",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
 
 
 def _connect_db() -> sqlite3.Connection:
@@ -91,13 +121,69 @@ def _connect_db() -> sqlite3.Connection:
 
 
 def normalize_host(raw: str) -> str | None:
-    host = raw.strip().lower().rstrip(".")
-    if not host or len(host) > 253 or any(char in host for char in "/\\\x00\r\n"):
+    if not raw or _INVALID_HOST_CHARS_RE.search(raw):
+        return None
+    host = raw.translate(_IDNA_DOT_TRANSLATION).lower().rstrip(".")
+    if not host or len(host) > 253:
         return None
     try:
-        return host.encode("idna").decode("ascii")
+        ascii_host = host.encode("idna").decode("ascii")
     except UnicodeError:
         return None
+    if not ascii_host or len(ascii_host) > 253 or _INVALID_HOST_CHARS_RE.search(ascii_host):
+        return None
+    return ascii_host
+
+
+def _decode_ipv4_literal(host: str) -> ipaddress.IPv4Address | None:
+    """Recognize decimal, octal, hex, and shorthand IPv4 spellings.
+
+    Mirrors ``deerflow.community.url_safety._decode_result_ipv4`` (plus WHATWG
+    empty ``0x`` = 0 and leading-zero decimal fallbacks like ``08.0.0.1``)
+    without importing ``url_safety`` so this module stays self-contained inside
+    the sidecar container.
+    """
+    parts = host.split(".")
+    if not 1 <= len(parts) <= 4:
+        return None
+    values: list[int] = []
+    for part in parts:
+        if part.startswith(("0x", "0X")):
+            digits = part[2:]
+            if any(ch not in _IPV4_BASE_DIGITS[16] for ch in digits):
+                return None
+            values.append(int(digits, 16) if digits else 0)
+        elif part.startswith("0") and len(part) > 1:
+            digits = part[1:]
+            if all(ch in _IPV4_BASE_DIGITS[8] for ch in digits):
+                values.append(int(digits, 8))
+            elif all(ch in _IPV4_BASE_DIGITS[10] for ch in digits):
+                values.append(int(part, 10))
+            else:
+                return None
+        else:
+            if not part or any(ch not in _IPV4_BASE_DIGITS[10] for ch in part):
+                return None
+            values.append(int(part, 10))
+    *leading, last = values
+    if any(not 0 <= value <= 255 for value in leading):
+        return None
+    remaining_bits = 8 * (4 - len(leading))
+    if not 0 <= last < 1 << remaining_bits:
+        return None
+    result = 0
+    for value in leading:
+        result = result << 8 | value
+    return ipaddress.IPv4Address(result << remaining_bits | last)
+
+
+def _is_ip_literal(host: str) -> bool:
+    candidate = host.split("%", 1)[0]
+    try:
+        ipaddress.ip_address(candidate)
+        return True
+    except ValueError:
+        return _decode_ipv4_literal(candidate) is not None
 
 
 def domain_matches(host: str, rule: str) -> bool:
@@ -390,9 +476,9 @@ def _parse_http_header_fields(header_lines: list[str]) -> list[tuple[str, str, s
         if line.startswith((" ", "\t")) or ":" not in line:
             raise _InvalidHttpHeader("Obsolete or malformed HTTP headers are not supported")
         raw_name, raw_value = line.split(":", 1)
-        if not raw_name or any(char not in _HTTP_TOKEN_CHARS for char in raw_name):
+        if not _HTTP_TOKEN_RE.fullmatch(raw_name):
             raise _InvalidHttpHeader("HTTP field names must use token characters followed immediately by a colon")
-        if any((ord(char) < 0x20 and char != "\t") or ord(char) == 0x7F for char in raw_value):
+        if _CTL_EXCEPT_TAB_RE.search(raw_value):
             raise _InvalidHttpHeader("HTTP field values cannot contain control characters")
         fields.append((raw_name, raw_name.lower(), raw_value.strip(" \t")))
     return fields
@@ -410,15 +496,18 @@ def _http_request_body_framing(header_fields: list[tuple[str, str, str]]) -> tup
         return ("chunked", 0)
     if not content_lengths:
         return ("fixed", 0)
-    if len(content_lengths) != 1 or not content_lengths[0].isdigit():
+    if len(content_lengths) != 1 or not _ASCII_DIGITS_RE.fullmatch(content_lengths[0]):
         raise _InvalidHttpBody("Content-Length must be one non-negative decimal integer")
-    return ("fixed", int(content_lengths[0]))
+    try:
+        return ("fixed", int(content_lengths[0]))
+    except ValueError as exc:
+        raise _InvalidHttpBody("Content-Length must be one non-negative decimal integer") from exc
 
 
 def _build_http_outbound_header(method: str, path: str, version: str, header_fields: list[tuple[str, str, str]]) -> bytes:
     """Strip proxy/hop headers and force the one-request upstream connection closed."""
     connection_tokens = {token.strip().lower() for _raw_name, name, value in header_fields if name == "connection" for token in value.split(",") if token.strip()}
-    if any(any(char not in _HTTP_TOKEN_CHARS for char in token) for token in connection_tokens):
+    if any(not _HTTP_TOKEN_RE.fullmatch(token) for token in connection_tokens):
         raise _InvalidHttpHeader("Connection header options must use HTTP token characters")
     if connection_tokens & {"host", "content-length", "transfer-encoding"}:
         raise _InvalidHttpBody("Connection cannot remove request framing headers")
@@ -453,8 +542,12 @@ async def _copy_chunked_request_body(reader: asyncio.StreamReader, writer: async
         line = await asyncio.wait_for(reader.readuntil(b"\r\n"), timeout=15)
         if len(line) > MAX_HEADER_BYTES:
             raise _InvalidHttpBody("Chunk header is too large")
-        size_token = line[:-2].split(b";", 1)[0].strip()
-        if not size_token or any(value not in b"0123456789abcdefABCDEF" for value in size_token):
+        raw_line = line[:-2]
+        if _CTL_EXCEPT_TAB_BYTES_RE.search(raw_line):
+            raise _InvalidHttpBody("Chunk header cannot contain bare CR, LF, or control characters")
+        raw_size, sep, _ext = raw_line.partition(b";")
+        size_token = raw_size.rstrip(b" \t") if sep else raw_size
+        if not _ASCII_HEX_BYTES_RE.fullmatch(size_token):
             raise _InvalidHttpBody("Invalid chunk size")
         size = int(size_token, 16)
         writer.write(line)
@@ -474,21 +567,68 @@ async def _copy_chunked_request_body(reader: asyncio.StreamReader, writer: async
             trailer_bytes += len(trailer)
             if trailer_bytes > MAX_HEADER_BYTES:
                 raise _InvalidHttpBody("Chunk trailers are too large")
-            if trailer != b"\r\n" and (trailer.startswith((b" ", b"\t")) or b":" not in trailer):
-                raise _InvalidHttpBody("Invalid chunk trailer")
+            if trailer != b"\r\n":
+                try:
+                    parsed_trailer = _parse_http_header_fields([trailer[:-2].decode("latin-1")])
+                except _InvalidHttpHeader as exc:
+                    raise _InvalidHttpBody("Invalid chunk trailer") from exc
+                if not parsed_trailer or parsed_trailer[0][1] in _FORBIDDEN_TRAILER_HEADERS:
+                    raise _InvalidHttpBody("Invalid chunk trailer")
             writer.write(trailer)
             await writer.drain()
             if trailer == b"\r\n":
                 return
 
 
-def _parse_authority(authority: str, default_port: int) -> tuple[str, int] | None:
-    parsed = urlsplit("//" + authority)
-    try:
-        port = parsed.port or default_port
-    except ValueError:
+def _parse_port(raw_port: str) -> int | None:
+    if not _ASCII_DIGITS_RE.fullmatch(raw_port) or raw_port.startswith("0") or len(raw_port) > 5:
         return None
-    host = normalize_host(parsed.hostname or "")
+    port = int(raw_port)
+    return port if 1 <= port <= 65535 else None
+
+
+def _parse_authority(authority: str, default_port: int) -> tuple[str, int] | None:
+    if not authority or _INVALID_AUTHORITY_CHARS_RE.search(authority):
+        return None
+    if authority.startswith("["):
+        closing = authority.find("]")
+        if closing == -1:
+            return None
+        raw_host = authority[1:closing]
+        rest = authority[closing + 1 :]
+        if "[" in raw_host or "]" in raw_host:
+            return None
+        if not rest:
+            port = default_port
+        elif rest.startswith(":"):
+            parsed_port = _parse_port(rest[1:])
+            if parsed_port is None:
+                return None
+            port = parsed_port
+        else:
+            return None
+        host = normalize_host(raw_host)
+        if host is None:
+            return None
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            return None
+        return host, port
+    if "[" in authority or "]" in authority:
+        return None
+    if ":" in authority:
+        raw_host, _sep, raw_port = authority.rpartition(":")
+        if ":" in raw_host:
+            return None
+        parsed_port = _parse_port(raw_port)
+        if parsed_port is None:
+            return None
+        port = parsed_port
+    else:
+        raw_host = authority
+        port = default_port
+    host = normalize_host(raw_host)
     if host is None:
         return None
     return host, port
@@ -525,16 +665,25 @@ async def _read_tls_client_hello(reader: asyncio.StreamReader) -> tuple[str, byt
     hello = memoryview(handshake)[4:expected_handshake_size]
     try:
         offset = 2 + 32
+        if offset >= len(hello):
+            return None
         offset += 1 + hello[offset]
+        if offset + 2 > len(hello):
+            return None
         cipher_size = int.from_bytes(hello[offset : offset + 2], "big")
         offset += 2 + cipher_size
+        if offset >= len(hello):
+            return None
         offset += 1 + hello[offset]
+        if offset + 2 > len(hello):
+            return None
         extensions_size = int.from_bytes(hello[offset : offset + 2], "big")
         offset += 2
         extensions_end = offset + extensions_size
-        if extensions_end > len(hello):
+        if extensions_end != len(hello):
             return None
         sni: str | None = None
+        seen_sni_extension = False
         while offset + 4 <= extensions_end:
             extension_type = int.from_bytes(hello[offset : offset + 2], "big")
             extension_size = int.from_bytes(hello[offset + 2 : offset + 4], "big")
@@ -547,20 +696,36 @@ async def _read_tls_client_hello(reader: asyncio.StreamReader) -> tuple[str, byt
             # with the approved CONNECT host without TLS interception.
             if extension_type in {0xFE0D, 0xFFCE}:
                 return None
-            if extension_type != 0 or len(extension) < 5:
+            if extension_type != 0:
                 continue
+            # RFC 5246 §7.4.1.4 / RFC 8446 §4.2 forbid duplicate extensions and
+            # RFC 6066 §3 forbids duplicate host_name entries inside SNI.
+            if seen_sni_extension or len(extension) < 5:
+                return None
+            seen_sni_extension = True
             names_size = int.from_bytes(extension[0:2], "big")
+            if names_size == 0 or 2 + names_size != len(extension):
+                return None
             cursor = 2
-            while cursor + 3 <= 2 + names_size and cursor + 3 <= len(extension):
+            while cursor < len(extension):
+                if cursor + 3 > len(extension):
+                    return None
                 name_type = extension[cursor]
                 name_size = int.from_bytes(extension[cursor + 1 : cursor + 3], "big")
                 cursor += 3
-                if cursor + name_size > len(extension):
+                if name_size == 0 or cursor + name_size > len(extension):
                     return None
                 if name_type == 0:
-                    sni = normalize_host(bytes(extension[cursor : cursor + name_size]).decode("ascii"))
-                    break
+                    if sni is not None:
+                        return None
+                    raw_sni = bytes(extension[cursor : cursor + name_size]).decode("ascii")
+                    normalized_sni = normalize_host(raw_sni)
+                    if normalized_sni is None or _is_ip_literal(normalized_sni):
+                        return None
+                    sni = normalized_sni
                 cursor += name_size
+        if offset != extensions_end:
+            return None
         return (sni, bytes(wire)) if sni is not None else None
     except (IndexError, UnicodeDecodeError, ValueError):
         return None
@@ -581,6 +746,9 @@ async def handle_proxy(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
     except ValueError:
         await _reject(writer, "400 Bad Request", "Invalid proxy request line")
         return
+    if not _HTTP_TOKEN_RE.fullmatch(method) or not _REQUEST_TARGET_RE.fullmatch(target):
+        await _reject(writer, "400 Bad Request", "Invalid proxy request line")
+        return
     if version not in {"HTTP/1.0", "HTTP/1.1"}:
         await _reject(writer, "400 Bad Request", "Unsupported HTTP version")
         return
@@ -593,23 +761,28 @@ async def handle_proxy(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
     method = method.upper()
     if method == "CONNECT":
         parsed = _parse_authority(target, 443)
-        if parsed is None or parsed[1] != 443:
+        if parsed is None:
+            await _reject(writer, "400 Bad Request", "Invalid CONNECT authority")
+            return
+        if parsed[1] != 443:
             await _reject(writer, "403 Forbidden", "Only HTTPS CONNECT on port 443 is supported")
             return
         host, port = parsed
         outbound_header = None
     else:
+        if "#" in target:
+            await _reject(writer, "400 Bad Request", "HTTP request target cannot contain a fragment")
+            return
         parsed_url = urlsplit(target)
-        if parsed_url.scheme.lower() != "http" or not parsed_url.hostname:
+        if parsed_url.scheme.lower() != "http" or not parsed_url.netloc:
             await _reject(writer, "403 Forbidden", "Only HTTP absolute-form requests and HTTPS CONNECT are supported")
             return
-        try:
-            port = parsed_url.port or 80
-        except ValueError:
-            await _reject(writer, "400 Bad Request", "Invalid destination port")
+        parsed_target = _parse_authority(parsed_url.netloc, 80)
+        if parsed_target is None:
+            await _reject(writer, "400 Bad Request", "Invalid destination authority")
             return
-        host = normalize_host(parsed_url.hostname)
-        if host is None or port != 80:
+        host, port = parsed_target
+        if port != 80:
             await _reject(writer, "403 Forbidden", "Only HTTP on port 80 is supported")
             return
         path = parsed_url.path or "/"
@@ -630,11 +803,7 @@ async def handle_proxy(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
             await _reject(writer, "400 Bad Request", str(exc))
             return
 
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        pass
-    else:
+    if _is_ip_literal(host):
         await _reject(writer, "403 Forbidden", "IP-literal destinations are not allowed by sandbox network policy")
         return
     try:

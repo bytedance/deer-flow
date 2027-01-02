@@ -31,7 +31,11 @@ from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 from deerflow.persistence.user.im_notifications import DISABLED_BY_OWNER, ImNotificationPreferencesRepository
 
 _FEISHU_ORIGIN = {"provider": "feishu", "account_id": "ou_owner", "chat_id": "oc_private"}
-HEAD = "0069_batch_recovery"
+HEAD = "0073_run_final_output"
+CRON_CURSOR_REVISION = "0072_scheduled_cron_cursor"
+BATCH_CLAIM_ORDER_REVISION = "0071_batch_claim_order_index"
+GROUP_SHARED_AGENTS_REVISION = "0070_group_shared_agents"
+BATCH_RECOVERY_REVISION = "0069_batch_recovery"
 COORDINATION_REVISION = "0068_coordination_parent_thread"
 
 
@@ -87,29 +91,30 @@ async def _finish(repo, task, *, covered_input_seq=None, outcome=TaskStatus.SUCC
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", [TaskStatus.SUCCEEDED, TaskStatus.FAILED, TaskStatus.CANCELLED, "worker-error"])
-@pytest.mark.parametrize("enabled", [True, False])
-async def test_channel_completion_obeys_preference_at_settlement(repo, outcome, enabled):
+async def test_channel_completion_obeys_preference_at_settlement(repo, outcome):
     workers = CoordinationWorkerRepository(repo._sessions)
     preferences = ImNotificationPreferencesRepository(repo._sessions)
-    task = await workers.create("alice", request_id="feishu", objective="Review", coordinator=True, channel_origin=_FEISHU_ORIGIN)
-    task_id = task["id"]
-    await preferences.patch("alice", {"feishu": enabled})
-    if outcome == "worker-error":
-        _, execution, _ = await workers.prepare("alice", task_id, "lead_agent")
-        assert await workers.settle("alice", task_id, execution["id"], None, "error", [])
-        outcome = TaskStatus.FAILED
-    elif outcome == TaskStatus.CANCELLED:
-        cancelling = await workers.request_cancel("alice", task_id, expected_revision=task["revision"])
-        await workers.confirm_cancel("alice", task_id, execution_epoch=cancelling["execution_epoch"])
-    else:
-        running = await workers.start("alice", task_id, expected_revision=task["revision"])
-        await _finish(workers, running, outcome=outcome)
-    await preferences.patch("alice", {"feishu": True})
+    expected = TaskStatus.FAILED if outcome == "worker-error" else outcome
+    # Opted out first: enabling notifications later must not announce that task.
+    for enabled in (False, True):
+        task = await workers.create("alice", request_id=f"feishu-{enabled}", objective="Review", coordinator=True, channel_origin=_FEISHU_ORIGIN)
+        task_id = task["id"]
+        await preferences.patch("alice", {"feishu": enabled})
+        if outcome == "worker-error":
+            _, execution, _ = await workers.prepare("alice", task_id, "lead_agent")
+            assert await workers.settle("alice", task_id, execution["id"], None, "error", [])
+        elif outcome == TaskStatus.CANCELLED:
+            cancelling = await workers.request_cancel("alice", task_id, expected_revision=task["revision"])
+            await workers.confirm_cancel("alice", task_id, execution_epoch=cancelling["execution_epoch"])
+        else:
+            running = await workers.start("alice", task_id, expected_revision=task["revision"])
+            await _finish(workers, running, outcome=outcome)
+        await preferences.patch("alice", {"feishu": True})
 
-    assert (await workers.get("alice", task_id))["status"] == outcome
-    async with repo._sessions() as session:
-        rows = (await session.scalars(select(NotificationDeliveryRow))).all()
-    assert [(row.source_key, row.event, row.status) for row in rows] == ([(task_id, outcome, "pending")] if enabled else [])
+        assert (await workers.get("alice", task_id))["status"] == expected
+        async with repo._sessions() as session:
+            rows = (await session.scalars(select(NotificationDeliveryRow))).all()
+        assert [(row.source_key, row.event, row.status) for row in rows] == ([(task_id, expected, "pending")] if enabled else [])
 
 
 @pytest.mark.asyncio
@@ -396,7 +401,11 @@ async def test_coordination_migration_matches_model_and_downgrades(database):
     script = ScriptDirectory.from_config(config)
     assert script.get_current_head() == HEAD
     assert bootstrap._get_head_revision() == HEAD
-    assert script.get_revision(HEAD).down_revision == COORDINATION_REVISION
+    assert script.get_revision(HEAD).down_revision == CRON_CURSOR_REVISION
+    assert script.get_revision(CRON_CURSOR_REVISION).down_revision == BATCH_CLAIM_ORDER_REVISION
+    assert script.get_revision(BATCH_CLAIM_ORDER_REVISION).down_revision == GROUP_SHARED_AGENTS_REVISION
+    assert script.get_revision(GROUP_SHARED_AGENTS_REVISION).down_revision == BATCH_RECOVERY_REVISION
+    assert script.get_revision(BATCH_RECOVERY_REVISION).down_revision == COORDINATION_REVISION
     assert script.get_revision(COORDINATION_REVISION).down_revision == provider_backoff_revision
     assert script.get_revision(provider_backoff_revision).down_revision == task_list_index_revision
     assert script.get_revision(task_list_index_revision).down_revision == batch_item_retry_revision
@@ -459,7 +468,7 @@ async def test_coordination_migration_matches_model_and_downgrades(database):
         tables_after = await conn.run_sync(lambda sync: set(inspect(sync).get_table_names()))
         columns_after = await conn.run_sync(lambda sync: {item["name"] for item in inspect(sync).get_columns("coord_tasks")})
         indexes_after = await conn.run_sync(lambda sync: {index["name"] for index in inspect(sync).get_indexes("coord_tasks")})
-        assert tables_after == tables_before
+        assert tables_after == tables_before - {"user_groups", "agent_shares"}
         assert columns_after == columns_at_0066
         assert indexes_after == indexes_at_0066 - {task_list_index.name}
         assert "channel_origin" in columns_after
@@ -560,6 +569,8 @@ async def test_coordinator_decision_is_atomic_idempotent_and_fenced(database, ch
         return
     with pytest.raises(TaskConflict, match="dependencies"):
         await workers.submit_task_decision(*args, [first, {**second, "depends_on": ["missing"]}])
+    with pytest.raises(TaskConflict):
+        await workers.submit_task_decision(*args, [first, {**second, "artifact_from": "research"}])
     assert (await workers.view("alice", task_id))["children"] == []
     await workers.set_grant("alice", task_id, None)
     with pytest.raises(PermissionError):
@@ -578,6 +589,213 @@ async def test_coordinator_decision_is_atomic_idempotent_and_fenced(database, ch
     with pytest.raises(TaskConflict, match="no longer current"):
         await workers.submit_task_decision(*args, [first, second])
     assert await workers.prepare("alice", decision["research"]) is None
+
+
+async def _stage_artifact_handoff(repo, *, files=1, content=b"\xff\x00immutable", wrong_digest=False, enabled=True, selected=True):
+    from hashlib import sha256
+
+    from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, RUN_KEY_PREFIX
+    from deerflow.persistence.run import RunRepository
+
+    workers = CoordinationWorkerRepository(repo._sessions)
+    runs = RunRepository(repo._sessions)
+    grant = {"id": "grant", "authority": {"source": "auth_disabled"}, "channel": None, "expires_at": await workers.now() + 3600}
+
+    async def admit(turn, run_id):
+        assignment, execution, _ = turn
+        await runs.create_thread_operation_atomic(
+            run_id,
+            thread_id=assignment["thread_id"],
+            user_id="alice",
+            owner_worker_id="gateway",
+            lease_expires_at=None,
+            idempotency_key=RUN_KEY_PREFIX + execution["id"],
+            metadata={RUN_GRANT_METADATA: grant["id"]},
+        )
+        return execution["id"]
+
+    async def start(turn, run_id):
+        execution_id = await admit(turn, run_id)
+        assert await runs.start_run(run_id)
+        return execution_id
+
+    root, turn = await workers.create_and_prepare("alice", "lead_agent", request_id="plan", objective="Review", initial_grant=grant, coordinator=True, run_settings={"allow_artifact_handoff": enabled})
+    plan_id = await start(turn, "planner")
+    plan_args = ("alice", root["id"], plan_id, "planner", grant["id"])
+    source = {"key": "data", "assistant_id": "lead_agent", "objective": "Produce", "depends_on": []}
+    consumer = {"key": "answer", "assistant_id": "lead_agent", "objective": "Analyze", "depends_on": ["data"], "artifact_from": "data"}
+    with pytest.raises(TaskConflict):
+        await workers.submit_task_decision(*plan_args, [source, {**consumer, "depends_on": []}])
+    if not selected:
+        consumer.pop("artifact_from")
+    ids = await workers.submit_task_decision(*plan_args, [source, consumer])
+    await runs.update_status("planner", "success")
+    delivery = await start(await workers.prepare("alice", ids["data"]), "producer")
+    await runs.update_status("producer", "success")
+    digest = sha256(b"wrong" if wrong_digest else content).hexdigest()
+    await workers.settle("alice", ids["data"], delivery, "producer", "success", [(f"/mnt/user-data/outputs/data-{index}", digest, content) for index in range(files)])
+    return SimpleNamespace(workers=workers, runs=runs, admit=admit, start=start, grant=grant, root=root["id"], child=ids["answer"], delivery=delivery, source=ids["data"], content=content, digest=digest)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("enabled", "selected"), [(False, False), (True, False), (True, True)])
+async def test_new_coordinator_input_blocks_only_selected_artifact_handoffs(repo, enabled, selected):
+    plan = await _stage_artifact_handoff(repo, enabled=enabled, selected=selected)
+    await plan.workers.append_input("alice", plan.root, request_id="change", content="One more thing")
+    turn = await plan.workers.prepare("alice", plan.child)
+    if selected:
+        assert turn is None
+        assert (await plan.workers.view("alice", plan.child))["execution"]["status"] == "admission_failed"
+        return
+    assert turn is not None
+    assignment, frozen, *_ = await plan.workers.admission("alice", plan.child, turn[1]["id"])
+    assert "artifact_handoff" not in assignment
+    assert frozen == {"messages": [{"role": "user", "content": "Analyze"}], "collect_result": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("files", "size"), [(0, 0), (2, 1), (1, 8193)], ids=["missing", "multiple", "oversize"])
+async def test_artifact_handoff_requires_one_small_file(repo, files, size):
+    plan = await _stage_artifact_handoff(repo, files=files, content=b"x" * size)
+    assert await plan.workers.prepare("alice", plan.child) is None
+    view = await plan.workers.view("alice", plan.child)
+    assert view["task"]["status"] == "failed"
+    assert view["execution"]["error"] and view["execution"]["run_id"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cause", ["missing", "wrong-id", "extra-field", "wrong-project"])
+async def test_artifact_handoff_rejects_lost_or_substituted_binding(repo, cause):
+    from deerflow.persistence.coordination.model import CoordinationExecutionRow, CoordinationTaskRow
+
+    plan = await _stage_artifact_handoff(repo)
+    _, execution, _ = await plan.workers.prepare("alice", plan.child)
+    async with repo._sessions.begin() as session:
+        row = await session.get(CoordinationExecutionRow, execution["id"])
+        if cause == "wrong-project":
+            (await session.get(CoordinationTaskRow, plan.source)).project_id = "another-project"
+        elif cause == "missing":
+            row.decision = None
+        else:
+            field = "artifact_id" if cause == "wrong-id" else "content"
+            row.decision = {"artifact_handoff": {**row.decision["artifact_handoff"], field: "substituted"}}
+    if cause == "extra-field":
+        assert "artifact_handoff" not in (await plan.workers.view("alice", plan.child))["execution"]
+    with pytest.raises(TaskConflict):
+        await plan.workers.admission("alice", plan.child, execution["id"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cause", ["digest", "stale-plan", "cancel", "revoked", "wrong-project", "wrong-run-key"])
+async def test_artifact_handoff_rechecks_the_live_plan_on_read(repo, cause):
+    from deerflow.persistence.coordination.model import CoordinationTaskRow
+    from deerflow.persistence.run.model import RunRow
+
+    plan = await _stage_artifact_handoff(repo, wrong_digest=cause == "digest")
+    workers = plan.workers
+    execution_id = await plan.start(await workers.prepare("alice", plan.child), "reader")
+    if cause == "stale-plan":
+        await workers.append_input("alice", plan.root, request_id="change", content="Make a new plan")
+    elif cause == "cancel":
+        await workers.request_cancel("alice", plan.root, expected_revision=(await workers.get("alice", plan.root))["revision"])
+    elif cause == "revoked":
+        await workers.set_grant("alice", plan.root, None)
+    elif cause == "wrong-project":
+        async with repo._sessions.begin() as session:
+            (await session.get(CoordinationTaskRow, plan.source)).project_id = "another-project"
+    elif cause == "wrong-run-key":
+        async with repo._sessions.begin() as session:
+            (await session.get(RunRow, "reader")).idempotency_key = "unrelated"
+    with pytest.raises((PermissionError, TaskConflict)):
+        await workers.read_prerequisite_artifact("alice", plan.child, execution_id, "reader", plan.grant["id"])
+    assert (await workers.view("alice", plan.child))["execution"]["artifact_handoff"]["last_read_execution_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_artifact_handoff_survives_shutdown_before_start_with_queued_input(repo):
+    from deerflow.persistence.coordination.workers import WORKER_SHUTDOWN
+
+    plan = await _stage_artifact_handoff(repo)
+    workers, child, runs = plan.workers, plan.child, plan.runs
+    await workers.append_input("alice", child, request_id="before", content="Cover Q2")
+    first = await workers.prepare("alice", child)
+    original, *_ = await workers.admission("alice", child, first[1]["id"])
+    pending = await plan.admit(first, "pending")
+    await workers.append_input("alice", child, request_id="later", content="Use Spanish")
+    assert await runs.update_status("pending", "interrupted", stop_reason=WORKER_SHUTDOWN)
+
+    assert await workers.recover_checkpoint("alice", child, pending, "pending", None)
+    assert await workers.run_for_input("alice", child, 1) is None
+    retry = await workers.prepare("alice", child)
+    assignment, frozen, *_ = await workers.admission("alice", child, retry[1]["id"])
+    assert assignment["artifact_handoff"] == original["artifact_handoff"]
+    assert retry[1]["covered_seq"] == 2
+    assert frozen["collect_result"] is True
+    assert [message["content"] for message in frozen["messages"]] == ["Analyze", "Cover Q2", "Use Spanish"]
+
+    current = await plan.start(retry, "replacement")
+    assert await workers.run_for_input("alice", child, 1) == "replacement"
+    assert await workers.run_for_input("alice", child, 2) == "replacement"
+    assert await workers.read_prerequisite_artifact("alice", child, current, "replacement", plan.grant["id"]) == plan.content
+    assert (await workers.view("alice", child))["execution"]["artifact_handoff"]["last_read_execution_id"] == current
+    assert await runs.update_status("replacement", "interrupted", stop_reason=WORKER_SHUTDOWN)
+    assert not await workers.recover_checkpoint("alice", child, current, "replacement", None)
+
+
+@pytest.mark.asyncio
+async def test_artifact_handoff_follows_checkpoint_and_clarification_turns(repo):
+    plan = await _stage_artifact_handoff(repo)
+    workers, child, runs, grant = plan.workers, plan.child, plan.runs, plan.grant
+    first = await workers.prepare("alice", child)
+    assert first == await workers.prepare("alice", child)
+    (artifact,) = await workers.list_artifacts("alice", plan.source, limit=1, offset=0)
+    ref = {"source_task_id": plan.source, "source_execution_id": plan.delivery, "artifact_id": artifact["id"], "source_path": artifact["source_path"], "sha256": plan.digest, "size": len(plan.content), "last_read_execution_id": None}
+
+    async def handoff():
+        return (await workers.view("alice", child))["execution"]["artifact_handoff"]
+
+    assert await handoff() == ref
+    _, graph_input, *_ = await workers.admission("alice", child, first[1]["id"])
+    assert graph_input == {"messages": [{"role": "user", "content": "Analyze"}], "collect_result": True}
+    original = await plan.start(first, "reader")
+    read = workers.read_prerequisite_artifact
+    assert await read("alice", child, original, "reader", grant["id"]) == plan.content
+    ref["last_read_execution_id"] = original
+    assert await workers.recover_checkpoint("alice", child, original, "reader", "checkpoint")
+    await runs.update_status("reader", "interrupted")
+    second = await workers.prepare("alice", child)
+    assert await handoff() == ref
+    resumed = await plan.start(second, "resumed")
+    await workers.settle("alice", child, resumed, "resumed", "waiting_for_clarification", [])
+    await runs.update_status("resumed", "success")
+    third = await workers.resume("alice", child, key="reply", value="Check again", clarification=True, expected_execution_id=resumed)
+    assert await handoff() == ref
+    current = await plan.start(third, "answer")
+
+    args = ("alice", child, current, "answer", grant["id"])
+    with pytest.raises(TaskNotFound):
+        await read("bob", *args[1:])
+    for invalid in [(original, "reader", grant["id"]), (current, "producer", grant["id"]), (current, "answer", "stale")]:
+        with pytest.raises((PermissionError, TaskConflict)):
+            await read("alice", child, *invalid)
+    assert await read(*args) == plan.content
+    assert await read(*args) == plan.content
+    assert await handoff() == {**ref, "last_read_execution_id": current}
+    await workers.set_grant("alice", plan.root, {**grant, "id": "rotated"})
+    with pytest.raises(PermissionError):
+        await read(*args)
+    with pytest.raises(PermissionError):
+        await read(*args[:-1], "rotated")
+    await workers.settle("alice", child, current, "answer", "waiting_for_input", [], pause_kind="clarification")
+    await runs.update_status("answer", "success")
+    await workers.append_clarification("alice", child, request_id="reply-again", content="Continue", execution_id=current)
+    followup = await workers.prepare("alice", child)
+    assert (await workers.view("alice", child))["execution"]["pause_kind"] is None
+    assert await handoff() == {**ref, "last_read_execution_id": current}
+    grant["id"] = "rotated"
+    final = await plan.start(followup, "continued")
+    assert await read("alice", child, final, "continued", "rotated") == plan.content
+    assert await handoff() == {**ref, "last_read_execution_id": final}
 
 
 @pytest.mark.asyncio
@@ -716,6 +934,39 @@ async def test_worker_admission_is_atomic_with_cancellation_and_replay(database)
         assert (receipt["status"], receipt["run_id"]) == ("admitted", "native")
     with pytest.raises(ConflictError):
         await runs.create_thread_operation_atomic("late", **kwargs, idempotency_key=RUN_KEY_PREFIX + uuid4().hex)
+
+
+@pytest.mark.asyncio
+async def test_worker_restart_replays_frozen_inputs_once_before_new_inputs(repo):
+    from deerflow.persistence.coordination.workers import RUN_KEY_PREFIX, WORKER_SHUTDOWN
+    from deerflow.persistence.run import RunRepository
+
+    workers, runs = CoordinationWorkerRepository(repo._sessions), RunRepository(repo._sessions)
+    dependency = await workers.create("alice", request_id="research", objective="Research")
+    _, research, _ = await workers.prepare("alice", dependency["id"], "lead_agent")
+    await workers.settle("alice", dependency["id"], research["id"], None, "success", [], result_text="Findings")
+    task = await workers.create("alice", request_id="report", objective="Report", depends_on=[dependency["id"]])
+    task_id = task["id"]
+    await workers.append_input("alice", task_id, request_id="run-input:source:earlier", content="Cover Q2")
+    worker, first, _ = await workers.prepare("alice", task_id, "lead_agent")
+    admission = dict(thread_id=worker["thread_id"], user_id="alice", owner_worker_id="gateway", lease_expires_at=None)
+    await runs.create_thread_operation_atomic("pending", **admission, idempotency_key=RUN_KEY_PREFIX + first["id"])
+    await workers.append_input("alice", task_id, request_id="later", content="Use Spanish")
+    assert await runs.update_status("pending", "interrupted", stop_reason=WORKER_SHUTDOWN)
+
+    recovered = await asyncio.gather(*(workers.recover_checkpoint("alice", task_id, first["id"], "pending", None) for _ in range(2)))
+    assert sorted(recovered) == [False, True]
+    _, retry, _ = await workers.prepare("alice", task_id)
+    assert retry["turn"] == 2 and retry["covered_seq"] == 2
+    assert await workers.run_for_input("alice", task_id, 1) is None
+    assert [message["content"] for message in retry["frozen_input"]["messages"]] == ["Report", f"Result from prerequisite task {dependency['id']} (Research):\nFindings", "Cover Q2", "Use Spanish"]
+    await runs.create_thread_operation_atomic("started", **admission, idempotency_key=RUN_KEY_PREFIX + retry["id"])
+    assert await runs.start_run("started")
+    assert await runs.update_status("started", "interrupted", stop_reason=WORKER_SHUTDOWN)
+    assert not await workers.recover_checkpoint("alice", task_id, retry["id"], "started", None)
+    receipts, _, _ = await workers.input_receipts("alice", task_id)
+    assert [run_id for _, run_id in receipts] == ["started"]
+    assert await workers.run_for_input("alice", task_id, 1) == "started"
 
 
 @pytest.mark.asyncio
@@ -1267,10 +1518,10 @@ async def test_wakeup_attempt_is_fenced_through_admission_and_start(repo, outcom
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["reopen", "replace_parent", "answer", "cancel"])
+@pytest.mark.parametrize("change", ["reopen", "replace_parent", "answer", "rejected_answer", "cancel"])
 async def test_wakeup_start_retires_obsolete_update(repo, change):
     from deerflow.config.run_ownership_config import RunOwnershipConfig
-    from deerflow.persistence.coordination.workers import RUN_KEY_PREFIX, wakeup_run_key
+    from deerflow.persistence.coordination.workers import RUN_KEY_PREFIX, WAKEUP_PARENT_RUN_METADATA, wakeup_run_key
     from deerflow.persistence.run import RunRepository
     from deerflow.persistence.thread_meta.sql import ThreadMetaRepository
     from deerflow.runtime.run_origin import DEERFLOW_ORIGIN_KEY, make_origin
@@ -1283,7 +1534,7 @@ async def test_wakeup_start_retires_obsolete_update(repo, change):
     task = await workers.create("alice", request_id="worker", objective="Review", parent_thread_id="parent", wakeup_state={"thread_incarnation": thread["incarnation"]})
     task_id = task["id"]
     assignment, execution, _ = await workers.prepare("alice", task_id, "lead_agent")
-    paused = change in ("answer", "cancel")
+    paused = change in ("answer", "rejected_answer", "cancel")
     status = "waiting_for_input" if paused else "success"
     await runs.create_thread_operation_atomic("worker", thread_id=assignment["thread_id"], user_id="alice", owner_worker_id="gateway", lease_expires_at=None, idempotency_key=RUN_KEY_PREFIX + execution["id"])
     assert await runs.update_status("worker", status)
@@ -1297,8 +1548,10 @@ async def test_wakeup_start_retires_obsolete_update(repo, change):
         elif change == "replace_parent":
             await threads.delete("parent", user_id="alice")
             await threads.create("parent", user_id="alice")
-        elif change == "answer":
-            await workers.resume("alice", task_id, key="answer", value="Yes")
+        elif change in ("answer", "rejected_answer"):
+            _, reply, _ = await workers.resume("alice", task_id, key="answer", value="Yes")
+            if change == "answer":
+                await runs.create_thread_operation_atomic("reply", thread_id=assignment["thread_id"], user_id="alice", owner_worker_id="gateway", lease_expires_at=None, idempotency_key=RUN_KEY_PREFIX + reply["id"])
         else:
             current = await workers.get("alice", task_id)
             await workers.request_cancel("alice", task_id, expected_revision=current["revision"])
@@ -1307,6 +1560,13 @@ async def test_wakeup_start_retires_obsolete_update(repo, change):
         assert stored["status"] == pending.status == "interrupted"
         assert await manager.persist_current_status(pending.run_id)
         assert not pending.ownership_lost
+        if change == "rejected_answer":
+            assert await workers.reconcile_wakeup("alice", task_id, event_key) is None
+            assert await workers.abort_unadmitted_resume("alice", task_id, reply["id"])
+            assert await workers.reconcile_wakeup("alice", task_id, event_key) == 1
+            metadata = {DEERFLOW_ORIGIN_KEY: make_origin("coordination_wakeup"), WAKEUP_PARENT_RUN_METADATA: pending.run_id}
+            retry = await manager.create_or_reject("parent", user_id="alice", metadata=metadata, idempotency_key=wakeup_run_key(task_id, event_key, 1))
+            assert await manager.try_start(retry.run_id) == RunStartOutcome.started
         assert await workers.wakeup_page("") == []
         assert await workers.reconcile_wakeup("alice", task_id, event_key) is None
         assert await runs.start_run(pending.run_id) is False

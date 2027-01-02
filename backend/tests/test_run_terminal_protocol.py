@@ -21,6 +21,7 @@ from langchain_core.messages import AnyMessage, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
+from langgraph.types import interrupt
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -131,7 +132,7 @@ async def runtime(tmp_path, monkeypatch):
 
     monkeypatch.setattr(worker_module, "_create_contextless_task", track_housekeeping)
 
-    async def start(*, agent=None, completion_hook=None, checkpointer=None, before_start=None, graph_input=None, heartbeat_enabled=True, user_id=None, event_store=None):
+    async def start(*, agent=None, completion_hook=None, checkpointer=None, before_start=None, graph_input=None, heartbeat_enabled=True, user_id=None, event_store=None, final_response_schema=None):
         selected_events = event_store if event_store is not None else events
         manager = RunManager(
             store=runs,
@@ -153,6 +154,7 @@ async def runtime(tmp_path, monkeypatch):
                 agent_factory=lambda **kwargs: graph,
                 graph_input=graph_input or {},
                 config={"configurable": {"thread_id": record.thread_id}},
+                final_response_schema=final_response_schema,
             )
         )
         record.task = task
@@ -321,6 +323,41 @@ async def test_rollback_intermediate_ack_waits_for_restoration_and_final_error(r
     assert run.manager._has_final_terminal_ack(run.record)
     assert run.record.terminal_commit_proof.status == RunStatus.error
     assert (await runtime.runs.get(run.record.run_id, user_id=run.record.user_id))["status"] == "error"
+    confirmed_terminal(await terminal_events(runtime, run.record), run.record, "error")
+
+
+@pytest.mark.asyncio
+async def test_peer_rollback_supersedes_staged_structured_pause(runtime, monkeypatch):
+    entered, release = asyncio.Event(), asyncio.Event()
+    saver = InMemorySaver()
+    builder = StateGraph(RollbackState)
+    builder.add_node("ask", lambda state: interrupt("Continue?"))
+    builder.add_edge(START, "ask")
+    graph = builder.compile(checkpointer=saver)
+    original = runtime.events.put_if_absent
+
+    async def gated_receipt(**kwargs):
+        if kwargs["event_type"] == "run.delivery":
+            entered.set()
+            await release.wait()
+        return await original(**kwargs)
+
+    monkeypatch.setattr(runtime.events, "put_if_absent", gated_receipt)
+    run = await runtime.start(agent=graph, checkpointer=saver, graph_input={"messages": [HumanMessage(content="abandoned")]}, final_response_schema='{"type":"object"}')
+    config = {"configurable": {"thread_id": run.record.thread_id}}
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        assert run.record.status == RunStatus.waiting_for_input
+        assert await saver.aget_tuple(config) is not None
+        assert await recovery_manager(runtime).cancel(run.record.run_id, action="rollback") == CancelOutcome.requested
+        await run.manager._renew_leases()
+        assert run.record.abort_event.is_set() and run.record.abort_action == "rollback"
+    finally:
+        release.set()
+        await settled(run.task)
+    row = await runtime.runs.get(run.record.run_id, user_id=run.record.user_id)
+    assert row["status"] == "error" and row.get("final_output") is None
+    assert await saver.aget_tuple(config) is None
     confirmed_terminal(await terminal_events(runtime, run.record), run.record, "error")
 
 

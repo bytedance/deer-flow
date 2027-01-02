@@ -63,13 +63,28 @@ window there.
 
 ## Structured tool results
 
+Standard `type=text` and `type=input_text` blocks (and legacy untyped
+`{"text": ...}` dicts) are budgeted into the replacement text. Provider text
+blocks (`type=text-plain` documents and `type=output_text`) also count toward
+the total budget: short ones stay intact alongside budgeted ordinary text only
+when the remaining text still crosses the same thresholds and the combined
+output stays within budget, and otherwise all provider text blocks join the
+budget together (the first carrier holds the budgeted text with its block type
+and metadata, and later carriers with metadata stay in place with empty text).
+Media, reasoning and unknown blocks retain their payload and any `text` field.
+
 `type=json` payloads count toward the configured text budget, including results
 that also carry media or other non-text blocks. Externalization saves the full
 text/JSON rendering and replaces that portion with a synopsis; other blocks stay
 in the result for providers that support them. Historical results use the same
 configured fallback. Disabled budgets, raised limits and tool exemptions apply
 before provider normalization. Pure text/media results without JSON retain their
-existing pass-through behavior.
+existing pass-through behavior. On the model-facing copy, non-Anthropic
+adapters receive an inline `text-plain` document as a text block (non-inline
+`text-plain` blocks downgrade to a resource placeholder), and any `text` key on
+an image block is stripped before the image URL checks with a non-empty string
+caption split into a following text block; stored results and providers that
+accept the native forms keep the original blocks.
 
 ## Bash exit marker
 

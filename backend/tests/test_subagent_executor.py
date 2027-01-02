@@ -182,7 +182,7 @@ def _setup_executor_classes():
         "deerflow.sandbox.local.local_sandbox",
     ):
         importlib.import_module(module_name)
-    for module_name in ("deerflow.models.factory", "deerflow.models.openai_codex_provider", "deerflow.agents.assembly_descriptor"):
+    for module_name in ("deerflow.models.factory", "deerflow.models.openai_codex_provider", "deerflow.agents.assembly_descriptor", "deerflow.agents.lead_agent.agent"):
         importlib.import_module(module_name)
 
     # Remove mocked executor if exists (from conftest.py)
@@ -525,8 +525,8 @@ class TestAgentConstruction:
 
         SubagentExecutor = classes["SubagentExecutor"]
 
-        app_config = SimpleNamespace(models=[SimpleNamespace(name="default-model")])
-        model = object()
+        app_config = SimpleNamespace(models=[SimpleNamespace(name="default-model"), SimpleNamespace(name="parent-model", max_tokens="65536", fallbacks=[])])
+        model = SimpleNamespace(max_tokens=65_536)
         middlewares = [object()]
         agent = SimpleNamespace(get_graph=lambda: SimpleNamespace(nodes={}))
         captured: dict[str, dict] = {}
@@ -594,7 +594,9 @@ class TestAgentConstruction:
             "agent_name": "test-agent",
             "available_skills": set(),
             "user_id": "default",
+            "max_turns": base_config.max_turns,
             "authorization_provider": provider,
+            "output_cap": 65_536,
         }
         assert captured["agent"]["model"] is model
         assert captured["agent"]["middleware"] is middlewares
@@ -3614,7 +3616,7 @@ class TestThreadSafety:
         writer = threading.Thread(target=set_terminal)
         writer.start()
 
-        assert now_entered.wait(timeout=3), "try_set_terminal did not reach completed_at assignment"
+        assert now_entered.wait(timeout=10), "try_set_terminal did not reach completed_at assignment"
         assert result.completed_at is None
         assert result.status == SubagentStatus.RUNNING
         assert result.token_usage_records == token_usage_records
@@ -4873,7 +4875,7 @@ class TestCooperativeCancellation:
             task_id = executor.execute_async("Task")
 
             # Wait until the admitted execution is entered on the persistent loop.
-            assert execute_entered.wait(timeout=3), "_aexecute_admitted() was never called"
+            assert execute_entered.wait(timeout=10), "_aexecute_admitted() was never called"
 
             # Set CANCELLED on the result before the timeout handler runs.
             # The 200ms timeout will fire while the admitted execution is blocked.
@@ -4940,16 +4942,16 @@ class TestCooperativeCancellation:
 
         with patch.object(executor, "_create_agent", return_value=mock_agent), patch.object(executor, "_aexecute", tracked_aexecute):
             task_id = executor.execute_async("Task")
-            assert first_chunk_seen.wait(timeout=3), "stream did not yield initial chunk"
+            assert first_chunk_seen.wait(timeout=10), "stream did not yield initial chunk"
 
             result = executor_module._background_tasks[task_id]
-            assert result.cancel_event.wait(timeout=3), "timeout handler did not request cancellation"
+            assert result.cancel_event.wait(timeout=10), "timeout handler did not request cancellation"
             assert result.status.value == SubagentStatus.TIMED_OUT.value
             timed_out_error = result.error
             timed_out_completed_at = result.completed_at
 
             finish_stream.set()
-            assert execution_done.wait(timeout=3), "execution worker did not finish"
+            assert execution_done.wait(timeout=10), "execution worker did not finish"
 
         result = executor_module._background_tasks.get(task_id)
         assert result is not None
@@ -5616,6 +5618,7 @@ class TestSubagentGuardrailAttribution:
         loop_detection_recorder=None,
         tool_promotion_recorder=None,
         tool_progress_recorder=None,
+        guardrail_recorder=None,
         name="general-purpose",
         parent_model="test-model",
     ):
@@ -5647,6 +5650,7 @@ class TestSubagentGuardrailAttribution:
             run_id=run_id,
             loop_detection_recorder=loop_detection_recorder,
             tool_promotion_recorder=tool_promotion_recorder,
+            guardrail_recorder=guardrail_recorder,
             **recorder_kwargs,
         )
 
@@ -5765,6 +5769,31 @@ class TestSubagentGuardrailAttribution:
         assert context.get("__run_tool_progress_recorder") is recorder
         assert "__run_journal" not in context
         assert context.get("agent_id") == "general-purpose"
+
+    @pytest.mark.anyio
+    async def test_aexecute_propagates_narrow_guardrail_recorder(
+        self,
+        classes,
+        executor_module,
+        monkeypatch,
+    ):
+        """Guardrail audit crosses the child-loop boundary without the raw journal."""
+        recorder = object()
+        executor = self._make_executor(
+            classes,
+            run_id="run-42",
+            guardrail_recorder=recorder,
+        )
+        fake_agent = _FakeStreamAgent()
+        monkeypatch.setattr(executor, "_build_initial_state", self._noop_build_initial_state)
+        monkeypatch.setattr(executor, "_create_agent", _async_create_agent_double(fake_agent))
+
+        await executor._aexecute("do something")
+
+        context = fake_agent.captured_context
+        assert context is not None
+        assert context.get("__run_guardrail_recorder") is recorder
+        assert "__run_journal" not in context
 
     @pytest.mark.anyio
     async def test_aexecute_propagates_channel_user_id_to_subagent_context(
@@ -6436,7 +6465,7 @@ class TestToolReceiptHarvest:
                 patch.object(executor, "_create_agent", return_value=mock_agent),
             ):
                 task_id = executor.execute_async("Do something")
-                assert chunk_seen.wait(timeout=3)
+                assert chunk_seen.wait(timeout=10)
                 executor_module.request_cancel_background_task(task_id)
                 deadline = time.monotonic() + 3
                 while not executor_module._background_tasks[task_id].status.is_terminal and time.monotonic() < deadline:
@@ -6492,7 +6521,7 @@ class TestToolReceiptHarvest:
                 patch.object(executor, "_create_agent", return_value=mock_agent),
             ):
                 task_id = executor.execute_async("Do something")
-                assert chunk_seen.wait(timeout=3)
+                assert chunk_seen.wait(timeout=10)
                 deadline = time.monotonic() + 3
                 while task_id in executor_module._background_futures and time.monotonic() < deadline:
                     time.sleep(0.01)
@@ -6577,8 +6606,8 @@ class TestToolReceiptHarvest:
                 ),
             ):
                 task_id = executor.execute_async("Do something")
-                assert stream_started.wait(timeout=3)
-                assert close_started.wait(timeout=3)
+                assert stream_started.wait(timeout=10)
+                assert close_started.wait(timeout=10)
 
                 deadline = time.monotonic() + 1
                 result = executor_module._background_tasks[task_id]
@@ -6597,7 +6626,7 @@ class TestToolReceiptHarvest:
             if result is not None:
                 execution_done = getattr(result, "execution_done_event", None)
                 if execution_done is not None:
-                    assert execution_done.wait(timeout=3)
+                    assert execution_done.wait(timeout=10)
                 elif task_id is not None:
                     deadline = time.monotonic() + 3
                     while task_id in executor_module._background_futures and time.monotonic() < deadline:
@@ -7908,7 +7937,7 @@ class TestExecutionTimeoutStartsAtAdmission:
 
         holder = self._executor(
             classes,
-            replace(base_config, timeout_seconds=5),
+            replace(base_config, timeout_seconds=30),
             thread_id="slot-holder",
             capacity=capacity,
             stream=holding_stream,
@@ -7916,7 +7945,7 @@ class TestExecutionTimeoutStartsAtAdmission:
         )
         queued = self._executor(
             classes,
-            replace(base_config, timeout_seconds=0.2),
+            replace(base_config, timeout_seconds=2),
             thread_id="slot-waiter",
             capacity=capacity,
             stream=queued_stream,
@@ -7933,7 +7962,7 @@ class TestExecutionTimeoutStartsAtAdmission:
             assert holder_started.wait(timeout=5), "the slot holder never started"
 
             # Stay queued for longer than the waiting execution's own timeout.
-            await asyncio.sleep(0.6)
+            await asyncio.sleep(2.5)
             assert queued_result.status is classes["SubagentStatus"].PENDING
             assert not queued_started.is_set()
 

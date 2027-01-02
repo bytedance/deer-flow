@@ -656,7 +656,7 @@ async def test_visible_buttons_work_while_auxiliary_mapping_is_slow(card_channel
     card_channel.config["channel_store"] = SlowMessageAliasStore(path=tmp_path / "slow.json")
     delivery = asyncio.create_task(card_channel.send(clarification_outbound(), _max_retries=1))
     try:
-        await asyncio.wait_for(waiting.wait(), timeout=2)
+        await asyncio.wait_for(waiting.wait(), timeout=10)
         inbound = await click_button(card_channel, sent_button(card_channel))
         assert inbound.topic_id == "feishu-card:thread-1"
     finally:

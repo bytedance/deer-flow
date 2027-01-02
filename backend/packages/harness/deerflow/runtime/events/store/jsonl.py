@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from deerflow.runtime.events.message_identity import message_identity
-from deerflow.runtime.events.store.base import RunEventLifecycleRejected, RunEventStore, RunEventStoreNotCommittedError, match_ai_message_run_id, normalize_message_ids
+from deerflow.runtime.events.store.base import RunEventLifecycleRejected, RunEventStore, RunEventStoreNotCommittedError, allocate_event_seq, match_ai_message_run_id, normalize_message_ids
 from deerflow.runtime.user_context import AUTO, _AutoSentinel
 from deerflow.utils.thread_id import validate_thread_id
 
@@ -130,8 +130,9 @@ class JsonlRunEventStore(RunEventStore):
         return path if path.exists() else None
 
     def _next_seq(self, thread_id: str) -> int:
-        self._seq_counters[thread_id] = self._seq_counters.get(thread_id, 0) + 1
-        return self._seq_counters[thread_id]
+        next_val = allocate_event_seq(self._seq_counters.get(thread_id, 0))
+        self._seq_counters[thread_id] = next_val
+        return next_val
 
     def _compute_max_seq(self, thread_id: str) -> int:
         """Scan all run files for a thread and return the current max seq (blocking I/O)."""
@@ -325,6 +326,7 @@ class JsonlRunEventStore(RunEventStore):
         async def mutate():
             try:
                 await self._ensure_seq_loaded(thread_id)
+                allocate_event_seq(self._seq_counters.get(thread_id, 0), count=len(batch))
                 records: list[dict[str, Any]] = []
                 for ev in batch:
                     seq = self._next_seq(thread_id)

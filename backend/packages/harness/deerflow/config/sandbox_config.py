@@ -137,8 +137,9 @@ def parse_cluster_node(address: str) -> tuple[str, int]:
 
 
 def validate_cluster_redis_url(url: str) -> None:
+    raw_scheme = url.partition("://")[0] if "://" in url else ""
     seed = urlsplit(url)
-    if seed.scheme not in {"redis", "rediss"} or not seed.hostname or seed.port == 0 or seed.fragment:
+    if raw_scheme not in {"redis", "rediss"} or not seed.hostname or seed.port == 0 or seed.fragment:
         raise ValueError("cluster redis_url requires a redis:// or rediss:// seed host")
     options = parse_qs(seed.query, keep_blank_values=True)
     if seed.path not in {"", "/", "/0"} or any(db != "0" for db in options.get("db", [])):
@@ -353,7 +354,11 @@ class SandboxConfig(BaseModel):
 
     prewarm: bool = Field(
         default=False,
-        description=("Start an AioSandboxProvider or VeFaaSSandboxProvider acquire in parallel with the first model call when the user input contains a strong sandbox-use signal. Disabled by default; ignored by other sandbox providers."),
+        description=(
+            "Start a sandbox provider acquire in parallel with the first model call when the user input contains a strong sandbox-use signal, "
+            "for providers whose catalog capability declares `supports_prewarm` (currently the built-in `aio` and `vefaas` providers). "
+            "Disabled by default; ignored by other sandbox providers."
+        ),
     )
     prewarm_max_concurrent: int = Field(
         default=1,

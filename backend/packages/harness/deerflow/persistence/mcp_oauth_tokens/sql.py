@@ -36,7 +36,7 @@ from __future__ import annotations
 
 from collections.abc import Collection
 
-from sqlalchemy import delete, or_, select, update
+from sqlalchemy import Update, delete, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, sessionmaker
@@ -44,12 +44,44 @@ from sqlalchemy.orm import Session, sessionmaker
 from deerflow.persistence.channel_leases.sql import db_now
 from deerflow.persistence.mcp_oauth_tokens.model import McpOAuthAttemptRow, McpOAuthTokenRow, StoredMcpOAuthAttempt, StoredMcpOAuthToken
 
+_REFRESH_WRITE_TIMEOUT_MS = 2_000
+
 
 def _dialect(session: Session) -> str:
     name = session.get_bind().dialect.name
     if name not in ("postgresql", "sqlite"):
         raise ValueError(f"Unsupported MCP OAuth token database dialect: {name}")
     return name
+
+
+def _refresh_update(session: Session, scope: str, stmt: Update) -> bool:
+    """Bound lock waits in the database while a cancelled refresh drains."""
+    if scope != "delegated" and _dialect(session) == "sqlite":
+        # busy_timeout belongs to the connection. Keep it through commit
+        # and restore it before returning the connection to the shared pool.
+        with session.get_bind().connect() as conn:
+            previous = conn.exec_driver_sql("PRAGMA busy_timeout").scalar_one()
+            try:
+                conn.exec_driver_sql(f"PRAGMA busy_timeout={min(previous, _REFRESH_WRITE_TIMEOUT_MS)}")
+                changed = conn.execute(stmt).rowcount == 1
+                conn.commit()
+                conn.exec_driver_sql(f"PRAGMA busy_timeout={previous}")
+            except BaseException:
+                # A busy COMMIT can leave a live SQLite transaction behind
+                # an inactive SQLAlchemy transaction. Never pool that handle.
+                conn.invalidate()
+                raise
+            return changed
+    if scope != "delegated":
+        # PostgreSQL counts lock waits in statement_timeout. Keep any stricter
+        # operator limit and scope the cap to this transaction.
+        session.execute(
+            text("SELECT set_config('statement_timeout', LEAST(NULLIF(setting::int, 0), :ms)::text, true) FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'"),
+            {"ms": _REFRESH_WRITE_TIMEOUT_MS},
+        )
+    changed = session.execute(stmt).rowcount == 1
+    session.commit()
+    return changed
 
 
 def _key(scope: str, owner_user_id: str, server_key: str):
@@ -354,26 +386,20 @@ class SqlMcpOAuthTokenRepository:
                     return False
                 conditions.extend((McpOAuthTokenRow.grant_epoch == grant_epoch, McpOAuthTokenRow.config_fingerprint == config_fingerprint))
             stmt = update(McpOAuthTokenRow).where(*conditions).values(**values)
-            written = session.execute(stmt).rowcount == 1
-            session.commit()
-        return written
+            return _refresh_update(session, scope, stmt)
 
     def renew(self, scope: str, owner_user_id: str, server_key: str, *, lease_owner: str, lease_seconds: float) -> bool:
         """Extend the claim's lease while it is still live; ``False`` once it expired or changed hands."""
         with self._sf() as session:
             clock = db_now(_dialect(session))
             stmt = update(McpOAuthTokenRow).where(*_key(scope, owner_user_id, server_key), McpOAuthTokenRow.refresh_lease_owner == lease_owner, McpOAuthTokenRow.refresh_lease_until > clock).values(refresh_lease_until=clock + lease_seconds)
-            renewed = session.execute(stmt).rowcount == 1
-            session.commit()
-        return renewed
+            return _refresh_update(session, scope, stmt)
 
     def release(self, scope: str, owner_user_id: str, server_key: str, *, lease_owner: str) -> bool:
         """Give up a claimed lease without writing a token."""
         with self._sf() as session:
             stmt = update(McpOAuthTokenRow).where(*_key(scope, owner_user_id, server_key), McpOAuthTokenRow.refresh_lease_owner == lease_owner).values(refresh_lease_owner=None, refresh_lease_until=None)
-            released = session.execute(stmt).rowcount == 1
-            session.commit()
-        return released
+            return _refresh_update(session, scope, stmt)
 
     def delete_except(self, scope: str, owner_user_id: str, keep_server_keys: Collection[str]) -> int:
         """Delete ``(scope, owner_user_id)``'s rows whose ``server_key`` is not kept; returns how many."""

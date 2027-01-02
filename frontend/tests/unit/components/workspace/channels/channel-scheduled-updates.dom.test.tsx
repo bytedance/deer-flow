@@ -13,6 +13,8 @@ function renderIn(
   locale: Locale,
   proactive: boolean | undefined,
   connected?: boolean,
+  provider = "wecom",
+  restricted?: boolean,
 ) {
   return render(
     <I18nContext.Provider
@@ -23,7 +25,11 @@ function renderIn(
       }}
     >
       <ChannelScheduledUpdates
-        provider={{ proactive_notifications: proactive }}
+        provider={{
+          provider,
+          proactive_notifications: proactive,
+          private_notification_restricted: restricted,
+        }}
         connected={connected}
       />
     </I18nContext.Provider>,
@@ -45,11 +51,30 @@ describe("ChannelScheduledUpdates", () => {
       "定时任务通知：此应用暂不支持",
     ],
   ] as const) {
-    test(`an app with push that is not connected yet does not claim "sent here" (${locale})`, () => {
-      renderIn(locale, true, false);
-      const line = screen.getByTestId("channel-scheduled-updates");
-      expect(line.textContent).toBe(afterConnect);
-      expect(line.getAttribute("data-supported")).toBe("true");
+    test.each(["wecom", "dingtalk"])(
+      `%s with push that is not connected yet does not claim "sent here" (${locale})`,
+      (provider) => {
+        renderIn(locale, true, false, provider);
+        const line = screen.getByTestId("channel-scheduled-updates");
+        expect(line.textContent).toBe(afterConnect);
+        expect(line.getAttribute("data-supported")).toBe("true");
+      },
+    );
+
+    test(`DingTalk explains the private binding before offering notification settings (${locale})`, () => {
+      renderIn(locale, true, true, "dingtalk");
+      const t = locale === "zh-CN" ? zhCN : enUS;
+      expect(screen.getByTestId("channel-scheduled-updates").textContent).toBe(
+        t.channels.scheduledUpdates.dingtalkPrivateBinding,
+      );
+    });
+
+    test(`DingTalk says when the administrator restricts the linked account (${locale})`, () => {
+      renderIn(locale, true, true, "dingtalk", true);
+      const t = locale === "zh-CN" ? zhCN : enUS;
+      expect(screen.getByTestId("channel-scheduled-updates").textContent).toBe(
+        t.channels.scheduledUpdates.dingtalkRestricted,
+      );
     });
 
     test(`an app without push says so whether or not it is connected (${locale})`, () => {

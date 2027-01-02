@@ -1,0 +1,124 @@
+{
+  "schema_version": 1,
+  "source": "https://github.com/bytedance/deer-flow/issues/9862#issuecomment-8145806508",
+  "sample_window_end": "2026-12-28",
+  "review_after": "2027-01-11",
+  "backend": {
+    "baseline_cases": 85,
+    "selectors": [
+      {
+        "selector": "tests/test_agent_guidance_check.py::test_repository_guidance_has_no_budget_finding",
+        "fix_prs": [
+          9558,
+          9750,
+          9774,
+          9896
+        ],
+        "last_observed": null,
+        "review_after": "2027-01-11"
+      },
+      {
+        "selector": "tests/test_aio_bash_cleanup_recycle.py::test_transient_bash_transport_loss_requires_confirmed_cleanup",
+        "fix_prs": [
+          9558
+        ],
+        "last_observed": null,
+        "review_after": "2027-01-11"
+      },
+      {
+        "selector": "tests/test_aio_bash_cleanup_recycle.py::test_normal_execution_release_does_not_reuse_a_runtime_with_an_unstopped_bash",
+        "fix_prs": [
+          9558
+        ],
+        "last_observed": null,
+        "review_after": "2027-01-11"
+      },
+      {
+        "selector": "tests/test_aio_sandbox_provider.py::test_first_tool_requires_a_serving_pod",
+        "fix_prs": [
+          9839
+        ],
+        "last_observed": null,
+        "review_after": "2027-01-11"
+      },
+      {
+        "selector": "tests/test_aio_sandbox_provider.py::test_cold_tools_wait_for_successor_after_service_disappears_and_returns",
+        "fix_prs": [
+          9839
+        ],
+        "last_observed": null,
+        "review_after": "2027-01-11"
+      },
+      {
+        "selector": "tests/test_llm_error_handling_middleware.py::test_vision_fallback_drops_old_relocated_tool_screenshots_with_source_calls",
+        "fix_prs": [
+          9778
+        ],
+        "last_observed": null,
+        "review_after": "2027-01-11"
+      },
+      {
+        "selector": "tests/test_extension_compat_watch_script.py::test_stream_encoding_is_guarded",
+        "fix_prs": [
+          9798
+        ],
+        "last_observed": null,
+        "review_after": "2027-01-11"
+      },
+      {
+        "selector": "tests/test_sync_labels_script.py::test_repository_label_descriptions_fit_github_limit",
+        "fix_prs": [
+          9711
+        ],
+        "last_observed": null,
+        "review_after": "2027-01-11"
+      },
+      {
+        "selector": "tests/test_extension_compat_watch_script.py::test_empty_report_url_env_falls_back_to_default",
+        "fix_prs": [
+          9731
+        ],
+        "last_observed": null,
+        "review_after": "2027-01-11"
+      },
+      {
+        "selector": "tests/test_hitl_approval_api.py::test_checkpointed_approval_survives_gateway_restart",
+        "fix_prs": [
+          9421
+        ],
+        "last_observed": null,
+        "review_after": "2027-01-11"
+      },
+      {
+        "selector": "tests/test_sandbox_command_cancellation.py::test_worker_stops_owned_provider_processes_before_release[interrupt]",
+        "fix_prs": [
+          9795
+        ],
+        "last_observed": null,
+        "review_after": "2027-01-11"
+      }
+    ]
+  },
+  "frontend": {
+    "baseline_cases": 2,
+    "path": "tests/e2e/settings-model-sync.spec.ts",
+    "selectors": [
+      {
+        "selector": "custom agent uses its default for the first run when models load first",
+        "fix_prs": [
+          9455
+        ],
+        "last_observed": null,
+        "review_after": "2027-01-11"
+      },
+      {
+        "selector": "custom agent without a default waits for the model catalog before sending",
+        "fix_prs": [
+          9455
+        ],
+        "last_observed": null,
+        "review_after": "2027-01-11"
+      }
+    ]
+  }
+}

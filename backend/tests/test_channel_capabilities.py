@@ -46,9 +46,9 @@ def test_catalog_separates_transport_credentials_from_setup_fields():
 
 def test_supported_notification_channels_push_proactively():
     push_providers = {provider for provider, entry in CHANNEL_DEFINITIONS.items() if entry.proactive_notifications}
-    assert push_providers == {"wecom", "feishu", "wechat", "qq"}
+    assert push_providers == {"wecom", "feishu", "wechat", "qq", "dingtalk"}
     assert push_providers == set(IM_NOTIFICATION_PROVIDERS)
-    for provider in ("wecom", "feishu", "wechat", "qq"):
+    for provider in ("wecom", "feishu", "wechat", "qq", "dingtalk"):
         assert supports_proactive_notifications(provider) is True
 
 

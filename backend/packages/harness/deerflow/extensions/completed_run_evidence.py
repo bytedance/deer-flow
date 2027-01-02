@@ -23,6 +23,9 @@ from deerflow.runtime.events.store.db import DbRunEventStore
 from deerflow.runtime.secret_context import redact_metadata_secrets
 from deerflow.utils.time import coerce_iso
 
+_PREVIEW_BYTES = 128
+_SHA256_PLACEHOLDER = "0" * 64
+
 
 def _json(value) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
@@ -259,6 +262,44 @@ class HostCompletedRunEvidenceReader:
             snap, _run = await self._resolve_snapshot(session, snapshot_ref)
             return snap
 
+    async def _read_event(self, session, row, metadata_text, max_bytes: int) -> tuple[CompletedRunEvent, bytes]:
+        # The store adds a space after each JSON separator. Allow one extra
+        # byte per compact byte, without fetching giant bodies or metadata.
+        json_limit = 2 * max_bytes
+        body_size = row.body_size or 0
+        oversized = max(body_size, row.meta_size or 0) > json_limit
+        body_limit = _PREVIEW_BYTES if oversized or body_size > max_bytes else max_bytes
+        body = self._content_bytes(session)
+        stmt = select(func.substr(body, 1, body_limit), func.substr(metadata_text, 1, 2 if oversized else json_limit)).where(RunEventRow.id == row.id)
+        raw_bytes, raw_meta = (await session.execute(stmt)).one()
+        metadata = {} if oversized else json.loads(raw_meta or "{}")
+        structured = metadata.get("content_is_json") or metadata.get("content_is_dict")
+        if body_size > max_bytes and structured:
+            # Only structured bodies can shrink during compact serialization.
+            raw_bytes = await session.scalar(select(func.substr(body, 1, json_limit)).where(RunEventRow.id == row.id))
+        elif body_size > max_bytes:
+            oversized = True
+            metadata = {}
+        raw_bytes = raw_bytes or b""
+        content = raw_bytes.decode("utf-8", errors="ignore" if oversized else "strict")
+        if structured:
+            try:
+                content = json.loads(content)
+            except ValueError:
+                pass
+        item = CompletedRunEvent(
+            event_id=str(row.id),
+            seq=row.seq,
+            event_type=row.event_type,
+            category=row.category,
+            content_json=_json(content),
+            metadata_json=_json(redact_metadata_secrets(metadata)),
+            content_bytes=body_size,
+            content_sha256=row.content_sha256 or _SHA256_PLACEHOLDER,
+            truncated=oversized,
+        )
+        return item, raw_bytes
+
     async def read_events(self, *, snapshot_ref: str, cursor: str | None = None, limits: EvidenceLimits = EvidenceLimits()) -> CompletedRunEventPage:
         self._supported()
         if not isinstance(limits, EvidenceLimits):
@@ -283,40 +324,27 @@ class HostCompletedRunEvidenceReader:
             ).all()
             items = []
             next_cursor = cursor
-            for row in rows[: limits.max_events]:
-                remaining = limits.max_bytes - _size(CompletedRunEventPage(tuple(items), next_cursor, True))
-                oversized = (row.body_size or 0) + (row.meta_size or 0) > max(0, remaining - 700) // 2
-                body_limit = 128 if oversized else limits.max_bytes
-                raw_bytes, raw_meta = (await session.execute(select(func.substr(self._content_bytes(session), 1, body_limit), func.substr(metadata_text, 1, 2 if oversized else limits.max_bytes)).where(RunEventRow.id == row.id))).one()
-                raw = (raw_bytes or b"").decode("utf-8", errors="ignore" if oversized else "strict")
-                metadata = {} if oversized else json.loads(raw_meta or "{}")
-                content = raw or ""
-                if not oversized and (metadata.get("content_is_json") or metadata.get("content_is_dict")):
-                    try:
-                        content = json.loads(content)
-                    except ValueError:
-                        pass
-                digest = row.content_sha256 or await self._content_hash(session, row.id, row.body_size or 0, legacy_budget, None if oversized else raw_bytes or b"")
-                item = CompletedRunEvent(
-                    event_id=str(row.id),
-                    seq=row.seq,
-                    event_type=row.event_type,
-                    category=row.category,
-                    content_json=_json(content),
-                    metadata_json=_json(redact_metadata_secrets(metadata)),
-                    content_bytes=row.body_size or 0,
-                    content_sha256=digest,
-                    truncated=oversized,
-                )
+            for index, row in enumerate(rows[: limits.max_events]):
+                item, raw_bytes = await self._read_event(session, row, metadata_text, limits.max_bytes)
                 candidate_cursor = self._cursor("events", row.seq, snapshot_ref)
-                candidate = CompletedRunEventPage(tuple([*items, item]), candidate_cursor, True)
+                has_more = index + 1 < len(rows)
+                candidate = CompletedRunEventPage(tuple([*items, item]), candidate_cursor, has_more)
                 if _size(candidate) > limits.max_bytes:
                     if items:
                         break
-                    item = replace(item, content_json='""', metadata_json="{}", truncated=True)
-                    candidate = CompletedRunEventPage((item,), candidate_cursor, True)
-                    if _size(candidate) > limits.max_bytes:
+                    # Even a bounded body can expand when embedded in JSON.
+                    preview = raw_bytes[:_PREVIEW_BYTES].decode("utf-8", errors="ignore")
+                    for text_preview in (preview, ""):
+                        item = replace(item, content_json=_json(text_preview), metadata_json="{}", truncated=True)
+                        if _size(CompletedRunEventPage((item,), candidate_cursor, has_more)) <= limits.max_bytes:
+                            break
+                    else:
                         raise HostCapabilityError("LIMIT_EXCEEDED", "event identity envelope exceeds byte budget")
+                # A hex digest has fixed width. Charge this page only for
+                # events it returns, including any previews.
+                if not row.content_sha256:
+                    digest = await self._content_hash(session, row.id, item.content_bytes, legacy_budget, raw_bytes if len(raw_bytes) == item.content_bytes else None)
+                    item = replace(item, content_sha256=digest)
                 items.append(item)
                 next_cursor = candidate_cursor
             return CompletedRunEventPage(tuple(items), next_cursor, len(rows) > len(items))

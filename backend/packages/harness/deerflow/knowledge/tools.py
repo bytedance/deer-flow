@@ -33,6 +33,18 @@ def _execution_agent_name(context: Mapping, config: object = None) -> str:
     return name
 
 
+def _http_status_artifact(exc: BaseException) -> dict[str, dict[str, int]] | None:
+    try:
+        status = getattr(exc, "status_code", None)
+        if status is None:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+        if isinstance(status, int) and not isinstance(status, bool) and 400 <= status <= 599:
+            return {"deerflow_http_response": {"status_code": int(status)}}
+    except Exception:
+        return None
+    return None
+
+
 async def execute_knowledge_search(query: str, runtime: Runtime, *, tool_name: str = "knowledge_search") -> tuple[str, dict | None]:
     """Retrieve evidence from the configured knowledge provider.
 
@@ -73,7 +85,7 @@ async def execute_knowledge_search(query: str, runtime: Runtime, *, tool_name: s
     except Exception as exc:
         # Provider exceptions may contain credentials or resource identifiers.
         logger.warning("Knowledge retrieval failed (%s)", type(exc).__name__)
-        return "Error: Knowledge retrieval failed; check the provider and selected scope.", None
+        return "Error: Knowledge retrieval failed; check the provider and selected scope.", _http_status_artifact(exc)
 
 
 async def _knowledge_search_entrypoint(query: str, runtime: Runtime) -> tuple[str, dict | None]:

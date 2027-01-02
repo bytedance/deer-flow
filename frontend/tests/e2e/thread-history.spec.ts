@@ -94,6 +94,82 @@ test.describe("Thread history", () => {
     ).toBeVisible({ timeout: 15_000 });
   });
 
+  test("starts no queued chat read after the chat is left", async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      const nativeFetch = window.fetch;
+      const calls: Array<{ view: string; request: string }> = [];
+      Object.assign(window, { threadCalls: calls });
+      window.fetch = (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (!init?.signal?.aborted) {
+          const body = typeof init?.body === "string" ? init.body : "";
+          calls.push({
+            view: window.location.pathname,
+            request: `${url} ${body}`,
+          });
+        }
+        return nativeFetch(input, init);
+      };
+    });
+    mockLangGraphAPI(page, { threads: THREADS });
+
+    const held: Array<() => Promise<void>> = [];
+    let holding = false;
+    for (const pattern of [
+      "**/api/langgraph/threads/*/history",
+      "**/api/langgraph/threads/search",
+      /\/api\/langgraph\/threads\/[^/]+$/,
+    ]) {
+      await page.route(pattern, (route) => {
+        if (!holding) return route.fallback();
+        held.push(() => route.fallback());
+      });
+    }
+
+    await page.goto("/workspace/chats");
+    const sidebar = page.locator("[data-sidebar='sidebar']").first();
+    const chat = (threadId: string) =>
+      sidebar.locator(`a[href='/workspace/chats/${threadId}']`);
+    await expect(chat(MOCK_THREAD_ID)).toBeVisible();
+    await expect(chat(MOCK_THREAD_ID_2)).toBeVisible();
+
+    holding = true;
+    for (const threadId of [MOCK_THREAD_ID, MOCK_THREAD_ID_2, MOCK_THREAD_ID]) {
+      await chat(threadId).click();
+      await page.waitForURL(`**/workspace/chats/${threadId}`);
+    }
+    await expect.poll(() => held.length).toBeGreaterThanOrEqual(4);
+
+    await sidebar.locator("a[href='/workspace/chats']").first().click();
+    await page.waitForURL("**/workspace/chats");
+    holding = false;
+    await Promise.all(held.map((release) => release().catch(() => undefined)));
+
+    await chat(MOCK_THREAD_ID).click();
+    await expect(
+      page.locator("main").getByText("Response in thread First conversation"),
+    ).toBeVisible();
+
+    const lateCalls = await page.evaluate(
+      (threadIds) =>
+        (
+          window as unknown as {
+            threadCalls: Array<{ view: string; request: string }>;
+          }
+        ).threadCalls.filter(
+          ({ view, request }) =>
+            !view.startsWith("/workspace/chats/") &&
+            request.includes("/api/") &&
+            !request.includes("/api/thread-activity") &&
+            threadIds.some((threadId) => request.includes(threadId)),
+        ),
+      [MOCK_THREAD_ID, MOCK_THREAD_ID_2],
+    );
+    expect(lateCalls).toEqual([]);
+  });
+
   test("shows the conversation outline only at the long-chat threshold", async ({
     page,
   }) => {
@@ -477,6 +553,7 @@ test.describe("Thread history", () => {
   }) => {
     const firstPrompt = "Summarize the latest quarterly report";
     const secondPrompt = "Turn the summary into an action plan";
+    const nativePrompt = "List the next steps by priority";
 
     mockLangGraphAPI(page, {
       threads: [
@@ -505,6 +582,16 @@ test.describe("Thread history", () => {
               id: "msg-ai-prompt-history-2",
               content: "Second answer",
             },
+            {
+              type: "human",
+              id: "msg-human-prompt-history-3",
+              content: [{ type: "input_text", text: nativePrompt }],
+            },
+            {
+              type: "ai",
+              id: "msg-ai-prompt-history-3",
+              content: "Third answer",
+            },
           ],
         },
       ],
@@ -514,11 +601,15 @@ test.describe("Thread history", () => {
     await expect(page.getByText("Second answer")).toBeVisible({
       timeout: 15_000,
     });
+    await expect(page.getByText("Third answer")).toBeVisible();
 
     const textarea = page.locator("textarea[name='message']");
     await expect(textarea).toBeVisible();
 
     await textarea.focus();
+    await textarea.press("ArrowUp");
+    await expect(textarea).toHaveValue(nativePrompt);
+
     await textarea.press("ArrowUp");
     await expect(textarea).toHaveValue(secondPrompt);
 
@@ -527,6 +618,9 @@ test.describe("Thread history", () => {
 
     await textarea.press("ArrowDown");
     await expect(textarea).toHaveValue(secondPrompt);
+
+    await textarea.press("ArrowDown");
+    await expect(textarea).toHaveValue(nativePrompt);
 
     await textarea.press("ArrowDown");
     await expect(textarea).toHaveValue("");

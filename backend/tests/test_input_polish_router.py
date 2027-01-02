@@ -359,6 +359,33 @@ def test_polish_input_rejects_length_capped_http_response() -> None:
     assert exc_info.value.detail == "Failed to polish input"
 
 
+def test_is_length_capped_ignores_raising_detector(monkeypatch):
+    raising_calls: list[str | None] = []
+    length_calls: list[str | None] = []
+
+    class RaisingDetector:
+        name = "raising"
+
+        def detect(self, message):
+            raising_calls.append(message.response_metadata.get("finish_reason"))
+            raise RuntimeError("unexpected response_metadata shape")
+
+    class LengthDetector:
+        name = "length"
+
+        def detect(self, message):
+            finish_reason = message.response_metadata.get("finish_reason")
+            length_calls.append(finish_reason)
+            return object() if finish_reason == "length" else None
+
+    monkeypatch.setattr(input_polish, "_LENGTH_DETECTORS", (RaisingDetector(), LengthDetector()))
+
+    assert input_polish._is_length_capped(AIMessage(content="done", response_metadata={"finish_reason": "stop"})) is False
+    assert input_polish._is_length_capped(AIMessage(content="truncated", response_metadata={"finish_reason": "length"})) is True
+    assert raising_calls == ["stop", "length"]
+    assert length_calls == ["stop", "length"]
+
+
 class TestInputPolishModelAuthorization:
     """POST /api/input-polish must enforce the shared model:use authorization policy."""
 

@@ -8,6 +8,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.types import Command
 
 from deerflow.agents.middlewares.input_sanitization_middleware import neutralize_untrusted_tags
+from deerflow.agents.middlewares.turn_budget_middleware import inheritable_recursion_limit
 from deerflow.coordination_runtime import (
     MAX_WORKER_TITLE_LENGTH,
     BackgroundTaskRequest,
@@ -90,7 +91,7 @@ async def start_background_task(title: str, prompt: str, runtime: Runtime, assis
             runs=runs,
             thread_incarnation=runtime_thread_incarnation(runtime),
             context=captured,
-            config={key: runtime.config[key] for key in ("recursion_limit",) if key in runtime.config},
+            config=inheritable_recursion_limit(runtime),
             knowledge_scope=execution_scope(context[KNOWLEDGE_SCOPE_RUNTIME_KEY]) if KNOWLEDGE_SCOPE_RUNTIME_KEY in context else None,
         )
     )

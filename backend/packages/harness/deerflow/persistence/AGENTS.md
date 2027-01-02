@@ -29,19 +29,19 @@ changes on both dialects.
   before you open the transaction, and lock only to revalidate and publish.
   Otherwise unrelated writers fail with `database is locked`.
 - **`FOR UPDATE SKIP LOCKED` does not serialize SQLite readers.** A claim on
-  SQLite reserves the writer before it selects.
+  SQLite reserves the writer before selecting.
 - **Managed subagent updates lock before reading `updated_at`.** Peer registry
-  caches depend on each committed update advancing that timestamp.
+  caches need each committed update to advance that timestamp.
 - **A create-or-update by unique key must survive two first writers.** Both can
   miss the SELECT. Use the dialect's `on_conflict_do_update`, or roll back and
-  retry the select-then-write.
+  retry it.
 - **Every engine, sync or async, applies `database.postgres_schema` (as
   `search_path`) and `database.sqlite_synchronous`.** An omission is silent. The
   skill journal stays `FULL`.
 - **URL normalization never drops an authentication or TLS requirement.** A
   conflicting or unsupported option is an error.
-- **Create the database only on SQLSTATE `3D000`.** A missing relation, column or
-  role also reads as "does not exist", and a `CREATE DATABASE` retry would hide
+- **Create the database only on SQLSTATE `3D000`.** A missing relation, column
+  or role also reads as "does not exist", and a `CREATE DATABASE` retry hides
   it.
 
 ## Bootstrap locks
@@ -50,7 +50,7 @@ changes on both dialects.
   timeout while a peer migrates, preventing startup.
 - **Hold the bootstrap lock until the migration thread and unlock finish.**
   Drain both through cancellation to prevent overlapping migrations or a pooled
-  session retaining the lock.
+  session keeping the lock.
 
 ## Managed subagent file creation
 
@@ -80,7 +80,7 @@ with best-effort cleanup, preserving the original publication outcome.
   current plugin and user. When the extension generation is stale, a fenced
   cancel never falls back to a local cancel.
 - **Conservative batches persist dispatch intent before launch, fenced by the
-  live claim.** Expiry recovery must compare the observed marker before requeue.
+  live claim.** Expiry recovery compares the observed marker before requeue.
 - **Batch polls lock only parents with work they can advance or recover.**
   Unknown outcomes and their dependents stay idle. Committed recovery advances
   the parent timestamp for clients.
@@ -98,7 +98,7 @@ with best-effort cleanup, preserving the original publication outcome.
   the queue.
 - **Late launch reconciliation keeps a terminal occurrence terminal** when a
   newer occurrence owns the active slot; attach only `run_id`/`started_at`,
-  since reviving would violate the one-active index.
+  since reviving would break the one-active index.
 - **The scheduler is single-instance by default.** Multi-instance mode needs
   shared PostgreSQL and the settings that startup validates.
 - **Run-history filters are occurrence states**, not task states. Apply the

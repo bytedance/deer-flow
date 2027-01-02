@@ -72,7 +72,7 @@ def install_crash_barrier():
     root = Path(os.environ["BATCH_RECOVERY_FIXTURE_DIR"])
 
     async def finalize(self, item_id, **kwargs):
-        if os.environ.get("BATCH_RECOVERY_HOLD_RESULT") == "1" and kwargs.get("succeeded"):
+        if (root / "hold-result").exists() and kwargs.get("succeeded"):
 
             def reached():
                 (root / "before-result.json").write_text(json.dumps({"item_id": item_id, "result": kwargs.get("result")}), encoding="utf-8")

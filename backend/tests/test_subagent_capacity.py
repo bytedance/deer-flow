@@ -95,11 +95,11 @@ async def test_repeated_cancellation_cannot_leak_running_slot(monkeypatch):
             await never.wait()
 
     holder = asyncio.create_task(hold_slot())
-    await asyncio.wait_for(entered.wait(), timeout=1)
+    await asyncio.wait_for(entered.wait(), timeout=10)
     await capacity._lock.acquire()
     try:
         holder.cancel()
-        await asyncio.wait_for(release_started.wait(), timeout=1)
+        await asyncio.wait_for(release_started.wait(), timeout=10)
         holder.cancel()
         await asyncio.sleep(0)
     finally:

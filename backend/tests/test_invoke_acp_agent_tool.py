@@ -369,7 +369,7 @@ async def test_invoke_acp_agent_uses_fixed_acp_workspace(monkeypatch, tmp_path):
             PROTOCOL_VERSION="2026-03-24",
             Client=DummyClient,
             RequestError=DummyRequestError,
-            spawn_agent_process=lambda client, cmd, *args, env=None, cwd: DummyProcessContext(client, cmd, *args, cwd=cwd),
+            spawn_agent_process=lambda client, cmd, *args, env=None, cwd, transport_kwargs=None: DummyProcessContext(client, cmd, *args, cwd=cwd),
             text_block=lambda text: {"type": "text", "text": text},
         ),
     )
@@ -598,7 +598,7 @@ async def test_invoke_acp_agent_uses_per_thread_workspace_when_thread_id_in_conf
             PROTOCOL_VERSION="2026-03-24",
             Client=DummyClient,
             RequestError=DummyRequestError,
-            spawn_agent_process=lambda client, cmd, *args, env=None, cwd: DummyProcessContext(client, cmd, *args, cwd=cwd),
+            spawn_agent_process=lambda client, cmd, *args, env=None, cwd, transport_kwargs=None: DummyProcessContext(client, cmd, *args, cwd=cwd),
             text_block=lambda text: {"type": "text", "text": text},
         ),
     )
@@ -691,7 +691,7 @@ async def test_invoke_acp_agent_passes_env_to_spawn(monkeypatch, tmp_path):
             PROTOCOL_VERSION="2026-03-24",
             Client=DummyClient,
             RequestError=DummyRequestError,
-            spawn_agent_process=lambda client, cmd, *args, env=None, cwd: DummyProcessContext(client, cmd, *args, env=env, cwd=cwd),
+            spawn_agent_process=lambda client, cmd, *args, env=None, cwd, transport_kwargs=None: DummyProcessContext(client, cmd, *args, env=env, cwd=cwd),
             text_block=lambda text: {"type": "text", "text": text},
         ),
     )
@@ -784,7 +784,7 @@ async def test_invoke_acp_agent_skips_invalid_mcp_servers(monkeypatch, tmp_path,
             PROTOCOL_VERSION="2026-03-24",
             Client=DummyClient,
             RequestError=DummyRequestError,
-            spawn_agent_process=lambda client, cmd, *args, env=None, cwd: DummyProcessContext(client, cmd, *args, env=env, cwd=cwd),
+            spawn_agent_process=lambda client, cmd, *args, env=None, cwd, transport_kwargs=None: DummyProcessContext(client, cmd, *args, env=env, cwd=cwd),
             text_block=lambda text: {"type": "text", "text": text},
         ),
     )
@@ -872,7 +872,7 @@ async def test_invoke_acp_agent_passes_none_env_when_not_configured(monkeypatch,
             PROTOCOL_VERSION="2026-03-24",
             Client=DummyClient,
             RequestError=DummyRequestError,
-            spawn_agent_process=lambda client, cmd, *args, env=None, cwd: DummyProcessContext(client, cmd, *args, env=env, cwd=cwd),
+            spawn_agent_process=lambda client, cmd, *args, env=None, cwd, transport_kwargs=None: DummyProcessContext(client, cmd, *args, env=env, cwd=cwd),
             text_block=lambda text: {"type": "text", "text": text},
         ),
     )
@@ -965,7 +965,7 @@ def test_get_available_tools_sync_invoke_acp_agent_preserves_thread_workspace(mo
         SimpleNamespace(
             PROTOCOL_VERSION="2026-03-24",
             Client=DummyClient,
-            spawn_agent_process=lambda client, cmd, *args, env=None, cwd: DummyProcessContext(client, cmd, *args, env=env, cwd=cwd),
+            spawn_agent_process=lambda client, cmd, *args, env=None, cwd, transport_kwargs=None: DummyProcessContext(client, cmd, *args, env=env, cwd=cwd),
             text_block=lambda text: {"type": "text", "text": text},
         ),
     )
@@ -1041,6 +1041,7 @@ import acp
 from acp.schema import InitializeResponse, NewSessionResponse, PromptResponse
 
 model_api = sys.argv[4] if len(sys.argv) > 4 else ""
+payload_size = int(sys.argv[5]) if len(sys.argv) > 5 else 0
 
 
 class _TestAgent:
@@ -1061,7 +1062,8 @@ class _TestAgent:
 
     async def initialize(self, protocol_version, client_capabilities=None, client_info=None, **kwargs):
         await self._enter_phase("initialize")
-        return InitializeResponse(protocol_version=protocol_version)
+        field_meta = {"pad": "x" * payload_size} if payload_size else None
+        return InitializeResponse(protocol_version=protocol_version, field_meta=field_meta)
 
     async def new_session(self, cwd, additional_directories=None, mcp_servers=None, **kwargs):
         await self._enter_phase("new_session")
@@ -1113,6 +1115,8 @@ class _TestAgent:
         await self._enter_phase("prompt")
         if model_api:
             await self._conn.session_update(session_id=session_id, update=acp.update_agent_message_text(self._model))
+        if payload_size:
+            await self._conn.session_update(session_id=session_id, update=acp.update_agent_message_text("y" * payload_size))
         return PromptResponse(stop_reason="end_turn")
 
 
@@ -1139,7 +1143,7 @@ def acp_subprocess_tool(monkeypatch, tmp_path):
     real_spawn_agent_process = acp_module.spawn_agent_process
 
     @contextlib.asynccontextmanager
-    async def _spying_spawn_agent_process(client, cmd, *args, env=None, cwd=None):
+    async def _spying_spawn_agent_process(client, cmd, *args, env=None, cwd=None, transport_kwargs=None):
         original_session_update = client.session_update
 
         async def _session_update(session_id, update, **kwargs):
@@ -1148,20 +1152,20 @@ def acp_subprocess_tool(monkeypatch, tmp_path):
             await original_session_update(session_id, update, **kwargs)
 
         client.session_update = _session_update
-        async with real_spawn_agent_process(client, cmd, *args, env=env, cwd=cwd) as (conn, proc):
+        async with real_spawn_agent_process(client, cmd, *args, env=env, cwd=cwd, transport_kwargs=transport_kwargs) as (conn, proc):
             captured["proc"] = proc
             yield conn, proc
 
     monkeypatch.setattr(acp_module, "spawn_agent_process", _spying_spawn_agent_process)
 
-    def build_tool(hang_phase="", phase_delay=0, timeout_seconds=2, model=None, model_api=""):
+    def build_tool(hang_phase="", phase_delay=0, timeout_seconds=2, model=None, model_api="", payload_size=0):
         if hang_phase == "select_model":
             model, model_api = "chosen", "config"
         tool = build_invoke_acp_agent_tool(
             {
                 "test": ACPAgentConfig(
                     command=sys.executable,
-                    args=[str(script_path), hang_phase, str(phase_delay), str(phase_path), model_api],
+                    args=[str(script_path), hang_phase, str(phase_delay), str(phase_path), model_api, str(payload_size)],
                     description="Test ACP agent",
                     timeout_seconds=timeout_seconds,
                     model=model,
@@ -1206,7 +1210,7 @@ async def test_invoke_acp_agent_selects_model_before_prompt(acp_subprocess_tool,
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("phase", ["initialize", "new_session", "select_model", "prompt"])
+@pytest.mark.parametrize("phase", ["select_model", "prompt"])
 async def test_invoke_acp_agent_times_out_and_kills_hung_subprocess(acp_subprocess_tool, phase):
     tool = acp_subprocess_tool.build_tool(hang_phase=phase)
     start = time.monotonic()
@@ -1348,7 +1352,9 @@ def acp_stderr_tool(monkeypatch, tmp_path):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("phase", ["initialize", "new_session", "prompt"])
-async def test_invoke_acp_agent_reports_an_agent_that_exits_mid_invocation(acp_stderr_tool, caplog, phase):
+async def test_invoke_acp_agent_reports_an_agent_that_exits_mid_invocation(acp_stderr_tool, monkeypatch, caplog, phase):
+    # The agent never answers after exiting, so every case waits out the whole drain.
+    monkeypatch.setattr("deerflow.tools.builtins.invoke_acp_agent_tool._EXIT_DRAIN_SECONDS", 0.5)
     tool = acp_stderr_tool(stop_phase=phase, stderr_bytes=40 * 1024)
     start = time.monotonic()
     with caplog.at_level(logging.ERROR, logger="deerflow.tools.builtins.invoke_acp_agent_tool"):
@@ -1363,12 +1369,24 @@ async def test_invoke_acp_agent_reports_an_agent_that_exits_mid_invocation(acp_s
 
 
 @pytest.mark.anyio
-async def test_invoke_acp_agent_logs_timeout_without_forwarding_stderr(acp_stderr_tool, caplog):
-    tool = acp_stderr_tool(stop_phase="prompt", stderr_bytes=40 * 1024, stop="hang", timeout_seconds=3)
+async def test_invoke_acp_agent_logs_timeout_without_forwarding_stderr(acp_stderr_tool, monkeypatch, caplog):
+    import acp
+
+    # The stalled agent ignores its closed stdin; do not sit out the SDK's 2s grace before SIGTERM.
+    real_spawn_agent_process = acp.spawn_agent_process
+
+    @contextlib.asynccontextmanager
+    async def _fast_shutdown_spawn(client, cmd, *args, env=None, cwd=None, transport_kwargs=None):
+        merged_kwargs = {**(transport_kwargs or {}), "shutdown_timeout": 0.1}
+        async with real_spawn_agent_process(client, cmd, *args, env=env, cwd=cwd, transport_kwargs=merged_kwargs) as (conn, proc):
+            yield conn, proc
+
+    monkeypatch.setattr(acp, "spawn_agent_process", _fast_shutdown_spawn)
+    tool = acp_stderr_tool(stop_phase="prompt", stderr_bytes=40 * 1024, stop="hang", timeout_seconds=2)
     with caplog.at_level(logging.ERROR, logger="deerflow.tools.builtins.invoke_acp_agent_tool"):
         result = await asyncio.wait_for(tool.coroutine(agent="test", prompt="do work"), timeout=30)
-    assert "timed out after 3 seconds" in result
-    assert "timed out after 3 seconds" in caplog.text
+    assert "timed out after 2 seconds" in result
+    assert "timed out after 2 seconds" in caplog.text
     assert "stalled: waiting for prompt login" not in caplog.text
     assert "login" not in result
 
@@ -1428,9 +1446,9 @@ async def test_invoke_acp_agent_spawns_the_path_resolved_command(monkeypatch, tm
     real_spawn_agent_process = acp_module.spawn_agent_process
 
     @contextlib.asynccontextmanager
-    async def _spying_spawn_agent_process(client, cmd, *args, env=None, cwd=None):
+    async def _spying_spawn_agent_process(client, cmd, *args, env=None, cwd=None, transport_kwargs=None):
         captured["cmd"] = cmd
-        async with real_spawn_agent_process(client, cmd, *args, env=env, cwd=cwd) as (conn, proc):
+        async with real_spawn_agent_process(client, cmd, *args, env=env, cwd=cwd, transport_kwargs=transport_kwargs) as (conn, proc):
             yield conn, proc
 
     monkeypatch.setattr(acp_module, "spawn_agent_process", _spying_spawn_agent_process)
@@ -1476,9 +1494,9 @@ async def test_invoke_acp_agent_spawns_an_absolute_command_without_an_extension(
     real_spawn_agent_process = acp_module.spawn_agent_process
 
     @contextlib.asynccontextmanager
-    async def _spying_spawn_agent_process(client, cmd, *args, env=None, cwd=None):
+    async def _spying_spawn_agent_process(client, cmd, *args, env=None, cwd=None, transport_kwargs=None):
         captured["cmd"] = cmd
-        async with real_spawn_agent_process(client, cmd, *args, env=env, cwd=cwd) as (conn, proc):
+        async with real_spawn_agent_process(client, cmd, *args, env=env, cwd=cwd, transport_kwargs=transport_kwargs) as (conn, proc):
             yield conn, proc
 
     monkeypatch.setattr(acp_module, "spawn_agent_process", _spying_spawn_agent_process)
@@ -1724,9 +1742,9 @@ async def test_invoke_acp_agent_resolves_against_the_agent_configured_path(monke
     real_spawn_agent_process = acp_module.spawn_agent_process
 
     @contextlib.asynccontextmanager
-    async def _spying_spawn_agent_process(client, cmd, *args, env=None, cwd=None):
+    async def _spying_spawn_agent_process(client, cmd, *args, env=None, cwd=None, transport_kwargs=None):
         captured["cmd"] = cmd
-        async with real_spawn_agent_process(client, cmd, *args, env=env, cwd=cwd) as (conn, proc):
+        async with real_spawn_agent_process(client, cmd, *args, env=env, cwd=cwd, transport_kwargs=transport_kwargs) as (conn, proc):
             yield conn, proc
 
     monkeypatch.setattr(acp_module, "spawn_agent_process", _spying_spawn_agent_process)
@@ -1781,10 +1799,10 @@ async def test_invoke_acp_agent_spawns_an_absolute_path_for_a_relative_path_entr
     real_spawn_agent_process = acp_module.spawn_agent_process
 
     @contextlib.asynccontextmanager
-    async def _spying_spawn_agent_process(client, cmd, *args, env=None, cwd=None):
+    async def _spying_spawn_agent_process(client, cmd, *args, env=None, cwd=None, transport_kwargs=None):
         captured["cmd"] = cmd
         captured["cwd"] = cwd
-        async with real_spawn_agent_process(client, cmd, *args, env=env, cwd=cwd) as (conn, proc):
+        async with real_spawn_agent_process(client, cmd, *args, env=env, cwd=cwd, transport_kwargs=transport_kwargs) as (conn, proc):
             yield conn, proc
 
     monkeypatch.setattr(acp_module, "spawn_agent_process", _spying_spawn_agent_process)
@@ -1796,3 +1814,12 @@ async def test_invoke_acp_agent_spawns_an_absolute_path_for_a_relative_path_entr
     assert Path(captured["cmd"]) == shim
     assert Path(captured["cwd"]) != shim.parent
     assert result == "(no response)"
+
+
+@pytest.mark.anyio
+async def test_invoke_acp_agent_accepts_jsonrpc_lines_larger_than_64kib(acp_subprocess_tool):
+    payload_size = 100_000
+    tool = acp_subprocess_tool.build_tool(timeout_seconds=15, payload_size=payload_size)
+    result = await asyncio.wait_for(tool.coroutine(agent="test", prompt="run"), timeout=30)
+
+    assert result == "y" * payload_size

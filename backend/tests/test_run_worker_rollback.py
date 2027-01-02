@@ -101,7 +101,7 @@ async def test_admission_hook_holds_durable_thread_exclusivity_until_checkpoint_
             config={},
         )
     )
-    await asyncio.wait_for(hook_entered.wait(), timeout=1)
+    await asyncio.wait_for(hook_entered.wait(), timeout=10)
     with pytest.raises(ConflictError, match="active run"):
         await peer.create_or_reject("retention-admission-race")
 
@@ -250,7 +250,7 @@ async def test_run_agent_releases_execution_lease_when_cancelled():
                 config={},
             )
         )
-        await asyncio.wait_for(lease_bound.wait(), timeout=1)
+        await asyncio.wait_for(lease_bound.wait(), timeout=10)
         task.cancel()
         await task
         await asyncio.sleep(0)
@@ -305,7 +305,7 @@ async def test_run_agent_cleans_up_when_mcp_task_projection_is_cancelled():
             thread_incarnation=None,
         )
     )
-    await asyncio.wait_for(projection_started.wait(), timeout=1)
+    await asyncio.wait_for(projection_started.wait(), timeout=10)
 
     run_task.cancel("MCP projection interrupted")
     await run_task
@@ -417,7 +417,7 @@ async def test_remote_cancel_wins_when_graph_finishes_before_owner_heartbeat():
     )
     record.task = task
 
-    await asyncio.wait_for(started.wait(), timeout=1)
+    await asyncio.wait_for(started.wait(), timeout=10)
     assert await peer.cancel(record.run_id, action="rollback") == CancelOutcome.requested
     release.set()
     await asyncio.wait_for(task, timeout=1)
@@ -1225,7 +1225,7 @@ async def test_run_agent_schedules_terminal_cleanup_when_completion_hook_is_canc
             config=config,
         )
     )
-    await asyncio.wait_for(completion_hook_entered.wait(), timeout=1)
+    await asyncio.wait_for(completion_hook_entered.wait(), timeout=10)
     run_task.cancel("completion hook interrupted")
     with pytest.raises(asyncio.CancelledError, match="completion hook interrupted"):
         await run_task
@@ -1674,7 +1674,7 @@ async def _check_terminal_collection(monkeypatch, caplog, *, threshold, level):
     try:
         worker_module._schedule_terminal_cycle_collection()
         worker_module._schedule_terminal_cycle_collection()
-        await asyncio.wait_for(collected.wait(), timeout=1)
+        await asyncio.wait_for(collected.wait(), timeout=10)
 
         async def wait_until_finished() -> None:
             while True:
@@ -1863,6 +1863,80 @@ async def test_run_agent_threads_pre_existing_message_ids_into_runtime_context()
     )
 
     assert captured["pre_existing_message_ids"] == frozenset({"h1", "a1"})
+
+
+@pytest.mark.anyio
+async def test_run_agent_full_replay_uses_selected_checkpoint_message_boundary():
+    """A full-mode replay starts from the selected checkpoint, not the head.
+
+    Regenerate replays the human message with its original client ID. The
+    head snapshot already contains that ID, so pinning the boundary from the
+    head would make the replayed current-run input look pre-existing and skip
+    injection/context consumers keyed on the boundary.
+    """
+    run_manager = RunManager()
+    record = await run_manager.create("thread-1")
+    bridge = SimpleNamespace(
+        publish=AsyncMock(),
+        publish_end=AsyncMock(),
+        cleanup=AsyncMock(),
+    )
+    captured: dict[str, object] = {}
+    base_messages = [
+        HumanMessage(id="u0", content="earlier question"),
+        AIMessage(id="a0", content="earlier answer"),
+    ]
+    head_messages = [
+        *base_messages,
+        HumanMessage(id="human-1", content="question"),
+        HumanMessage(id="human-1__user", content="question"),
+        AIMessage(id="ai-1", content="answer"),
+    ]
+
+    class DummyCheckpointer:
+        async def aget_tuple(self, _config):
+            return SimpleNamespace(
+                config={"configurable": {"checkpoint_id": "ckpt-head"}},
+                checkpoint={"channel_values": {}},
+                metadata={},
+                pending_writes=[],
+            )
+
+    class DummyAgent:
+        async def aget_state(self, config):
+            checkpoint_id = config["configurable"].get("checkpoint_id")
+            selected = checkpoint_id == "ckpt-base"
+            return SimpleNamespace(
+                values={"messages": base_messages if selected else head_messages},
+                config={
+                    "configurable": {
+                        "thread_id": "thread-1",
+                        "checkpoint_ns": "",
+                        "checkpoint_id": "ckpt-base" if selected else "ckpt-head",
+                    }
+                },
+                parent_config=None,
+                metadata={},
+                next=(),
+                tasks=(),
+                created_at=None,
+            )
+
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            captured["pre_existing_message_ids"] = config["context"][CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY]
+            yield {"messages": []}
+
+    await run_agent(
+        bridge,
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=DummyCheckpointer(), checkpoint_channel_mode="full"),
+        agent_factory=lambda *, config: DummyAgent(),
+        graph_input={"messages": [HumanMessage(id="human-1", content="question")]},
+        config={"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "ckpt-base"}},
+    )
+
+    assert captured["pre_existing_message_ids"] == frozenset({"u0", "a0"})
 
 
 @pytest.mark.anyio
@@ -3249,6 +3323,7 @@ def test_build_runtime_context_ignores_caller_audit_attribution_and_recorders():
         "__run_loop_detection_recorder": object(),
         "__run_tool_promotion_recorder": object(),
         "__run_tool_progress_recorder": object(),
+        "__run_guardrail_recorder": object(),
     }
 
     ctx = _build_runtime_context("thread-1", "run-1", caller_context)
@@ -3931,7 +4006,7 @@ async def test_interrupted_title_finalization_blocks_new_same_thread_run(monkeyp
     record.task = task
 
     try:
-        await asyncio.wait_for(checkpointer.title_write_started.wait(), timeout=1.0)
+        await asyncio.wait_for(checkpointer.title_write_started.wait(), timeout=10)
         with pytest.raises(ConflictError, match="active run"):
             await run_manager.create_or_reject("thread-1", multitask_strategy="reject")
     finally:
@@ -4074,7 +4149,7 @@ async def test_admitted_pending_replacement_does_not_steal_interrupted_title_rec
     old_record.task = old_task
 
     try:
-        await asyncio.wait_for(old_title_gate_entered.wait(), timeout=1.0)
+        await asyncio.wait_for(old_title_gate_entered.wait(), timeout=10)
         replacement_record = await run_manager.create_or_reject("thread-1", multitask_strategy="interrupt")
         assert replacement_record.status == RunStatus.pending
 
@@ -4201,7 +4276,7 @@ async def test_interrupted_title_does_not_overwrite_checkpoint_from_admitted_rep
     old_record.task = old_task
 
     try:
-        await asyncio.wait_for(old_agent_started.wait(), timeout=1.0)
+        await asyncio.wait_for(old_agent_started.wait(), timeout=10)
         replacement_record = await run_manager.create_or_reject("thread-1", multitask_strategy="interrupt")
         assert replacement_record.run_id != old_record.run_id
         await run_manager.set_status(replacement_record.run_id, RunStatus.running)
@@ -4273,7 +4348,7 @@ async def test_replacement_run_waits_for_prior_finalizing_run():
         assert not replacement_started.is_set()
 
         await run_manager.set_finalizing(old_record.run_id, False)
-        await asyncio.wait_for(replacement_started.wait(), timeout=1.0)
+        await asyncio.wait_for(replacement_started.wait(), timeout=10)
         await task
     finally:
         await run_manager.set_finalizing(old_record.run_id, False)

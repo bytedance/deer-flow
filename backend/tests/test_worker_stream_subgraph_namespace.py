@@ -14,14 +14,18 @@ persistence).
 
 import asyncio
 import importlib
+import json
 import sys
 from importlib.metadata import version as package_version
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from packaging.version import Version
+from starlette.responses import JSONResponse
 
+from deerflow.runtime.events.store.memory import MemoryRunEventStore
 from deerflow.runtime.runs import worker
 from deerflow.runtime.runs.manager import RunRecord, RunStartOutcome
 from deerflow.runtime.runs.schemas import DisconnectMode, RunStatus
@@ -31,6 +35,7 @@ from deerflow.runtime.runs.worker import (
     _unpack_stream_item,
 )
 from deerflow.runtime.stream_bridge.memory import MemoryStreamBridge
+from deerflow.subagents.step_events import SUBAGENT_STEP_MAX_CHARS
 
 SUBAGENT_NS = ("tools:call_subagent_1",)
 
@@ -249,6 +254,143 @@ class TestPublishStreamItem:
         )
         assert batcher.pushed == [chunk]
         assert [event for _run, event, _payload in bridge.published] == ["messages"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("number", "expected"), [("1e400", None), ("-1e400", None), ("3.5", 3.5)])
+    async def test_subagent_step_history_matches_json_safe_live_event(self, number, expected):
+        bridge = _FakeBridge()
+        store = MemoryRunEventStore()
+        subagent_events = worker._SubagentEventBuffer(store, "thread-1", "run-1")
+        # A valid JSON number from a model/tool can exceed Python's float range.
+        args = json.loads('{"nested": [' + number + ", 2.0, null]}")
+        message = AIMessage(
+            content="Inspect this value",
+            tool_calls=[{"name": "inspect", "args": args, "id": "tool-1"}],
+        ).model_dump()
+        chunk = {
+            "type": "task_running",
+            "task_id": "call_1",
+            "dispatch_message_id": "dispatch-1",
+            "message_index": 1,
+            "message": message,
+        }
+
+        await _publish_stream_item(
+            bridge=bridge,
+            run_id="run-1",
+            mode="custom",
+            chunk=chunk,
+            namespace=(),
+            file_tool_chunk_batcher=None,
+            subagent_events=subagent_events,
+        )
+        await subagent_events.flush()
+
+        [(_, event, payload)] = bridge.published
+        assert event == "custom"
+        live_args = payload["message"]["tool_calls"][0]["args"]
+        assert live_args == {"nested": [expected, 2.0, None]}
+        rows = await store.list_events("thread-1", "run-1", task_id="call_1", dispatch_message_id="dispatch-1")
+        # The history endpoint returns these rows through Starlette's strict JSON encoder.
+        [row] = json.loads(JSONResponse(rows).body)
+        assert row["event_type"] == "subagent.step"
+        assert row["metadata"]["dispatch_message_id"] == "dispatch-1"
+        assert row["content"]["tool_calls"][0]["args"] == live_args
+        assert chunk["message"]["tool_calls"][0]["args"] == args
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["nan-crosses-limit", "large-string"])
+    async def test_subagent_step_tool_args_stay_bounded_after_json_normalization(self, case):
+        bridge = _FakeBridge()
+        store = MemoryRunEventStore()
+        subagent_events = worker._SubagentEventBuffer(store, "thread-1", "run-1")
+        if case == "nan-crosses-limit":
+            # NaN is three characters but its JSON-safe equivalent null is four.
+            args = {"nested": [float("nan")] * 1500}
+            normalized = {"nested": [None] * 1500}
+            assert len(json.dumps(args)) < SUBAGENT_STEP_MAX_CHARS < len(json.dumps(normalized))
+        else:
+            args = {"text": "x" * (SUBAGENT_STEP_MAX_CHARS + 100)}
+            normalized = args
+        message = AIMessage(
+            content="Inspect these values",
+            tool_calls=[{"name": "inspect", "args": args, "id": "tool-1"}],
+        ).model_dump()
+        chunk = {"type": "task_running", "task_id": "call_1", "message_index": 1, "message": message}
+        raw_args = json.dumps(message["tool_calls"][0]["args"], ensure_ascii=False)
+
+        await _publish_stream_item(
+            bridge=bridge,
+            run_id="run-1",
+            mode="custom",
+            chunk=chunk,
+            namespace=(),
+            file_tool_chunk_batcher=None,
+            subagent_events=subagent_events,
+        )
+        await subagent_events.flush()
+
+        [(_, _, payload)] = bridge.published
+        assert payload["message"]["tool_calls"][0]["args"] == normalized
+        rows = await store.list_events("thread-1", "run-1")
+        [row] = json.loads(JSONResponse(rows).body)
+        [call] = row["content"]["tool_calls"]
+        assert call == {
+            "name": "inspect",
+            "args": json.dumps(normalized, ensure_ascii=False)[:SUBAGENT_STEP_MAX_CHARS],
+            "args_truncated": True,
+        }
+        assert json.dumps(chunk["message"]["tool_calls"][0]["args"], ensure_ascii=False) == raw_args
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("chunk", "expected_content"),
+        [
+            ({"type": "task_started", "task_id": "call_1", "description": float("inf")}, None),
+            ({"type": "task_started", "task_id": UUID(int=1), "description": "Inspect values"}, None),
+            (
+                {
+                    "type": "task_running",
+                    "task_id": "call_1",
+                    "dispatch_message_id": UUID(int=1),
+                    "message_index": 1,
+                    "message": {"type": "ai", "content": "Inspect values", "tool_calls": [{"name": "inspect", "args": {"value": 3.5}}]},
+                },
+                {"task_id": "call_1", "message_index": 1, "kind": "ai", "text": "Inspect values", "truncated": False, "tool_calls": [{"name": "inspect", "args": {"value": 3.5}}]},
+            ),
+            (
+                {"type": "task_completed", "task_id": "call_1", "result": float("inf")},
+                {"task_id": "call_1", "status": "completed", "result": "inf"},
+            ),
+        ],
+        ids=["invalid-description", "invalid-task-id", "invalid-dispatch-id", "terminal-result"],
+    )
+    async def test_custom_event_history_preserves_raw_shape(self, chunk, expected_content):
+        bridge = _FakeBridge()
+        store = MemoryRunEventStore()
+        subagent_events = worker._SubagentEventBuffer(store, "thread-1", "run-1")
+        await _publish_stream_item(
+            bridge=bridge,
+            run_id="run-1",
+            mode="custom",
+            chunk=chunk,
+            namespace=(),
+            file_tool_chunk_batcher=None,
+            subagent_events=subagent_events,
+        )
+        await subagent_events.flush()
+
+        # Live display normalization must not admit invalid raw history events
+        # or turn an unsupported dispatch identifier into an accepted one.
+        assert [event for _run, event, _payload in bridge.published] == ["custom"]
+        rows = await store.list_events("thread-1", "run-1")
+        if expected_content is None:
+            assert rows == []
+        else:
+            [row] = rows
+            assert row["content"] == expected_content
+            assert row["metadata"]["task_id"] == "call_1"
+            assert "dispatch_message_id" not in row["metadata"]
 
 
 # ---------------------------------------------------------------------------

@@ -17,6 +17,7 @@ from langchain_core.callbacks import BaseCallbackManager
 from langchain_core.messages import ToolMessage
 from langgraph.config import get_stream_writer
 from langgraph.types import Command
+from pydantic import Field
 
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.agents.middlewares.receipt_verification import verify_receipt_citations
@@ -47,6 +48,7 @@ from deerflow.subagents.executor import (
     request_cancel_background_task,
     run_on_isolated_subagent_loop,
 )
+from deerflow.subagents.report_contract import MAX_ACCEPTANCE_CRITERIA, MAX_CRITERION_CHARS
 from deerflow.subagents.status_contract import (
     SubagentStatusValue,
     SubagentStopReasonValue,
@@ -141,19 +143,13 @@ def _preflight_delegation_checks(
     if context_mode not in {"isolated", "snapshot"}:
         return None, f"Unknown context_mode '{context_mode}'. Use isolated or snapshot."
 
-    if subagent_type == "bash":
-        host_bash_allowed = is_host_bash_allowed(runtime_app_config) if runtime_app_config is not None else is_host_bash_allowed()
-        if not host_bash_allowed:
-            return None, LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE
+    if subagent_type == "bash" and not is_host_bash_allowed(runtime_app_config):
+        return None, LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE
 
     # Catalog discovery only after the cheapest guards pass: an invalid
     # context_mode must not reach the managed-subagent store lookup.
-    if allowed_subagents is None:
-        available_subagent_names = get_available_subagent_names(app_config=runtime_app_config) if runtime_app_config is not None else get_available_subagent_names()
-    else:
-        available_subagent_names = get_available_subagent_names(app_config=runtime_app_config, allowed_subagents=allowed_subagents) if runtime_app_config is not None else get_available_subagent_names(allowed_subagents=allowed_subagents)
-
-    config = get_subagent_config(subagent_type, app_config=runtime_app_config) if runtime_app_config is not None else get_subagent_config(subagent_type)
+    available_subagent_names = get_available_subagent_names(app_config=runtime_app_config, allowed_subagents=allowed_subagents)
+    config = get_subagent_config(subagent_type, app_config=runtime_app_config)
     if config is None or subagent_type not in available_subagent_names:
         if available_subagent_names:
             available = ", ".join(available_subagent_names)
@@ -860,6 +856,25 @@ def _get_runtime_app_config(runtime: Any) -> "AppConfig | None":
     return None
 
 
+def _acceptance_criteria_bounds_error(acceptance_criteria: list[str] | None) -> str | None:
+    """Return an actionable error when the criteria exceed the documented bounds.
+
+    The bounds are the same ones ``report_contract`` applies when it normalizes
+    criteria, and the same ones the batch item schema declares. Normalizing
+    would truncate a long criterion and drop the ones past the limit without a
+    signal, so an over-long list is rejected instead: the model can shorten the
+    wording or split the delegation and retry.
+    """
+    if not acceptance_criteria:
+        return None
+    if len(acceptance_criteria) > MAX_ACCEPTANCE_CRITERIA:
+        return f"acceptance_criteria has {len(acceptance_criteria)} criteria; at most {MAX_ACCEPTANCE_CRITERIA} are allowed. Shorten the list or split the delegation."
+    for index, criterion in enumerate(acceptance_criteria):
+        if len(criterion) > MAX_CRITERION_CHARS:
+            return f"acceptance_criteria[{index}] is {len(criterion)} characters; each criterion is limited to {MAX_CRITERION_CHARS} characters. Shorten it or split the delegation."
+    return None
+
+
 def _task_result_command(
     *,
     tool_call_id: str,
@@ -877,10 +892,6 @@ def _task_result_command(
     knowledge_sources: list[dict] | None = None,
 ) -> Command:
     content, metadata_error = format_subagent_result_message(status, result=result, error=error, stop_reason=stop_reason)
-    if acceptance_verdict is not None:
-        # RFC #4651 PR4: the rendered checklist rides the model-visible result
-        # text; metadata carries the structured verdict for the ledger/judge.
-        content = f"{content}\n\n{render_acceptance_section(acceptance_verdict)}"
     artifact = cited_source_artifact(source_messages or [], content, include_omissions=True)
     if knowledge_sources:
         from deerflow.knowledge.sources import forward_sources
@@ -891,6 +902,10 @@ def _task_result_command(
         else:
             # Preserve the native RAGFlow envelope for existing history and batch readers.
             artifact = {**artifact, "retrieval_sources": unified_artifact["knowledge_sources"], "knowledge_sources_version": 1}
+    if acceptance_verdict is not None:
+        # Keep the checklist last, after any cited evidence. The goal evaluator
+        # requires an exact visible suffix before it can shorten the report.
+        content = f"{content}\n\n{render_acceptance_section(acceptance_verdict)}"
     return Command(
         update={
             "messages": [
@@ -924,7 +939,7 @@ async def task_tool(
     subagent_type: str,
     tool_call_id: Annotated[str, InjectedToolCallId],
     *,
-    acceptance_criteria: list[str] | None = None,
+    acceptance_criteria: Annotated[list[Annotated[str, Field(max_length=MAX_CRITERION_CHARS)]] | None, Field(max_length=MAX_ACCEPTANCE_CRITERIA)] = None,
     description: str = "",
     context_mode: Literal["isolated", "snapshot"] = "isolated",
     model_name: str | None = None,
@@ -1034,6 +1049,9 @@ async def task_tool(
             ["file:../outputs/report.md non-empty"]. Omit for open-ended
             exploration where no crisp acceptance condition exists.
             JSON example: ["file:../outputs/report.json json-valid"].
+            The checklist is bounded: at most 20 criteria, each at most 500
+            characters. A longer list is rejected instead of truncated, so
+            shorten the wording or split the delegation.
         description: Optional short (3-5 word) description of the task for logging/display.
         context_mode: Defaults to isolated (only the delegated prompt). Choose
             snapshot when relevant requirements or failed approaches are spread
@@ -1066,6 +1084,14 @@ async def _delegate_task(
 ) -> str | Command:
     from deerflow.runtime.runs.input_control import run_input_control
 
+    # The declared schema bounds the criteria, but a tool call can also reach
+    # this coroutine through a path that skips schema validation. Reject an
+    # over-long list here as well, so the model gets a message it can act on
+    # instead of a silently truncated checklist.
+    criteria_error = _acceptance_criteria_bounds_error(acceptance_criteria)
+    if criteria_error is not None:
+        return _task_result_command(tool_call_id=tool_call_id, status="failed", error=criteria_error)
+
     event_identity = {"task_id": tool_call_id}
     dispatch_message_id = find_tool_dispatch_message_id(getattr(runtime, "state", None), tool_call_id)
     if dispatch_message_id is not None:
@@ -1074,7 +1100,7 @@ async def _delegate_task(
     parent_context = getattr(runtime, "context", None)
     parent_context = parent_context if isinstance(parent_context, dict) else {}
     input_control = run_input_control(parent_context)
-    input_gate = input_control.child(tool_call_id) if input_control is not None else None
+    input_gate = input_control.child(tool_call_id, dispatch_message_id=dispatch_message_id) if input_control is not None else None
     result_command = partial(_task_result_command, message_id=input_gate.result_id) if input_gate is not None else _task_result_command
     runtime_app_config = _get_runtime_app_config(runtime)
     metadata: dict = runtime.config.get("metadata", {}) if runtime is not None else {}
@@ -1227,6 +1253,7 @@ async def _delegate_task(
     # that state channel is present. Non-standard callers without the channel
     # remain fail-closed instead of misclassifying current uploads as history.
     available_tools_kwargs = {
+        "app_config": resolved_app_config,
         "model_name": effective_model,
         "groups": parent_tool_groups,
         "subagent_enabled": False,
@@ -1235,8 +1262,6 @@ async def _delegate_task(
     }
     if metadata.get("mcp_plugins") is not None:
         available_tools_kwargs["mcp_plugins"] = metadata["mcp_plugins"]
-    if resolved_app_config is not None:
-        available_tools_kwargs["app_config"] = resolved_app_config
     # Assemble off-loop: tool assembly may block on MCP cache initialization,
     # which must not stall the calling event loop (issue #5172).
     if run_extensions is not None:
@@ -1249,6 +1274,7 @@ async def _delegate_task(
     executor_kwargs = {
         "config": config,
         "tools": tools,
+        "app_config": resolved_app_config,
         "parent_model": parent_model,
         "sandbox_state": sandbox_state,
         "thread_data": thread_data,
@@ -1297,8 +1323,7 @@ async def _delegate_task(
         executor_kwargs["loop_detection_recorder"] = middleware_recorder
         executor_kwargs["tool_promotion_recorder"] = middleware_recorder
         executor_kwargs["tool_progress_recorder"] = middleware_recorder
-    if resolved_app_config is not None:
-        executor_kwargs["app_config"] = resolved_app_config
+        executor_kwargs["guardrail_recorder"] = middleware_recorder
     if run_extensions is not None:
         executor_kwargs["extensions"] = run_extensions
     if explicit_capacity is not None:
@@ -1376,7 +1401,7 @@ async def _delegate_task(
 
     try:
         if input_control is not None:
-            input_control.bind_execution(tool_call_id, execution_id)
+            input_control.bind_execution(tool_call_id, execution_id, dispatch_message_id=dispatch_message_id)
         writer = get_stream_writer()
         # Send Task Started message. This is a real await point (registered
         # handlers run here), so it belongs inside the guarded region: an emit

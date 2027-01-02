@@ -20,7 +20,7 @@ from urllib.parse import quote
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, get_paths
 from deerflow.runtime.user_context import get_effective_user_id
-from deerflow.utils.file_lock import exclusive_file_lock
+from deerflow.utils.file_lock import exclusive_file_lock, hold_open_lock_fd, open_lock_file
 from deerflow.utils.host_paths import windows_incompatible_segment
 from deerflow.utils.thread_id import validate_thread_id
 
@@ -95,6 +95,28 @@ def ensure_uploads_dir(thread_id: str, *, user_id: str | None = None) -> Path:
     return base
 
 
+def upload_copy_lock_path(uploads_dir: Path) -> Path:
+    """Return the stable sidecar path that serializes upload copy and DELETE."""
+    return uploads_dir.with_name(".upload-copy.lock")
+
+
+def open_upload_copy_lock(uploads_dir: Path) -> int:
+    """Open the copy-lock sidecar without taking the exclusive lock.
+
+    Callers that may need to roll a publication back open this before the
+    first file is visible, then retain the descriptor so cleanup can still
+    lock after the parent directory can no longer create the sidecar.
+    """
+    return open_lock_file(upload_copy_lock_path(uploads_dir))
+
+
+@contextmanager
+def hold_upload_copy_lock(fd: int) -> Iterator[None]:
+    """Hold the exclusive copy lock on a descriptor opened earlier."""
+    with hold_open_lock_fd(fd):
+        yield
+
+
 @contextmanager
 def upload_copy_lock(uploads_dir: Path) -> Iterator[None]:
     """Order remote upload copies with upload deletion for one thread.
@@ -103,7 +125,7 @@ def upload_copy_lock(uploads_dir: Path) -> Iterator[None]:
     transfers) and the upload DELETE hold it, so a deletion never removes a
     same-name replacement. The sidecar stays out of upload listings.
     """
-    with exclusive_file_lock(uploads_dir.with_name(".upload-copy.lock")):
+    with exclusive_file_lock(upload_copy_lock_path(uploads_dir)):
         yield
 
 

@@ -503,11 +503,11 @@ async def read_text_serving_path(repo: ProjectDocumentRepository, paths: Paths, 
 #: Bounded decode window: reads stop once the requested character page is full.
 _TEXT_READ_CHUNK = 65536
 
-#: Bounded process-local LRU of decoded character counts, keyed by content
-#: identity ``(document_id, sha256)``. Documents are immutable within a row's
-#: lifetime (§6.2/§10.9) and ids are never reused, so a purge simply orphans
-#: an entry until LRU eviction — no invalidation hook needed.
-_CHAR_COUNT_CACHE: OrderedDict[tuple[str, str], int] = OrderedDict()
+#: The original and its Markdown companion share a document ID and original
+#: hash, but can have different character counts. Cache each serving path
+#: separately so a conversion retry cannot reuse the text fallback's count.
+#: IDs are never reused, so purged entries expire by LRU eviction.
+_CHAR_COUNT_CACHE: OrderedDict[tuple[str, str, Path], int] = OrderedDict()
 _CHAR_COUNT_CACHE_MAX = 256
 _CHAR_COUNT_CACHE_LOCK = threading.Lock()
 
@@ -552,8 +552,8 @@ def _count_text_chars(path: Path) -> int:
 
 
 def _cached_char_count(document_id: str, sha256: str, path: Path) -> int:
-    """Worker-thread: character count of an immutable document, cached by content identity."""
-    key = (document_id, sha256)
+    """Worker-thread: count the decoded characters in the file serving this read."""
+    key = (document_id, sha256, path)
     with _CHAR_COUNT_CACHE_LOCK:
         cached = _CHAR_COUNT_CACHE.get(key)
         if cached is not None:

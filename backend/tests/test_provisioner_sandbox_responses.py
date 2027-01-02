@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+from copy import deepcopy
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -14,7 +16,7 @@ def _pod(*, phase: str = "Running", deletion_timestamp=None, broker: bool = Fals
     containers = [SimpleNamespace(name="lark-cli-broker")] if broker else []
     init_containers = [SimpleNamespace(name="lark-cli-shim-init")] if broker else []
     return SimpleNamespace(
-        metadata=SimpleNamespace(uid="pod-generation", deletion_timestamp=deletion_timestamp),
+        metadata=SimpleNamespace(uid="pod-generation", deletion_timestamp=deletion_timestamp, labels={"sandbox-id": "test"}),
         status=SimpleNamespace(phase=phase),
         spec=SimpleNamespace(containers=containers, init_containers=init_containers),
     )
@@ -123,6 +125,135 @@ def test_sandbox_response_reports_terminating_status_without_requirements(monkey
 
     assert response.status == "Terminating"
     assert response.sandbox_url == "http://sandbox"
+
+
+@pytest.fixture
+def sandbox_response_state(monkeypatch, provisioner_kubernetes):
+    state = provisioner_kubernetes
+    mod = state.module
+    monkeypatch.setattr(mod, "SANDBOX_SERVICE_TYPE", "NodePort")
+    pod = mod._build_pod("test", "test")
+    pod.metadata.uid = "pod-generation"
+    pod.status = mod.k8s_client.V1PodStatus(
+        phase="Running",
+        conditions=[mod.k8s_client.V1PodCondition(type="Ready", status="True")],
+        container_statuses=[mod.k8s_client.V1ContainerStatus(name="sandbox", image="sandbox", image_id="sandbox", ready=True, restart_count=0)],
+    )
+    service = mod._build_service("test", pod_uid=pod.metadata.uid)
+    service.metadata.uid = "service-a"
+    service.metadata.resource_version = "1"
+    service.metadata.annotations["peer/note"] = "keep"
+    service.spec.ports[0].node_port = 31001
+    state.pod, state.service = pod, service
+    state.services_path = f"/api/v1/namespaces/{mod.K8S_NAMESPACE}/services"
+    state.service_path = f"{state.services_path}/{service.metadata.name}"
+    state.pod_path = f"/api/v1/namespaces/{mod.K8S_NAMESPACE}/pods/{pod.metadata.name}"
+    state.errors = {}
+
+    def dispatch(method, path, body):
+        assert method == "GET", (method, path, body)
+        if path in state.errors:
+            return state.errors[path], {"kind": "Status", "message": "injected read failure"}
+        if path == state.service_path:
+            return 200, state.service
+        if path == state.pod_path:
+            return 200, state.pod
+        assert path == state.services_path
+        return 200, {"apiVersion": "v1", "kind": "ServiceList", "items": [state.service]}
+
+    state.dispatch = dispatch
+    return state
+
+
+@pytest.mark.parametrize(
+    "phase, deleting, pod_ready, container_ready, expected",
+    [
+        ("Running", False, "True", True, True),
+        ("Running", False, "False", True, False),
+        ("Running", False, "True", False, False),
+        ("Running", True, "True", True, False),
+        ("Pending", False, "True", True, False),
+        ("Running", False, None, True, False),
+        ("Running", False, "True", None, False),
+    ],
+)
+def test_status_attests_pod_readiness_and_service_target(sandbox_response_state, phase, deleting, pod_ready, container_ready, expected):
+    state = sandbox_response_state
+    model = state.module.k8s_client
+    state.pod.status.phase = phase
+    state.pod.metadata.deletion_timestamp = datetime(2026, 12, 13, tzinfo=UTC) if deleting else None
+    state.pod.status.conditions = [model.V1PodCondition(type="Ready", status=pod_ready)] if pod_ready is not None else []
+    sandbox = state.pod.status.container_statuses[0]
+    state.pod.status.container_statuses = [model.V1ContainerStatus(name="sidecar", image="sidecar", image_id="sidecar", ready=True, restart_count=0)]
+    if container_ready is not None:
+        sandbox.ready = container_ready
+        state.pod.status.container_statuses.append(sandbox)
+
+    status = state.module.get_sandbox("test")
+
+    assert status.pod_ready is expected
+    assert status.service_pod_uid == status.container_id == "pod-generation"
+    assert status.status == ("Terminating" if deleting else phase)
+
+
+@pytest.mark.parametrize("mutation", ["valid", "wrong-selector", "terminating", "legacy", "old-pod", "service-label", "pod-label"])
+def test_status_and_list_preserve_service_creation_proof(sandbox_response_state, mutation):
+    state = sandbox_response_state
+    service = state.service
+    if mutation == "wrong-selector":
+        service.spec.selector = {"sandbox-id": "other"}
+    elif mutation == "terminating":
+        service.metadata.deletion_timestamp = datetime(2026, 12, 13, tzinfo=UTC)
+    elif mutation == "legacy":
+        service.metadata.annotations = None
+    elif mutation == "old-pod":
+        service.metadata.annotations["deer-flow/pod-uid"] = "old-pod"
+    elif mutation == "service-label":
+        service.metadata.labels["app"] = "another-controller"
+    elif mutation == "pod-label":
+        state.pod.metadata.labels["sandbox-id"] = "other"
+    snapshot = deepcopy((state.pod, service))
+    expected = "pod-generation" if mutation == "valid" else None
+
+    assert state.module.get_sandbox("test").service_pod_uid == expected
+    assert state.module.get_sandbox("test").service_pod_uid == expected
+    listed = state.module.list_sandboxes()
+    assert listed["sandboxes"][0].service_pod_uid == expected
+    assert (state.pod, state.service) == snapshot
+    assert [(method, path) for method, path, _ in state.calls] == [
+        ("GET", state.service_path),
+        ("GET", state.pod_path),
+        ("GET", state.service_path),
+        ("GET", state.pod_path),
+        ("GET", state.services_path),
+        ("GET", state.pod_path),
+    ]
+
+
+@pytest.mark.parametrize("resource", ["service", "pod"])
+@pytest.mark.parametrize("status", [404, 403, 429, 500])
+def test_status_only_maps_missing_resources_to_not_found(sandbox_response_state, resource, status):
+    state = sandbox_response_state
+    mod = state.module
+    path = state.service_path if resource == "service" else state.pod_path
+    state.errors[path] = status
+
+    with pytest.raises(mod.HTTPException if status == 404 else mod.ApiException) as error:
+        mod.get_sandbox("test")
+
+    assert (error.value.status_code if status == 404 else error.value.status) == status
+    assert ("GET", path, None) in state.calls
+
+
+def test_status_requires_a_usable_service_url(sandbox_response_state):
+    state = sandbox_response_state
+    state.service.spec.ports[0].node_port = None
+
+    with pytest.raises(state.module.HTTPException) as error:
+        state.module.get_sandbox("test")
+
+    assert error.value.status_code == 404
+    assert state.calls == [("GET", state.service_path, None)]
 
 
 def test_list_sandboxes_keeps_terminating_entries_visible(monkeypatch, provisioner_module):
@@ -290,17 +421,30 @@ def test_sandbox_presence_falls_back_to_status_when_reason_is_missing(monkeypatc
     assert exc_info.value.detail == "Failed to check Pod presence: HTTP 503"
 
 
-def test_existing_capacity_check_falls_back_to_status_when_reason_is_missing(monkeypatch, provisioner_module):
+def test_existing_capacity_check_falls_back_to_status_when_reason_is_missing(provisioner_kubernetes):
     """The capacity check shares the fallback: a missing reason must not render None."""
-    monkeypatch.setattr(provisioner_module, "core_v1", MagicMock())
-    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda *_a, **_kw: "http://sandbox")
-    monkeypatch.setattr(provisioner_module, "_sandbox_response", MagicMock(side_effect=provisioner_module.ApiException(status=503)))
+    state = provisioner_kubernetes
+    mod = state.module
+    sid = "sandbox-existing"
 
-    with pytest.raises(provisioner_module.HTTPException) as exc_info:
-        provisioner_module.create_sandbox(provisioner_module.CreateSandboxRequest(sandbox_id="sandbox-existing"))
+    def dispatch(method, path, payload):
+        assert method == "GET"
+        if path.endswith(f"/services/{mod._svc_name(sid)}"):
+            return 200, {"metadata": {"labels": {"sandbox-id": sid}}, "spec": {"ports": [{"name": "http", "port": 8080, "nodePort": 31001}]}}
+        assert path.endswith(f"/pods/{mod._pod_name(sid)}")
+        return 503, {}
+
+    state.dispatch = dispatch
+    with pytest.raises(mod.HTTPException) as exc_info:
+        mod.create_sandbox(mod.CreateSandboxRequest(sandbox_id=sid))
 
     assert exc_info.value.status_code == 500
     assert exc_info.value.detail == "Could not verify existing sandbox shell capacity: HTTP 503"
+    root = f"/api/v1/namespaces/{mod.K8S_NAMESPACE}"
+    assert state.calls == [
+        ("GET", f"{root}/services/{mod._svc_name(sid)}", None),
+        ("GET", f"{root}/pods/{mod._pod_name(sid)}", None),
+    ]
 
 
 def test_api_error_reason_passes_through_other_errors(provisioner_module):

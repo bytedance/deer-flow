@@ -27,6 +27,22 @@ def _project_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def is_local_sandbox_use(sandbox_use: object) -> bool:
+    """Whether *sandbox_use* selects an in-process local sandbox provider.
+
+    This is the wizard's conservative script-side check; it deliberately avoids
+    importing the harness catalog and is not exactly equivalent to
+    ``deerflow.config.sandbox_config.is_local_sandbox_use``. Non-string values
+    fail closed and return ``False``.
+    """
+    normalized = sandbox_use.strip() if isinstance(sandbox_use, str) else ""
+    return (
+        normalized == "local"
+        or normalized.endswith(":LocalSandboxProvider")
+        or normalized.startswith(("deerflow.sandbox.local:", "deerflow.sandbox.local."))
+    )
+
+
 # ── .env helpers ──────────────────────────────────────────────────────────────
 
 def read_env_file(env_path: Path) -> dict[str, str]:
@@ -231,7 +247,7 @@ def build_minimal_config(
         web_fetch_use=web_fetch_use,
         web_fetch_tool_name=web_fetch_tool_name,
         web_fetch_extra_config=web_fetch_extra_config,
-        include_bash_tool=include_bash_tool and not sandbox_use.endswith(":LocalSandboxProvider"),
+        include_bash_tool=include_bash_tool and not is_local_sandbox_use(sandbox_use),
         include_write_tools=include_write_tools,
     )
     data["tools"] = tools

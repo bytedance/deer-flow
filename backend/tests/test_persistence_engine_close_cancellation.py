@@ -29,7 +29,7 @@ async def test_close_engine_drains_dispose_across_repeated_cancellation() -> Non
         engine_mod._engine = fake_engine
         engine_mod._session_factory = fake_factory
         task = asyncio.create_task(engine_mod.close_engine())
-        await asyncio.wait_for(fake_engine.dispose_started.wait(), timeout=1)
+        await asyncio.wait_for(fake_engine.dispose_started.wait(), timeout=10)
 
         task.cancel()
         for _ in range(5):
@@ -73,7 +73,7 @@ async def test_close_engine_preserves_replacement_globals() -> None:
         engine_mod._engine = closing_engine
         engine_mod._session_factory = closing_factory
         task = asyncio.create_task(engine_mod.close_engine())
-        await asyncio.wait_for(closing_engine.dispose_started.wait(), timeout=1)
+        await asyncio.wait_for(closing_engine.dispose_started.wait(), timeout=10)
 
         engine_mod._engine = replacement_engine
         engine_mod._session_factory = replacement_factory

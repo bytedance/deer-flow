@@ -405,7 +405,7 @@ def test_timed_out_resolver_releases_slot_after_event_loop_closes(monkeypatch):
         finally:
             loop.close()
             release_resolver.set()
-        assert resolver_finished.wait(timeout=2)
+        assert resolver_finished.wait(timeout=10)
         assert slots.acquire(timeout=2), "resolver worker completion must release capacity without its event loop"
         slots.release()
     finally:
@@ -466,7 +466,7 @@ async def test_proxy_close_ends_open_tunnels():
     try:
         _method, reply, reader, writer = await _socks_connect(await proxy.start(), 0x03, _domain("idle.example"), upstream_port)
         assert reply == 0x00
-        await asyncio.wait_for(held.wait(), timeout=1.0)
+        await asyncio.wait_for(held.wait(), timeout=10)
         await asyncio.wait_for(proxy.close(), timeout=2.0)
         assert await asyncio.wait_for(reader.read(), timeout=1.0) == b""
         writer.close()

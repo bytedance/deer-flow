@@ -107,7 +107,7 @@ async def test_agent_import_drains_started_store_write_across_repeated_cancellat
             await task
         imported = await get_agent("imported")
         assert imported.soul == "imported soul"
-        assert router.load_agent_config("imported", user_id=router.get_effective_user_id()).memory_enabled is False
+        assert router.load_agent_definition("imported", user_id=router.get_effective_user_id()).config.memory_enabled is False
     finally:
         release.set()
         if not task.done():
@@ -150,9 +150,9 @@ async def test_agent_creation_drains_store_write_across_repeated_cancellation(_a
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
-    config = router.load_agent_config("planner", user_id=user_id)
-    assert config.memory_enabled is True
-    assert router.load_agent_soul("planner", user_id=user_id) == "Keep working."
+    agent = router.load_agent_definition("planner", user_id=user_id)
+    assert agent.config.memory_enabled is True
+    assert agent.soul == "Keep working."
 
 
 async def test_agent_update_drains_started_store_write_across_repeated_cancellation(_agent_env, monkeypatch):
@@ -163,7 +163,7 @@ async def test_agent_update_drains_started_store_write_across_repeated_cancellat
     started = threading.Event()
     release = threading.Event()
 
-    class BlockingStore:
+    class BlockingStore(router.FileAgentStore):
         def update(self, *_args, **_kwargs):
             started.set()
             assert release.wait(timeout=5)
@@ -197,7 +197,7 @@ async def test_agent_update_logs_lost_worker_failure_after_cancellation(_agent_e
     started = threading.Event()
     release = threading.Event()
 
-    class FailingStore:
+    class FailingStore(router.FileAgentStore):
         def update(self, *_args, **_kwargs):
             started.set()
             assert release.wait(timeout=5)

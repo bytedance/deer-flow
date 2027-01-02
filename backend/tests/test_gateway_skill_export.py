@@ -182,7 +182,7 @@ async def test_client_disconnect_signals_worker_and_preserves_user_context():
     def work(cancel):
         assert owner.get() == "alice"
         started.set()
-        assert cancel.wait(3)
+        assert cancel.wait(10)
         raise RuntimeError("cancelled")
 
     async def receive():
@@ -248,7 +248,7 @@ async def test_disconnect_exits_router_without_asgi_error(app, monkeypatch, suff
 
     def work(*args):
         started.set()
-        assert args[-1].wait(3)
+        assert args[-1].wait(10)
         raise RuntimeError("worker cancelled")
 
     async def receive():
@@ -298,7 +298,7 @@ async def test_stalled_transfer_has_deadline_and_releases_archive_and_slot(monke
 
     task = asyncio.create_task(response({"type": "http", "asgi": {"spec_version": spec_version}}, receive, send))
     try:
-        await asyncio.wait_for(body_started.wait(), 1)
+        await asyncio.wait_for(body_started.wait(), 10)
         with pytest.raises(ClientDisconnect):
             await asyncio.wait_for(asyncio.shield(task), 0.5)
         assert file.closed

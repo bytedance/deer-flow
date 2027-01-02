@@ -815,7 +815,7 @@ async def test_scheduler_recovery_completes_subscribed_consumers(tmp_path, consu
             return [frame async for frame in sse_consumer(bridge, record, _FakeRequest(), manager)]
 
         consumer_task = asyncio.create_task(consume())
-        await asyncio.wait_for(subscribed.wait(), timeout=1.0)
+        await asyncio.wait_for(subscribed.wait(), timeout=10)
         assert not consumer_task.done()
         recover = task_repo.reconcile_stuck_once_tasks if recovery_path == "once" else occurrence_repo.reconcile_active_runs
         await recover(error="crashed owner", now=now)

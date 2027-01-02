@@ -41,6 +41,7 @@ import {
   channelProviderName,
   channelProviderStatus,
   groupChannelConnections,
+  needsDingTalkPrivateBinding,
   providerCanConnect,
   providerCanEditRuntimeConfig,
   providerNeedsRuntimeConfig,
@@ -178,9 +179,11 @@ function ChannelProviderItem({
             ) : (
               <PlugIcon />
             )}
-            {canConnect && provider.personal_binding_enabled === false
-              ? t.channels.reconnectForNotifications
-              : personalConnectLabel}
+            {canConnect && needsDingTalkPrivateBinding(provider)
+              ? t.channels.linkPrivateChat
+              : canConnect && provider.personal_binding_enabled === false
+                ? t.channels.reconnectForNotifications
+                : personalConnectLabel}
           </Button>
         </ItemActions>
       )}

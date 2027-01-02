@@ -21,6 +21,14 @@ DEFAULT_AGENT_NAME_METADATA_VALUE: Final[str] = "__default__"
 PROJECT_CONTEXT_KEY: Final[str] = "__deerflow_project_context"
 AGENT_AUTH_CONTEXT_KEY: Final[str] = "__deerflow_mcp_agent_authority"
 
+# Server-owned record of the Lead Agent turns a run has spent (``{"used": n}``),
+# installed by the run worker only while ``lead_agent.max_turns`` is in force.
+# One record per run: every graph invocation of that run, a Goal continuation
+# included, counts against it, while a new run starts from zero. Its presence
+# also marks the run's ``recursion_limit`` as a budget derived from the turn
+# budget for this run's own middleware chain rather than a caller's value.
+LEAD_TURN_BUDGET_CONTEXT_KEY: Final[str] = "__deerflow_lead_turn_budget"
+
 
 def checkpoint_agent_binding_metadata(metadata: object) -> dict[str, str]:
     """Copy a checkpoint's server-authored agent binding for a state rewrite.

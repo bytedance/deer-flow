@@ -67,7 +67,8 @@ capabilities or interpret the revision as cross-process recovery authority.
 - `get(thread_id, run_id)` returns an `AgentRun` with IDs, status, originating
   assistant, and stop reason. It follows the normal owner-scoped run API.
 - `wait(thread_id, run_id, timeout=60)` returns an `AgentRun` once the run store
-  commits a pause or terminal status. The live `get()` view can show a pause
+  commits a pause or terminal status and the worker has finished its cleanup, such
+  as the finalization of a scheduled goal. The live `get()` view can show a pause
   earlier. For tool approvals, the store commits the approval request ID and
   pause together. After `wait()` returns `waiting_for_input`, you can submit
   the matching response immediately. Another caller can still claim the slot.

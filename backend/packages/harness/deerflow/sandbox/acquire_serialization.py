@@ -9,6 +9,7 @@ The async path runs the blocking ``threading.Lock.acquire`` on a bounded
 dedicated executor (never the default executor, never the event loop). A small
 handoff state makes the acquire worker release an abandoned lock itself, so
 cleanup does not depend on the cancelling event loop running a done callback.
+Cleanup can also await lock release without occupying a worker.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ import os
 import threading
 from collections.abc import AsyncIterator, Callable, Hashable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
 
@@ -34,6 +35,7 @@ class AcquireSerializerClosed(RuntimeError):
 class _Entry:
     lock: threading.Lock = field(default_factory=threading.Lock)
     refs: int = 0  # holders + waiters
+    async_waiters: set[asyncio.Future[None]] = field(default_factory=set)
 
 
 class _AsyncAcquire:
@@ -218,6 +220,46 @@ class AcquireSerializer[KeyT: Hashable]:
         finally:
             acquire.release()
 
+    @asynccontextmanager
+    async def hold_async_without_worker(self, key: KeyT) -> AsyncIterator[None]:
+        """Wait for a key without using either executor."""
+        entry = self._checkout(key)
+        loop = asyncio.get_running_loop()
+        try:
+            while True:
+                # Pair the lock probe with registration so a concurrent release
+                # cannot miss the waiter when it checks in.
+                with self._table_lock:
+                    if self._closed:
+                        raise AcquireSerializerClosed("AcquireSerializer is closed")
+                    if entry.lock.acquire(blocking=False):
+                        break
+                    waiter = loop.create_future()
+                    entry.async_waiters.add(waiter)
+                try:
+                    await waiter
+                finally:
+                    with self._table_lock:
+                        entry.async_waiters.discard(waiter)
+            try:
+                yield
+            finally:
+                entry.lock.release()
+        finally:
+            self._checkin(key, entry)
+
+    @staticmethod
+    def _wake_async_waiters(waiters: list[asyncio.Future[None]]) -> None:
+        def wake(waiter: asyncio.Future[None]) -> None:
+            if not waiter.done():
+                waiter.set_result(None)
+
+        for waiter in waiters:
+            # A synchronous holder may release from another thread after the
+            # waiting event loop has shut down.
+            with suppress(RuntimeError):
+                waiter.get_loop().call_soon_threadsafe(wake, waiter)
+
     def close(self) -> None:
         """Reject new holders and release executor resources. Idempotent.
 
@@ -228,6 +270,11 @@ class AcquireSerializer[KeyT: Hashable]:
             if self._closed:
                 return
             self._closed = True
+            waiters = []
+            for entry in self._table.values():
+                waiters.extend(entry.async_waiters)
+                entry.async_waiters.clear()
+        self._wake_async_waiters(waiters)
         self._executor.shutdown(wait=False, cancel_futures=True)
 
     def _checkout(self, key: KeyT) -> _Entry:
@@ -244,5 +291,12 @@ class AcquireSerializer[KeyT: Hashable]:
     def _checkin(self, key: KeyT, entry: _Entry) -> None:
         with self._table_lock:
             entry.refs -= 1
-            if entry.refs == 0 and not entry.lock.locked():
+            if entry.lock.locked():
+                return
+            if entry.refs == 0:
                 self._table.pop(key, None)
+            if not entry.async_waiters:
+                return
+            waiters = list(entry.async_waiters)
+            entry.async_waiters.clear()
+        self._wake_async_waiters(waiters)

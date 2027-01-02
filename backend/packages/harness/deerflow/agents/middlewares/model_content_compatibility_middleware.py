@@ -53,6 +53,20 @@ Configured text-only models also receive text placeholders for standard, legacy,
 and native OpenAI Responses image blocks. Original messages retain their image
 payloads so a later vision-capable turn can still consume them.
 
+Image blocks carry no ``text`` data field, so an image block carrying a
+``text`` key is rewritten on the request copy: the key is stripped, the
+stripped image still goes through the normal image URL checks (so a
+non-fetchable or malformed URL still downgrades to a text placeholder), and a
+non-empty string caption becomes a following text block. Leaving any ``text``
+key on the image makes LangChain select its data-block converter, which rejects
+the Anthropic-style nested ``source`` shape before either OpenAI adapter sends
+the request. For ``text-plain`` document blocks, ``ChatAnthropic`` keeps the
+native text document while adapters that reject it (such as OpenAI and Gemini)
+receive a plain text block; a ``text-plain`` block without inline text (for
+example ``url``, ``base64``, or ``file_id``) becomes a resource placeholder.
+All rewrites apply only to the request view, so stored results keep the
+original block and metadata.
+
 Resource-link placeholder text comes from ``resource_placeholder_text`` in
 ``deerflow.tools.resource_placeholder`` — the same formatter the conversion
 layer uses — so a thread healed at read time shows the model the exact
@@ -164,17 +178,54 @@ def _accepts_http_file_urls(model: Any) -> bool:
     return isinstance(model, ChatAnthropic)
 
 
-def _sanitize_block(block: Any, model: Any, supports_vision: bool | None) -> Any:
-    """Return *block* unchanged, or its text-placeholder replacement.
+def _accepts_plaintext_document(model: Any) -> bool:
+    """Whether *model*'s serializer accepts native ``text-plain`` document blocks.
 
-    Identity is the unchanged signal for the caller: the same object comes back
-    when nothing was rewritten.
+    Anthropic translates ``{"type": "text-plain", "text": ...}`` to a native
+    ``document`` block; OpenAI (Chat Completions and Responses) and Gemini
+    reject ``text-plain`` during request serialization.
+    """
+    return isinstance(model, ChatAnthropic)
+
+
+def _sanitize_block(block: Any, model: Any, supports_vision: bool | None) -> Any:
+    """Return *block* unchanged, or its replacement block(s).
+
+    A list is returned when one block becomes several, for example an image
+    caption split out of its image block. Identity is the unchanged signal for
+    the caller: the same object comes back when nothing was rewritten.
     """
     if not isinstance(block, dict):
         return block
     block_type = block.get("type")
-    if block_type in _IMAGE_BLOCK_TYPES and supports_vision is False:
-        return {"type": "text", "text": "[Image omitted: the selected model does not support image inputs]"}
+    if block_type in _IMAGE_BLOCK_TYPES:
+        if supports_vision is False:
+            return {"type": "text", "text": "[Image omitted: the selected model does not support image inputs]"}
+        if "text" in block:
+            # Image types have no ``text`` data field. LangChain's
+            # ``is_data_content_block`` checks key presence (not value type),
+            # so any ``text`` key on an image block selects the data-block
+            # converter, which rejects Anthropic-style nested ``source`` shapes
+            # before either OpenAI adapter sends the request. Strip the key,
+            # run the normal image URL checks on the stripped block, and keep a
+            # non-empty string caption as its own text block on the request copy.
+            caption = block["text"]
+            image = {key: value for key, value in block.items() if key != "text"}
+            sanitized_image = _sanitize_block(image, model, supports_vision)
+            if isinstance(caption, str) and caption:
+                return [sanitized_image, {"type": "text", "text": caption}]
+            return sanitized_image
+    if block_type == "text-plain":
+        if isinstance(block.get("text"), str):
+            if _accepts_plaintext_document(model):
+                return block
+            return {"type": "text", "text": block["text"]}
+        # ``text-plain`` blocks carrying ``url``/``base64``/``file_id`` instead
+        # of inline ``text`` fail serialization across OpenAI and Anthropic
+        # adapters alike; downgrade them to the standard resource placeholder.
+        url = _str_or_none(block.get("url"))
+        mime = _str_or_none(block.get("mime_type")) or "text/plain"
+        return {"type": "text", "text": resource_placeholder_text(mime_type=_neutralize(mime), url=_neutralize(model_visible_location(url)))}
     if block_type == "file":
         # URL-sourced file blocks are rejected by Chat Completions whenever a
         # ``url`` KEY is present — langchain-core raises even for an empty
@@ -224,8 +275,21 @@ def _sanitize_message(message: AnyMessage, model: Any, supports_vision: bool | N
     if not content and isinstance(message, ToolMessage):
         return message.model_copy(update={"content": [{"type": "text", "text": _EMPTY_TOOL_RESULT_TEXT}]})
     wrap_strings = text_only_tools and isinstance(message, ToolMessage)
-    patched = [{"type": "text", "text": block} if wrap_strings and isinstance(block, str) else _sanitize_block(block, model, supports_vision) for block in content]
-    if all(new is old for new, old in zip(patched, content, strict=True)):
+    patched: list[Any] = []
+    changed = False
+    for block in content:
+        if wrap_strings and isinstance(block, str):
+            patched.append({"type": "text", "text": block})
+            changed = True
+            continue
+        replacement = _sanitize_block(block, model, supports_vision)
+        if isinstance(replacement, list):
+            patched.extend(replacement)
+            changed = True
+        else:
+            patched.append(replacement)
+            changed = changed or replacement is not block
+    if not changed:
         return message
     return message.model_copy(update={"content": patched})
 

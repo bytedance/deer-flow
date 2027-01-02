@@ -6,11 +6,15 @@ from types import SimpleNamespace
 
 import pytest
 from deerflow_extension_api import ContentKind, provenance_kwargs
+from langchain.agents.middleware.types import ModelRequest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.tools import tool
 
 from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
+from deerflow.agents.middlewares.context_window import trim_messages_for_overflow
+from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
+from deerflow.subagents.final_turn import FINAL_TURN_NOTICE, FinalTurnMiddleware
 
 
 def _tool_pair(size: int = 4000) -> list:
@@ -463,9 +467,58 @@ def test_usage_metadata_scaling_trims_singleton_history_without_tool_calls() -> 
     assert "x" * 2000 in str(delivered_plain[0].content)
 
 
-def test_long_history_skips_recounts_but_keeps_the_first_fitting_calibrated_suffix(monkeypatch) -> None:
-    from deerflow.agents.middlewares import context_window
+def _scaled_count(items: list) -> int:
+    return count_tokens_approximately(items, use_usage_metadata_scaling=True)
 
+
+@pytest.mark.parametrize("counter", [count_tokens_approximately, _scaled_count], ids=["builtin", "wrapped"])
+def test_trimming_can_fit_with_history_when_the_active_turn_alone_looks_too_large(counter) -> None:
+    call, result = _tool_pair()
+    call.response_metadata["model_provider"] = "openai"
+    call.usage_metadata = {"input_tokens": 290, "output_tokens": 10, "total_tokens": 300}
+    active = [HumanMessage("q" * 800), call, result]
+    recent = [HumanMessage("h" * 320), AIMessage("ok", response_metadata={"model_provider": "openai"})]
+    messages = [HumanMessage("old" * 1000), AIMessage("a" * 400), *recent, *active]
+    budget = _scaled_count(recent + active)
+    # A shorter prefix raises the multiplier applied to the new tool output.
+    assert _scaled_count(active) > budget
+    assert _scaled_count(messages[1:]) > budget
+
+    seen, _ = _run(ContextBudgetMiddleware(budget + 1, output_reserve_tokens=1, token_counter=counter), messages)
+    assert seen == [recent + active]
+    # No suffix fits one token below the minimum. Leave that to overflow recovery.
+    seen, _ = _run(ContextBudgetMiddleware(budget, output_reserve_tokens=1, token_counter=counter), messages)
+    assert seen == [messages]
+
+
+def test_elision_marker_can_grow_a_usage_prefix_and_lower_the_total() -> None:
+    report = AIMessage("done", response_metadata={"model_provider": "openai"}, usage_metadata={"input_tokens": 280, "output_tokens": 20, "total_tokens": 300})
+    messages = [HumanMessage("find it"), *_tool_pair(size=4400), *_tool_pair(size=401), report, HumanMessage("question" * 475)]
+    scaled = partial(count_tokens_approximately, use_usage_metadata_scaling=True)
+
+    seen, _ = _run(ContextBudgetMiddleware(1_400, output_reserve_tokens=100), messages)
+    delivered = seen[0]
+    assert len(delivered) == len(messages)
+    # The second synopsis adds a marker for just one elided character.
+    # Its longer prefix brings the scaled count down enough to keep both calls.
+    assert len(delivered[4].content) > len(messages[4].content)
+    assert scaled(delivered) <= 1_300 < scaled([*delivered[:4], *messages[4:]])
+
+
+def test_shortening_a_result_after_the_usage_report_can_make_both_calls_fit() -> None:
+    call, result = _tool_pair(size=2000)
+    call.response_metadata["model_provider"] = "openai"
+    call.usage_metadata = {"input_tokens": 160, "output_tokens": 20, "total_tokens": 180}
+    messages = [HumanMessage("h"), *_tool_pair(size=4400), call, result, HumanMessage("latest")]
+
+    seen, _ = _run(ContextBudgetMiddleware(400, output_reserve_tokens=80), messages)
+    # The second result is outside the reported prefix. Shortening it lowers
+    # the total without raising the multiplier or dropping an older message.
+    assert len(seen[0]) == len(messages)
+    assert count_tokens_approximately(seen[0], use_usage_metadata_scaling=True) <= 320
+
+
+def test_long_history_skips_recounts_but_keeps_the_first_fitting_calibrated_suffix(monkeypatch) -> None:
     history = []
     for i in range(128):
         history.append(HumanMessage(f"Check batch {i}"))
@@ -479,6 +532,37 @@ def test_long_history_skips_recounts_but_keeps_the_first_fitting_calibrated_suff
     expected = messages[64 * 4 :]
     budget = count_tokens_approximately(expected, use_usage_metadata_scaling=True)
     assert budget > count_tokens_approximately(expected)
+    _assert_bounded_recounts(monkeypatch, messages, budget, expected)
+
+
+@pytest.mark.parametrize("sizes, ratio", [((2000,), 0.98), ((452, 402), 1.08)], ids=["late-scaling", "near-cutoff"])
+def test_digesting_many_tool_results_skips_recounts_without_skipping_a_fit(monkeypatch, sizes: tuple[int, ...], ratio: float) -> None:
+    from deerflow.agents.middlewares import context_window
+
+    messages = [HumanMessage("Find the affected options")]
+    for i in range(128):
+        call, result = _tool_pair(size=sizes[i % len(sizes)])
+        call.response_metadata["model_provider"] = "openai"
+        messages.extend([call, result])
+    call, result = _tool_pair(size=400)
+    call.response_metadata["model_provider"] = "openai"
+    messages.extend([HumanMessage("Continue"), call])
+    usage = round(count_tokens_approximately(messages) * ratio)
+    call.usage_metadata = {"input_tokens": usage - 10, "output_tokens": 10, "total_tokens": usage}
+    messages.append(result)
+
+    # The large results need several edits before calibration kicks in. Near
+    # the cutoff the elision marker alternately shrinks and grows the prefix.
+    # Just below the reported prefix plus the new result. Force a full scan for the reference.
+    budget = usage + count_tokens_approximately([result]) - 1
+    expected = context_window.trim_messages_to_budget(messages, target_tokens=budget, token_counter=_scaled_count)
+    assert expected is not None
+    _assert_bounded_recounts(monkeypatch, messages, budget, expected)
+
+
+def _assert_bounded_recounts(monkeypatch, messages: list, budget: int, expected: list) -> None:
+    from deerflow.agents.middlewares import context_window
+
     visits = 0
 
     def tracked(items, **kwargs):
@@ -492,22 +576,23 @@ def test_long_history_skips_recounts_but_keeps_the_first_fitting_calibrated_suff
     assert visits < 12 * len(messages)
 
 
-def test_first_drop_that_fits_needs_no_unscaled_pass(monkeypatch) -> None:
+def test_first_drop_that_fits_counts_only_the_protected_turn_unscaled(monkeypatch) -> None:
     from deerflow.agents.middlewares import context_window
 
     messages = [HumanMessage("old" * 100), AIMessage("previous answer"), HumanMessage("latest")]
     budget = count_tokens_approximately(messages[1:], use_usage_metadata_scaling=True)
-    unscaled_calls = []
+    calls = []
 
     def tracked(items, **kwargs):
-        if not kwargs.get("use_usage_metadata_scaling"):
-            unscaled_calls.append(len(items))
+        calls.append((len(items), kwargs.get("use_usage_metadata_scaling", False)))
         return count_tokens_approximately(items, **kwargs)
 
     monkeypatch.setattr(context_window, "count_tokens_approximately", tracked)
     counter = partial(tracked, use_usage_metadata_scaling=True)
     assert context_window.trim_messages_to_budget(messages, target_tokens=budget, token_counter=counter) == messages[1:]
-    assert not unscaled_calls
+    # Count the protected turn once. Neither the full request nor the first fit
+    # needs a second pass over history.
+    assert sorted(calls) == [(1, False), (2, True), (3, True)]
 
 
 @pytest.mark.parametrize("shortfall", [0, 1], ids=["exact-fit", "one-token-over"])
@@ -927,3 +1012,75 @@ def test_trim_messages_for_overflow_numeric_and_heuristic_boundaries() -> None:
     trimmed_reduced, budget_reduced = res_reduced
     assert 4_868 + count_tokens_approximately(trimmed_reduced) < 4_868 + msg_tokens
     assert budget_reduced < 4_868 + msg_tokens
+
+
+def _final_turn_request(messages: list, message_budget: int) -> list:
+    """Return what reaches the model on a subagent's last turn."""
+    final_turn = FinalTurnMiddleware(max_turns=2)
+    final_turn.before_model({}, None)
+    final_turn.before_model({}, None)
+    budget = ContextBudgetMiddleware(message_budget + 1024, output_reserve_tokens=1024)
+    delivered: list = []
+    request = ModelRequest(model=None, messages=messages)
+    final_turn.wrap_model_call(request, lambda inner: budget.wrap_model_call(inner, lambda final: delivered.extend(final.messages)))
+    return delivered
+
+
+@pytest.mark.parametrize(
+    "opening",
+    [
+        pytest.param([HumanMessage(content="s" * 200, name="durable_context_data", additional_kwargs={"hide_from_ui": True})], id="request-compacted"),
+        pytest.param([], id="no-human-message"),
+        pytest.param([HumanMessage(content="research every item")], id="request-present"),
+    ],
+)
+def test_final_turn_notice_does_not_displace_the_last_tool_result(opening: list) -> None:
+    evidence = [*opening, *_tool_pair(size=400)]
+    tokens = count_tokens_approximately(evidence)
+
+    # Without room for the notice, the evidence is sent on its own.
+    assert _final_turn_request(evidence, tokens + 20) == evidence
+
+    roomy = _final_turn_request(evidence, tokens + 200)
+    assert roomy[:-1] == evidence
+    assert roomy[-1].content == FINAL_TURN_NOTICE
+
+
+def test_final_turn_notice_is_kept_when_dropping_older_history_makes_room() -> None:
+    old = [HumanMessage(content="old question " + "y" * 800), AIMessage(content="old answer " + "z" * 800)]
+    current = [HumanMessage(content="research every item"), *_tool_pair(size=400)]
+
+    delivered = _final_turn_request([*old, *current], count_tokens_approximately(current) + 150)
+
+    assert delivered[:-1] == current
+    assert delivered[-1].content == FINAL_TURN_NOTICE
+
+
+@pytest.mark.parametrize("detail", ["maximum context length is 150 tokens", "prompt is too long"])
+def test_overflow_retry_drops_the_final_turn_notice_before_the_evidence(detail: str) -> None:
+    evidence = [HumanMessage(content="research every item"), *_tool_pair(size=400)]
+    rejected = _final_turn_request(evidence, 10_000)
+
+    trimmed, target = trim_messages_for_overflow(rejected, exc=RuntimeError(detail), detail=detail, current_tokens=count_tokens_approximately(rejected))
+
+    assert trimmed == evidence
+    # The retry applies the target as its budget and must reach the same request.
+    assert _final_turn_request(evidence, target) == evidence
+
+
+@pytest.mark.parametrize("opening", [[HumanMessage(content="s" * 200, name="durable_context_data", additional_kwargs={"hide_from_ui": True})], []], ids=["request-compacted", "no-human-message"])
+def test_subagent_limit_notice_does_not_displace_the_collected_results(opening: list) -> None:
+    messages = [*opening, *_tool_pair(size=400), AIMessage(content="[SUBAGENT LIMIT REACHED]")]
+    limit = SubagentLimitMiddleware()
+    runtime = SimpleNamespace(context={"run_id": "run"})
+    dropped = AIMessage(content="", tool_calls=[{"id": "call-2", "name": "task", "args": {}}])
+    delegations = [{"id": str(index), "run_id": "run"} for index in range(limit.max_total)]
+    limit.after_model({"messages": [dropped], "delegations": delegations}, runtime)
+    budget = ContextBudgetMiddleware(count_tokens_approximately(messages) + 20 + 1024, output_reserve_tokens=1024)
+    delivered: list = []
+    request = ModelRequest(model=None, messages=messages, state={"messages": messages}, runtime=runtime)
+
+    limit.wrap_model_call(request, lambda inner: budget.wrap_model_call(inner, lambda final: delivered.extend(final.messages)))
+
+    assert delivered[:-1] == messages
+    assert delivered[-1].name == "subagent_limit_notice"

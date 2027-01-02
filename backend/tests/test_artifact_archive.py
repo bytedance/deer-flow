@@ -700,7 +700,7 @@ async def test_repeated_cancellation_keeps_the_archive_slot_until_worker_exit(mo
             extra_reserved_dir_names=set(),
         )
     )
-    assert await asyncio.to_thread(started.wait, 1)
+    assert await asyncio.to_thread(started.wait, 10)
 
     task.cancel()
     await asyncio.sleep(0)

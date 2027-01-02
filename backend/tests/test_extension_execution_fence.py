@@ -99,7 +99,7 @@ async def test_postgres_takeover_fences_admission_after_lock_wait():
 
                 for _ in range(200):
                     async with engine.connect() as observer:
-                        waiting = await observer.scalar(text("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%extension_execution_leases%'"))
+                        waiting = await observer.scalar(text("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%extension_execution_leases%'"))
                     if waiting:
                         break
                     await asyncio.sleep(0.01)

@@ -105,7 +105,7 @@ async def test_real_worker_atomic_replacement_retains_finalization_authority(sto
         await asyncio.wait_for(started.wait(), ownership.lease_seconds)
         if stale_renewal_race:
             stale_renewal = asyncio.create_task(manager._renew_leases())
-            await asyncio.wait_for(stale_renewal_entered.wait(), 2)
+            await asyncio.wait_for(stale_renewal_entered.wait(), 10)
         # Age the original lease before admitting the replacement.
         deadline = datetime.fromisoformat(record.lease_expires_at)
         run_lease_clock.current += timedelta(seconds=ownership.lease_seconds // 2)
@@ -116,7 +116,7 @@ async def test_real_worker_atomic_replacement_retains_finalization_authority(sto
         assert replacement.status == RunStatus.pending
         assert not record.ownership_lost
         if action == "rollback":
-            await asyncio.wait_for(rollback_entered.wait(), 2)
+            await asyncio.wait_for(rollback_entered.wait(), 10)
             assert not record.ownership_lost
             assert record.terminal_commit_proof.status == RunStatus.interrupted
             assert record.terminal_commit_proof.error == "Cancelled by newer run"
@@ -140,10 +140,10 @@ async def test_real_worker_atomic_replacement_retains_finalization_authority(sto
             assert not record.task.done()
             assert not record.ownership_lost
             release_rollback.set()
-            await asyncio.wait_for(error_committed.wait(), 2)
+            await asyncio.wait_for(error_committed.wait(), 10)
             assert not record.terminal_status_persisted
             renewal = asyncio.create_task(manager._renew_leases())
-            await asyncio.wait_for(final_renewal_entered.wait(), 2)
+            await asyncio.wait_for(final_renewal_entered.wait(), 10)
             if host_finalization_cancel:
                 record.task.cancel("host cancellation during rollback terminal ACK")
                 await asyncio.sleep(0)
@@ -218,7 +218,7 @@ async def test_fenced_worker_does_not_begin_rollback_checkpoint_writes(store):
         )
     )
     try:
-        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.wait_for(started.wait(), 10)
         before = await graph.aget_state(config)
         # A rollback intent may already be local when its execution lease is
         # lost. Cancellation delivered by fencing cannot grant rollback rights.

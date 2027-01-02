@@ -130,7 +130,9 @@ def _mutate_in_two_processes(tmp_path, first_action, peer_action, gate_phase, pr
     history_file.parent.mkdir()
     history_file.write_text("".join(json.dumps(entry) + "\n" for entry in prior), encoding="utf-8")
 
-    context = multiprocessing.get_context("spawn")
+    context = multiprocessing.get_context("forkserver" if "forkserver" in multiprocessing.get_all_start_methods() else "spawn")
+    if context.get_start_method() == "forkserver":
+        context.set_forkserver_preload(["app.gateway.routers.skills", "deerflow.skills.storage.user_scoped_skill_storage", "deerflow.tools.skill_manage_tool"])
     parked, release = context.Event(), context.Event()
     workers = []
     starts, ready_events, done_events = [], [], []

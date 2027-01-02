@@ -23,29 +23,40 @@ Covered behavior:
 
 import base64
 import hashlib
+import json
 import os
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 from langchain.agents import create_agent
 from langchain.agents.middleware.types import ModelRequest
+from langchain.tools import tool
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages.utils import count_tokens_approximately
+from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.memory import InMemorySaver
 from PIL import Image
 from support.symlinks import symlink_or_skip
 
+from deerflow.agents.middlewares.dynamic_context_middleware import DynamicContextMiddleware
+from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
+from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
 from deerflow.agents.middlewares.view_image_middleware import (
     _IMAGE_CONTEXT_MESSAGE_MARKER_KEY,
     ViewImageMiddleware,
 )
-from deerflow.agents.thread_state import merge_viewed_images
+from deerflow.agents.thread_state import get_thread_state_schema, merge_viewed_images, normalize_middleware_state_schemas
 from deerflow.config.paths import Paths
+from deerflow.runtime.checkpoint_mode import inject_checkpoint_mode
 from deerflow.storage import BlobRef
-from deerflow.tools.builtins.view_image_tool import view_image_tool
+from deerflow.tools.builtins.view_image_tool import VIEW_IMAGE_SUCCESS_TEXT, view_image_tool
 
 
 @pytest.fixture
@@ -149,6 +160,207 @@ async def test_revisited_image_returns_to_model_context(budget_image_runtime, us
     assert list(saved) == paths
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("same_turn", [False, True], ids=["new-turn", "same-turn"])
+async def test_failed_view_image_batch_respects_turn_boundary(budget_image_runtime, use_async, same_turn):
+    """A later failed batch keeps A visible only if the user turn has not changed (#9756)."""
+    runtime, payloads = budget_image_runtime
+    image_a = next(iter(payloads))
+    first = _view_budget_image(runtime, image_a, "a")
+    first_urls = await _capture_budget_request(first, use_async)
+    assert [base64.b64decode(url.split(",", 1)[1]) for url in first_urls] == [payloads[image_a]]
+
+    path = "/mnt/user-data/outputs/B.png"
+    result = view_image_tool.func(runtime=runtime, image_path=path, tool_call_id="b")
+    error = result.update["messages"][0]
+    assert error.status == "error"
+    messages = [
+        HumanMessage(content="Compare A and B"),
+        *first.messages,
+        *([] if same_turn else [AIMessage(content="Done"), HumanMessage(content="View B.png")]),
+        AIMessage(content="", tool_calls=[_view_image_call("b", path)]),
+        error,
+    ]
+    request = first.override(messages=messages, state={**runtime.state, "messages": messages})
+    assert await _capture_budget_request(request, use_async) == (first_urls if same_turn else [])
+    assert list(runtime.state["viewed_images"]) == [image_a]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_mixed_view_image_batch_keeps_image_context(budget_image_runtime, use_async):
+    """A batch with at least one successful read keeps the existing
+    multi-image behavior, including images from earlier turns (#9756)."""
+    runtime, payloads = budget_image_runtime
+    paths = list(payloads)
+    first = _view_budget_image(runtime, paths[0], "a")
+    assert await _capture_budget_request(first, use_async)
+
+    missing = "/mnt/user-data/outputs/B-missing.png"
+    ok_result = view_image_tool.func(runtime=runtime, image_path=paths[1], tool_call_id="b")
+    assert ok_result.update["messages"][0].content == "Successfully read image"
+    runtime.state["viewed_images"] = merge_viewed_images(runtime.state.get("viewed_images"), ok_result.update["viewed_images"])
+    error_result = view_image_tool.func(runtime=runtime, image_path=missing, tool_call_id="c")
+    error = error_result.update["messages"][0]
+    assert error.status == "error"
+    messages = [
+        *first.messages,
+        AIMessage(content="Done"),
+        HumanMessage(content="View both"),
+        AIMessage(content="", tool_calls=[_view_image_call("b", paths[1]), _view_image_call("c", missing)]),
+        ok_result.update["messages"][0],
+        error,
+    ]
+    request = first.override(messages=messages, state={**runtime.state, "messages": messages})
+    urls = await _capture_budget_request(request, use_async)
+    assert [base64.b64decode(url.split(",", 1)[1]) for url in urls] == [payloads[paths[0]], payloads[paths[1]]]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("failure", ["corrupt.png", "unsupported.txt", "directory.png", "missing.png"])
+async def test_failed_image_read_in_new_turn_does_not_reinject_history(budget_image_runtime, use_async, failure):
+    """Both native and normalized errors from real tool calls keep old A out."""
+    runtime, payloads = budget_image_runtime
+    outputs = Path(runtime.state["thread_data"]["outputs_path"])
+    (outputs / "corrupt.png").write_bytes(b"not a PNG")
+    (outputs / "unsupported.txt").write_bytes(b"text")
+    (outputs / "directory.png").mkdir()
+    image_a = next(iter(payloads))
+    calls = [_view_image_call("a", image_a), None, _view_image_call("b", f"/mnt/user-data/outputs/{failure}"), None]
+    requests, states = await _run_image_graph(runtime, calls, [HumanMessage(content="Read A", id="turn-a"), HumanMessage(content="Read B", id="turn-b")], use_async)
+    assert _wire_images(requests[1]) == [payloads[image_a]]
+    assert _wire_images(requests[2]) == []
+    assert _wire_images(requests[3]) == []
+    assert set(states[-1]["viewed_images"]) == {image_a}
+    assert states[-1]["viewed_images"][image_a]["viewed_turn_id"] == "turn-a"
+    failed = next(message for message in states[-1]["messages"] if isinstance(message, ToolMessage) and message.tool_call_id == "b")
+    assert failed.additional_kwargs[TOOL_META_KEY]["status"] == "error"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_successful_image_read_survives_real_same_turn_compaction(budget_image_runtime, use_async):
+    runtime, payloads = budget_image_runtime
+    image_a = next(iter(payloads))
+    calls = [
+        _view_image_call("a", image_a),
+        *[{"id": f"filler-{i}", "name": "large_result", "args": {}} for i in range(9)],
+        _view_image_call("b", "/mnt/user-data/outputs/missing.png"),
+        None,
+        _view_image_call("c", "/mnt/user-data/outputs/still-missing.png"),
+        None,
+    ]
+    requests, states = await _run_image_graph(runtime, calls, [HumanMessage(content="Read A then B", id="turn-a"), HumanMessage(content="Read C", id="turn-c")], use_async, compact=True)
+    assert _wire_images(requests[1]) == [payloads[image_a]]
+    after_b = requests[-3]
+    assert any(message["role"] == "tool" and message["tool_call_id"] == "b" for message in after_b)
+    assert not any(message["role"] == "tool" and message["tool_call_id"] == "a" for message in after_b)
+    assert not any(isinstance(message, ToolMessage) and message.tool_call_id == "a" for message in states[0]["messages"])
+    assert states[0]["summary_text"]
+    assert any(isinstance(message, HumanMessage) and message.id == "turn-a" for message in states[0]["messages"])
+    assert _wire_images(after_b) == [payloads[image_a]]
+    assert _wire_images(requests[-1]) == []
+    assert set(states[-1]["viewed_images"]) == {image_a}
+    assert states[-1]["viewed_images"][image_a]["viewed_turn_id"] == "turn-a"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_parallel_image_batches_and_revisit_keep_correct_turn_context(budget_image_runtime, use_async):
+    runtime, payloads = budget_image_runtime
+    image_a, image_c = list(payloads)[:2]
+    missing = "/mnt/user-data/outputs/missing.png"
+    calls = [
+        _view_image_call("a", image_a),
+        None,
+        [_view_image_call("revisit", image_a), _view_image_call("c", image_c), _view_image_call("b", missing)],
+        _view_image_call("d", missing),
+        None,
+        [_view_image_call("e", missing), _view_image_call("f", missing), {"id": "other", "name": "large_result", "args": {}}],
+        None,
+    ]
+    turns = [HumanMessage(content="Read A", id="turn-a"), HumanMessage(content="Read A, B and C", id="turn-b"), HumanMessage(content="Read missing files", id="turn-c")]
+    requests, states = await _run_image_graph(runtime, calls, turns, use_async)
+    assert _wire_images(requests[1]) == [payloads[image_a]]
+    assert sorted(_wire_images(requests[3])) == sorted([payloads[image_a], payloads[image_c]])
+    assert sorted(_wire_images(requests[4])) == sorted([payloads[image_a], payloads[image_c]])
+    assert _wire_images(requests[-1]) == []
+    assert set(states[-1]["viewed_images"]) == {image_a, image_c}
+    assert all(image["viewed_turn_id"] == "turn-b" for image in states[-1]["viewed_images"].values())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("checkpoint_mode", ["full", "delta"])
+async def test_image_turn_evidence_survives_checkpoint_resume(budget_image_runtime, use_async, checkpoint_mode):
+    runtime, payloads = budget_image_runtime
+    image_a = next(iter(payloads))
+    calls = [_view_image_call("a", image_a), _view_image_call("b", "/mnt/user-data/outputs/missing.png"), None]
+    requests, states = await _run_image_graph(runtime, calls, [HumanMessage(content="Read A and B", id="turn-a")], use_async, interrupt_after_tools=True, checkpoint_mode=checkpoint_mode, dynamic_context=True)
+    assert _wire_images(requests[1]) == [payloads[image_a]]
+    assert _wire_images(requests[2]) == [payloads[image_a]]
+    # Dynamic context swaps the first user message ID before tools run.
+    assert states[0]["viewed_images"][image_a]["viewed_turn_id"] == "turn-a__user"
+
+
+def _wire_images(messages):
+    return [base64.b64decode(block["image_url"]["url"].split(",", 1)[1]) for message in messages if isinstance(message.get("content"), list) for block in message["content"] if block.get("type") == "image_url"]
+
+
+async def _run_image_graph(runtime, calls, turns, use_async, *, compact=False, interrupt_after_tools=False, checkpoint_mode="full", dynamic_context=False):
+    """Real graph and SDK; only the provider responses and large tool data are scripted."""
+    requests = []
+    states = []
+
+    @tool
+    def large_result() -> str:
+        """Return a large tool result to force context compaction."""
+        return "log entry " * 2400
+
+    def respond(request):
+        requests.append(json.loads(request.content)["messages"])
+        call = calls[len(requests) - 1]
+        reply = {"role": "assistant", "content": "Done" if call is None else None}
+        if call is not None:
+            batch = call if isinstance(call, list) else [call]
+            reply["tool_calls"] = [{"id": item["id"], "type": "function", "function": {"name": item["name"], "arguments": json.dumps(item["args"])}} for item in batch]
+        return httpx.Response(200, json={"id": "offline", "object": "chat.completion", "created": 1, "model": "offline", "choices": [{"index": 0, "message": reply, "finish_reason": "stop" if call is None else "tool_calls"}]})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as async_client:
+            model = ChatOpenAI(model="offline", api_key="offline-placeholder", base_url="https://offline.invalid/v1", http_client=client, http_async_client=async_client, use_responses_api=False, max_retries=0)
+            middleware = [ToolErrorHandlingMiddleware(), ViewImageMiddleware()]
+            if compact:
+                summary_model = FakeMessagesListChatModel(responses=[AIMessage(content="Compacted earlier tool results")])
+                middleware.insert(0, DeerFlowSummarizationMiddleware(model=summary_model, trigger=("tokens", 32_000), keep=("messages", 10), token_counter=count_tokens_approximately))
+            if dynamic_context:
+                middleware.insert(0, DynamicContextMiddleware(memory_enabled=False))
+            graph = create_agent(
+                model,
+                tools=[view_image_tool, large_result],
+                middleware=normalize_middleware_state_schemas(middleware, checkpoint_mode, 2),
+                state_schema=get_thread_state_schema(checkpoint_mode, 2),
+                checkpointer=InMemorySaver(),
+                interrupt_after=["tools"] if interrupt_after_tools else None,
+            )
+            config = {"configurable": {"thread_id": runtime.context["thread_id"]}}
+            inject_checkpoint_mode(config, checkpoint_mode)
+            for turn in turns:
+                state = {"thread_data": runtime.state["thread_data"], "messages": [turn]}
+                result = await graph.ainvoke(state, config, context=runtime.context) if use_async else graph.invoke(state, config, context=runtime.context)
+                if interrupt_after_tools:
+                    while True:
+                        snapshot = await graph.aget_state(config) if use_async else graph.get_state(config)
+                        if not snapshot.next:
+                            break
+                        result = await graph.ainvoke(None, config, context=runtime.context) if use_async else graph.invoke(None, config, context=runtime.context)
+                states.append(result)
+    assert len(requests) == len(calls)
+    return requests, states
+
+
 def _view_image_call(call_id: str = "call_1", path: str = "/mnt/user-data/uploads/img.png") -> dict:
     return {"name": "view_image", "id": call_id, "args": {"image_path": path}}
 
@@ -225,7 +437,7 @@ def _blob_backed_request(monkeypatch):
     virtual_path = "/mnt/user-data/outputs/shared.png"
     assistant = AIMessage(content="", tool_calls=[_view_image_call("c1", virtual_path)])
     request = _model_request(
-        [assistant, ToolMessage(content="ok", tool_call_id="c1")],
+        [assistant, ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1")],
         {
             virtual_path: {
                 "mime_type": "image/png",
@@ -317,7 +529,7 @@ class TestAllToolsCompleted:
         )
         messages = [
             assistant,
-            ToolMessage(content="ok", tool_call_id="c1"),
+            ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1"),
             ToolMessage(content="ok", tool_call_id="c2"),
         ]
         assert mw._all_tools_completed(messages, assistant) is True
@@ -328,7 +540,7 @@ class TestAllToolsCompleted:
             content="",
             tool_calls=[_view_image_call("c1"), _view_image_call("c2", "/p2.png")],
         )
-        messages = [assistant, ToolMessage(content="ok", tool_call_id="c1")]
+        messages = [assistant, ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1")]
         assert mw._all_tools_completed(messages, assistant) is False
 
     def test_returns_false_when_assistant_not_in_messages(self):
@@ -726,8 +938,40 @@ class TestShouldInjectImageMessage:
     def test_true_when_all_preconditions_met(self):
         mw = ViewImageMiddleware()
         assistant = AIMessage(content="", tool_calls=[_view_image_call("c1")])
-        messages = [assistant, ToolMessage(content="ok", tool_call_id="c1")]
+        messages = [assistant, ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1")]
         assert mw._should_inject_image_message(messages) is True
+
+    @pytest.mark.parametrize(
+        "result",
+        [
+            ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1", additional_kwargs={TOOL_META_KEY: {"status": "error"}}),
+            ToolMessage(content="Error: bad image", tool_call_id="c1"),
+            ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1", status="error", additional_kwargs={TOOL_META_KEY: {"status": "success"}}),
+            ToolMessage(content="Error reading image file: read failed", tool_call_id="c1", additional_kwargs={TOOL_META_KEY: {"status": "success"}}),
+            ToolMessage(content="Error reading image file: read failed", tool_call_id="c1"),
+        ],
+        ids=["normalized-error", "unstamped-error", "native-error", "inferred-success-for-error", "unstamped-legacy-error"],
+    )
+    def test_legacy_result_cannot_use_default_success_for_failed_read(self, result):
+        messages = [HumanMessage(content="View A", id="turn-a"), AIMessage(content="", tool_calls=[_view_image_call("c1")]), result]
+        original = result.model_dump()
+        assert not ViewImageMiddleware()._should_inject_image_message(messages)
+        assert result.model_dump() == original
+
+    def test_same_turn_marker_ignores_hidden_context_but_not_new_user(self):
+        mw = ViewImageMiddleware()
+        image = {"/img.png": {"viewed_turn_id": "turn-a"}}
+        messages = [
+            HumanMessage(content="Compare images", id="turn-a"),
+            HumanMessage(content="Summary", name="summary", id="summary"),
+            AIMessage(content="", tool_calls=[_view_image_call("c1")]),
+            ToolMessage(content="missing", tool_call_id="c1", status="error"),
+        ]
+        assert mw._should_inject_image_message(messages, image)
+        messages.insert(2, HumanMessage(content="Read another image", id="turn-b"))
+        assert not mw._should_inject_image_message(messages, image)
+        messages[2] = HumanMessage(content="No usable turn id")
+        assert not mw._should_inject_image_message(messages, image)
 
     def test_false_when_already_injected(self):
         """A checkpoint written by an older version (or by a run that died before
@@ -738,7 +982,7 @@ class TestShouldInjectImageMessage:
         already_injected = HumanMessage(content="Here are the images you've viewed: /img.png")
         messages = [
             assistant,
-            ToolMessage(content="ok", tool_call_id="c1"),
+            ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1"),
             already_injected,
         ]
         assert mw._should_inject_image_message(messages) is False
@@ -761,7 +1005,7 @@ class TestShouldInjectImageMessage:
 
         messages = [
             assistant,
-            ToolMessage(content="ok", tool_call_id="c1"),
+            ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1"),
             HumanMessage(content=real_injected_content),
         ]
         assert mw._should_inject_image_message(messages) is False
@@ -774,13 +1018,24 @@ class TestShouldInjectImageMessage:
         legacy = HumanMessage(content="Here are the details of the images you've viewed: ...")
         messages = [
             assistant,
-            ToolMessage(content="ok", tool_call_id="c1"),
+            ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1"),
             legacy,
         ]
         assert mw._should_inject_image_message(messages) is False
 
 
 class TestInject:
+    def test_request_projection_does_not_change_checkpoint_turn(self):
+        mw = ViewImageMiddleware()
+        old_turn = HumanMessage(content="Read A", id="turn-a")
+        current_turn = HumanMessage(content="Read B", id="turn-b")
+        latest_batch = [AIMessage(content="", tool_calls=[_view_image_call("b")]), ToolMessage(content="missing", tool_call_id="b", status="error")]
+        request = _model_request([old_turn, *latest_batch], viewed_images={"/img.png": {"viewed_turn_id": "turn-a"}})
+        # A request admission/projection can drop the most recent visible user
+        # message; the canonical graph history identifies the actual new turn.
+        request = request.override(state={**request.state, "messages": [old_turn, current_turn, *latest_batch]})
+        assert mw._inject(request) is request
+
     def test_returns_request_unchanged_when_should_not_inject(self):
         mw = ViewImageMiddleware()
         request = _model_request([HumanMessage(content="hi")])
@@ -790,7 +1045,7 @@ class TestInject:
         mw = ViewImageMiddleware()
         virtual_path, image_metadata = _authorized_host_view(tmp_path, monkeypatch)
         assistant = AIMessage(content="", tool_calls=[_view_image_call("c1", virtual_path)])
-        original = [assistant, ToolMessage(content="ok", tool_call_id="c1")]
+        original = [assistant, ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1")]
         request = _model_request(original, {virtual_path: image_metadata})
         request.runtime.context = {"user_id": "user-test", "thread_id": "thread-test"}
 
@@ -820,7 +1075,7 @@ class TestInject:
         assistant = AIMessage(content="", tool_calls=[_view_image_call("c1", virtual_path)])
         stranded = ViewImageMiddleware._create_image_context_message([{"type": "text", "text": "stale"}])
         request = _model_request(
-            [assistant, ToolMessage(content="ok", tool_call_id="c1"), stranded],
+            [assistant, ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1"), stranded],
             {virtual_path: image_metadata},
         )
         request.runtime.context = {"user_id": "user-test", "thread_id": "thread-test"}
@@ -858,7 +1113,7 @@ class TestInject:
         mw = ViewImageMiddleware()
         assistant = AIMessage(content="", tool_calls=[_view_image_call("c1")])
         request = _model_request(
-            [assistant, ToolMessage(content="ok", tool_call_id="c1")],
+            [assistant, ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1")],
             {"/img.png": _make_viewed_image(tmp_path)},
         )
 
@@ -883,7 +1138,7 @@ class TestWrapModelCall:
         mw = ViewImageMiddleware()
         assistant = AIMessage(content="", tool_calls=[_view_image_call("c1")])
         request = _model_request(
-            [assistant, ToolMessage(content="ok", tool_call_id="c1")],
+            [assistant, ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1")],
             {"/img.png": _make_viewed_image(tmp_path)},
         )
         seen: list[ModelRequest] = []
@@ -911,7 +1166,7 @@ class TestWrapModelCall:
         mw = ViewImageMiddleware()
         assistant = AIMessage(content="", tool_calls=[_view_image_call("c1")])
         request = _model_request(
-            [assistant, ToolMessage(content="ok", tool_call_id="c1")],
+            [assistant, ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1")],
             {"/img.png": _make_viewed_image(tmp_path)},
         )
         seen: list[ModelRequest] = []
@@ -964,7 +1219,7 @@ class TestGraphIntegration:
         return {
             "messages": [
                 AIMessage(content="", tool_calls=[_view_image_call("c1", virtual_path)]),
-                ToolMessage(content="ok", tool_call_id="c1"),
+                ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="c1"),
             ],
             "viewed_images": {virtual_path: image_metadata},
         }
@@ -1062,7 +1317,7 @@ def test_host_image_copy_is_scoped_to_current_user_and_thread(tmp_path, monkeypa
     owner_path.parent.mkdir(parents=True)
     owner_path.write_bytes(image_bytes)
     metadata = {"mime_type": "image/png", "size": len(image_bytes), "actual_path": str(owner_path)}
-    messages = [AIMessage(content="", tool_calls=[_view_image_call("call-image", virtual_path)]), ToolMessage(content="Successfully read image", tool_call_id="call-image")]
+    messages = [AIMessage(content="", tool_calls=[_view_image_call("call-image", virtual_path)]), ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="call-image")]
 
     def model_payloads(user_id: str, thread_id: str | None, actual_path: Path = owner_path) -> list[str]:
         request = _model_request(messages, {virtual_path: {**metadata, "actual_path": str(actual_path)}})
@@ -1111,7 +1366,7 @@ def _custom_base_view_request(tmp_path, monkeypatch):
 
     messages = [
         AIMessage(content="", tool_calls=[_view_image_call("call-image", virtual_path)]),
-        ToolMessage(content="Successfully read image", tool_call_id="call-image"),
+        ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="call-image"),
     ]
     request = _model_request(messages, {virtual_path: metadata})
     request.state["thread_data"] = thread_data
@@ -1422,7 +1677,7 @@ def _branch_rebind_scenario(
         metadata={"mime_type": "image/png", "size": len(data), "sha256": sha256, "actual_path": str(parent_image)},
         messages=[
             AIMessage(content="", tool_calls=[_view_image_call("call-image", _BRANCH_VIRTUAL_PATH)]),
-            ToolMessage(content="Successfully read image", tool_call_id="call-image"),
+            ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="call-image"),
         ],
     )
 
@@ -1657,7 +1912,7 @@ def _backslash_view_request(tmp_path, monkeypatch, *, stored_thread: str = "thre
 
     messages = [
         AIMessage(content="", tool_calls=[_view_image_call("call-image", _BACKSLASH_VIRTUAL_PATH)]),
-        ToolMessage(content="Successfully read image", tool_call_id="call-image"),
+        ToolMessage(content=VIEW_IMAGE_SUCCESS_TEXT, tool_call_id="call-image"),
     ]
     metadata = {
         "mime_type": "image/png",

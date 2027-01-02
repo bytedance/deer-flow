@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 from uuid import NAMESPACE_DNS, uuid4, uuid5
 
+import pytest
+
 from app.gateway.langgraph_studio import (
     configured_system_assistant_ids,
     repair_local_dev_persistence_before_runtime,
@@ -34,6 +36,12 @@ def test_configured_system_assistant_ids_are_deterministic():
 def test_configured_system_assistant_ids_skip_missing_or_empty_registry():
     assert configured_system_assistant_ids(None, namespace=NAMESPACE_DNS) == set()
     assert configured_system_assistant_ids("{}", namespace=NAMESPACE_DNS) == set()
+
+
+def test_graph_registry_requires_studio_extra_without_explicit_namespace(monkeypatch):
+    monkeypatch.setitem(sys.modules, "langgraph_api.graph", None)
+    with pytest.raises(ImportError, match="uv sync --extra studio"):
+        configured_system_assistant_ids('{"alpha": "./graph.py:alpha"}')
 
 
 def test_pre_runtime_repair_preserves_all_legacy_user_rows_and_versions():

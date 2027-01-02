@@ -15,6 +15,7 @@ class ImNotificationPreferences(BaseModel):
     wecom: bool | None = None
     wechat: bool | None = None
     qq: bool | None = None
+    dingtalk: bool | None = None
     run_completed: bool | None = None
     run_failed: bool | None = None
     human_input_requested: bool | None = None

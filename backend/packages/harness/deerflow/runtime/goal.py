@@ -26,6 +26,7 @@ import deerflow.utils.llm_text as llm_text
 from deerflow.agents.goal_state import GoalBlocker, GoalEvaluation, GoalOutcomeState, GoalState
 from deerflow.agents.human_input import read_human_input_response
 from deerflow.agents.interaction_policy import RunInteractionPolicy
+from deerflow.agents.middlewares.tool_result_meta import approval_notice
 from deerflow.config.pii_redaction_config import PiiRedactionConfig
 from deerflow.models import create_chat_model
 from deerflow.runtime.goal_progress import previous_goal_operations
@@ -48,6 +49,8 @@ MAX_GOAL_CONVERSATION_CHARS = 12000
 MAX_GOAL_CONVERSATION_MESSAGES = 30
 MAX_GOAL_TOOL_VALUE_CHARS = 200
 MAX_GOAL_TOOL_STEP_CHARS = 600
+# Keep enough of a long report to identify the work even when its checklist is large.
+_MIN_TASK_REPORT_CHARS = 100
 MAX_GOAL_REQUEST_CHARS = 2000
 # Evidence line for a user's answer to a Human Input Card; unlike "User: " lines it is not a request.
 GOAL_CARD_ANSWER_PREFIX = "User (Human Input Card answer): "
@@ -228,9 +231,16 @@ def _is_visible_message(message: Any) -> bool:
     return _message_type(message) in {"human", "ai"}
 
 
+def _visible_message_text(message: Any) -> str:
+    if _message_type(message) != "ai":
+        return message_to_text(message).strip()
+    text = llm_text.extract_response_text(_message_field(message, "content"))
+    return llm_text.strip_think_blocks(text, preserve_markdown_code=True)
+
+
 def has_visible_assistant_evidence(messages: list[Any]) -> bool:
     """Return true when the evaluator can inspect at least one visible AI reply."""
-    return any(_is_visible_message(message) and _message_type(message) == "ai" and bool(message_to_text(message).strip()) for message in messages)
+    return _latest_visible_assistant_reply(messages) is not None
 
 
 def visible_conversation_signature(messages: list[Any]) -> str:
@@ -291,20 +301,58 @@ def _one_line(value: Any) -> str:
     return _truncate(" ".join(str(value).split()), MAX_GOAL_TOOL_VALUE_CHARS)
 
 
+def _shorten_checked_task(message: Any, text: str) -> str:
+    """Make room for existing task checks without enlarging the escaped evidence line."""
+    from deerflow.agents.middlewares.tool_transform_meta import TOOL_TRANSFORMS_KEY
+    from deerflow.subagents.acceptance_checks import visible_acceptance_sections
+    from deerflow.subagents.status_contract import SUBAGENT_ACCEPTANCE_VERDICT_KEY, SUBAGENT_STATUS_KEY
+
+    attrs = _additional_kwargs(message)
+    if attrs.get(SUBAGENT_STATUS_KEY) != "completed" or TOOL_TRANSFORMS_KEY in attrs:
+        return text
+    sections = visible_acceptance_sections(text, attrs.get(SUBAGENT_ACCEPTANCE_VERDICT_KEY))
+    if sections is None:
+        return text
+
+    report, checklist, compact = sections
+    escaped_budget = len(_json_inline(text[:MAX_GOAL_TOOL_STEP_CHARS]))
+    marker = " ... [shortened] ... "
+    minimum = min(len(report), _MIN_TASK_REPORT_CHARS)
+    for tail in (checklist, compact):
+        keep = min(len(report), MAX_GOAL_TOOL_STEP_CHARS - len(marker) - len(tail))
+        if keep < minimum:
+            continue
+        # Each character removed saves at least one character after JSON escaping.
+        overflow = len(_json_inline(report[:keep] + marker + tail)) - escaped_budget
+        keep -= max(0, overflow)
+        if keep >= minimum:
+            return report[:keep] + marker + tail
+        # Removing an escaped character can save more than one. Check the
+        # shortest allowed prefix before giving up the checklist details.
+        candidate = report[:minimum] + marker + tail
+        if len(_json_inline(candidate)) <= escaped_budget:
+            return candidate
+    return text
+
+
 def _format_tool_call(call: dict[str, Any]) -> str:
     args = _json_inline(_shorten_tool_value(call.get("args") or {}))
     return "Assistant tool call: " + _truncate(f"{_one_line(call.get('name') or 'tool')} {args}", MAX_GOAL_TOOL_STEP_CHARS)
 
 
-def _format_tool_result(message: Any, call_name: str | None) -> str:
+def _format_tool_result(message: Any, call_name: str | None, *, redact: bool) -> str:
     name = _one_line(_message_field(message, "name") or call_name or "tool")
     label = f"{name}, error" if _message_field(message, "status") == "error" else name
     text = message_to_text(message)
+    if len(text) > MAX_GOAL_TOOL_STEP_CHARS and call_name == "task" and _message_field(message, "name") == "task" and _message_field(message, "status") != "error":
+        text = _shorten_checked_task(message, text)
     # JSON-escaped so line breaks stay visible: one name per line must not read as one line of names.
     shown = _json_inline(text[:MAX_GOAL_TOOL_STEP_CHARS])
     if len(text) > MAX_GOAL_TOOL_STEP_CHARS:
         shown += f"... [{len(text) - MAX_GOAL_TOOL_STEP_CHARS} more chars]"
-    return f"Tool result ({label}): {shown}"
+    notice = approval_notice(_additional_kwargs(message), redact=redact)
+    prefix = f"Reviewer edit: {_json_inline(notice)} " if notice else ""
+    return f"{prefix}Tool result ({label}): {shown}"
 
 
 def _cap_evidence(lines: list[str]) -> str:
@@ -375,7 +423,7 @@ def _evidence_window(messages: list[Any]) -> list[Any]:
     return messages[visible_positions[-MAX_GOAL_CONVERSATION_MESSAGES:][0] :] if visible_positions else []
 
 
-def format_visible_conversation(messages: list[Any]) -> str:
+def format_visible_conversation(messages: list[Any], *, redact: bool = False) -> str:
     """Return the conversation evidence for goal evaluation.
 
     The window holds the last ``MAX_GOAL_CONVERSATION_MESSAGES`` user-visible messages. The
@@ -407,7 +455,7 @@ def format_visible_conversation(messages: list[Any]) -> str:
                 lines.append(GOAL_CARD_ANSWER_PREFIX + _truncate(" ".join(answer["value"].split()), MAX_GOAL_REQUEST_CHARS))
             continue
         if message_type in {"human", "ai"}:
-            text = message_to_text(message).strip()
+            text = _visible_message_text(message)
             if text:
                 lines.append(f"{'User' if message_type == 'human' else 'Assistant'}: {text}")
             if message_type == "ai":
@@ -416,7 +464,7 @@ def format_visible_conversation(messages: list[Any]) -> str:
             call_name, call_hidden = calls.get(str(_message_field(message, "tool_call_id")), (None, False))
             # The web UI shows a clarification prompt as its own card even when its call is hidden.
             if not call_hidden or _message_field(message, "name") == "ask_clarification":
-                lines.append(_format_tool_result(message, call_name))
+                lines.append(_format_tool_result(message, call_name, redact=redact))
     return _cap_evidence(lines)
 
 
@@ -484,7 +532,8 @@ async def evaluate_goal_completion(
     from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
 
     pii_redaction = getattr(app_config, "pii_redaction", None)
-    conversation = format_visible_conversation(redact_queued_messages(_evidence_window(messages), pii_redaction) if pii_redaction is not None and pii_redaction.enabled else messages)
+    redact = pii_redaction is not None and pii_redaction.enabled
+    conversation = format_visible_conversation(redact_queued_messages(_evidence_window(messages), pii_redaction) if redact else messages, redact=redact)
     if not conversation or not has_visible_assistant_evidence(messages):
         return GoalEvaluation(
             satisfied=False,
@@ -693,7 +742,7 @@ def _latest_visible_assistant_reply(messages: list[Any]) -> tuple[Any, str] | No
     for message in reversed(messages):
         if not _is_visible_message(message) or _message_type(message) != "ai":
             continue
-        text = message_to_text(message).strip()
+        text = _visible_message_text(message)
         if text:
             return message, text
     return None

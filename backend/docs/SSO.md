@@ -117,6 +117,7 @@ providers:
     require_verified_email: true    # Reject logins without verified email (default: true)
     allowed_email_domains: []       # Restrict to specific domains (default: no restriction)
     admin_emails: []                # Auto-grant admin role to these emails (default: none)
+    groups_claim: groups            # Claim that lists the user's groups (default: unset, no groups stored)
 
     # Security features (both enabled by default)
     pkce_enabled: true
@@ -129,6 +130,23 @@ providers:
     # userinfo_endpoint: "https://..."
     # jwks_uri: "https://..."
 ```
+
+### Groups
+
+With `groups_claim` set, every SSO login replaces the user's stored group
+memberships with the values of that claim, a list of strings or one string. An
+administrator can then [share agents with these groups](API.md#sharing-custom-agents-with-groups).
+
+- The claim is read by its top-level name from the ID token and the userinfo
+  response. In Keycloak, add a **Group Membership** mapper to the client. With
+  **Full group path** on, groups arrive as `/team/sub`.
+- A login without a usable claim removes all memberships, and the Gateway logs a
+  warning. Values longer than 255 characters are ignored.
+- Memberships change only at login. A user removed from a group in the identity
+  provider keeps it in DeerFlow until the next login. To end access at once,
+  disable the account.
+- Groups are stored per provider ID, so equally named groups of two providers
+  stay separate.
 
 ### Endpoint Overrides
 

@@ -4,6 +4,7 @@
  * `t.scheduledTasks.time` so this module never bundles a locale itself.
  */
 
+import { instantMs, timeZoneFormatter } from "./timezones";
 import type { ScheduledTask } from "./types";
 
 /** `t.scheduledTasks.time`: "{time}" templates for relative days and the viewer's own time. */
@@ -17,6 +18,8 @@ export type TaskTimeLabels = {
 export type FormatTaskTimeOptions = {
   /** IANA zone the time is shown in. */
   timeZone: string;
+  /** The Gateway's projection of this same instant into the task zone. */
+  serverLocal?: string;
   /** App locale ("en-US", "zh-CN"); anything starting with "zh" formats as Chinese. */
   locale: string;
   labels: TaskTimeLabels;
@@ -71,6 +74,44 @@ function pad2(value: number): string {
   return String(value).padStart(2, "0");
 }
 
+function wallMinute(p: ZonedParts): string {
+  return `${p.year}-${pad2(p.month)}-${pad2(p.day)}T${pad2(p.hour)}:${pad2(p.minute)}`;
+}
+
+/** Compare wall readings of one instant, including the date across midnight. */
+export function browserTimeDifference(
+  iso: string,
+  local: string,
+  timeZone: string,
+): string | null {
+  try {
+    const wall = wallMinute(zonedParts(new Date(instantMs(iso)), timeZone));
+    return wall === local.slice(0, 16) ? null : wall.replace("T", " ");
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return null;
+  }
+}
+
+/** Keep the server's wall clock and fractional seconds even when Intl disagrees. */
+export function scheduleTimeText(
+  iso: string,
+  local: string,
+  compact = false,
+): string {
+  const clock = (value: string) =>
+    (compact
+      ? value.slice(0, 16)
+      : value.replace(/(T\d\d:\d\d):00$/, "$1")
+    ).replace("T", " ");
+  const offset = /(?:Z|[+-]\d\d:\d\d)$/.exec(local)?.[0] ?? "";
+  const wall = clock(local.slice(0, local.length - offset.length));
+  const utc = clock(iso.replace(/(?:Z|\+00:00)$/, ""));
+  if (offset === "Z" || offset === "+00:00") return `${wall} UTC`;
+  const shortUtc = wall.slice(0, 10) === utc.slice(0, 10) ? utc.slice(11) : utc;
+  return `${wall}${compact ? "" : ` (UTC${offset})`} · ${shortUtc} UTC`;
+}
+
 const EN_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const ZH_WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 const EN_MONTHS = [
@@ -90,6 +131,11 @@ const EN_MONTHS = [
 
 function isZh(locale: string): boolean {
   return locale.toLowerCase().startsWith("zh");
+}
+
+/** Read-only text when the browser cannot calculate the task's local time. */
+export function storedTimeText(value: string): string {
+  return value.replace(/T/i, " ").replace(/(?:Z|\+00:00)$/i, " UTC");
 }
 
 /**
@@ -141,8 +187,15 @@ function render(
   options: Omit<FormatTaskTimeOptions, "labels"> & {
     labels?: FormatTaskTimeOptions["labels"];
   },
-): { day: string; time: string; text: string } | null {
-  const date = new Date(iso);
+): {
+  day: string;
+  time: string;
+  text: string;
+  wall?: string;
+  fallback?: boolean;
+  serverLocal?: string;
+} | null {
+  const date = new Date(instantMs(iso));
   if (Number.isNaN(date.getTime())) {
     return null;
   }
@@ -150,21 +203,40 @@ function render(
   let nowParts: ZonedParts;
   try {
     parts = zonedParts(date, options.timeZone);
+    const local = options.serverLocal;
+    if (local && wallMinute(parts) !== local.slice(0, 16)) {
+      // Even the day can differ. Relative dates based on Intl would mislead.
+      const day = local.slice(0, 10);
+      const time = local.slice(11, 16);
+      return {
+        day,
+        time,
+        text: `${day} ${time}`,
+        wall: local.slice(0, 16),
+        serverLocal: local,
+      };
+    }
     nowParts = zonedParts(options.now ?? new Date(), options.timeZone);
-  } catch {
-    // Unknown zone name.
-    return null;
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    // An explicit instant is still known. Label it instead of guessing a zone.
+    const utc = date.toISOString();
+    const day = utc.slice(0, 10);
+    const time = `${utc.slice(11, 16)} UTC`;
+    return { day, time, text: `${day} ${time}`, fallback: true };
   }
   const time = `${pad2(parts.hour)}:${pad2(parts.minute)}`;
+  const wall = wallMinute(parts);
   const { relative, absolute } = dayPart(parts, nowParts, options);
   if (relative !== null) {
     return {
       day: relative,
       time,
+      wall,
       text: relative.replace("{time}", time),
     };
   }
-  return { day: absolute, time, text: `${absolute} ${time}` };
+  return { day: absolute, time, wall, text: `${absolute} ${time}` };
 }
 
 /**
@@ -176,17 +248,39 @@ export function formatTaskTime(
   iso: string,
   options: FormatTaskTimeOptions,
 ): string {
-  return render(iso, options)?.text ?? "";
+  const result = render(iso, options);
+  return result?.serverLocal
+    ? scheduleTimeText(iso, result.serverLocal, true)
+    : (result?.text ?? "");
+}
+
+/** Interval schedules are displayed in the viewer's zone, independent of the task zone. */
+export function formatStoredTime(
+  task: ScheduledTask,
+  field: "next_run_at" | "end_at",
+  locale: string,
+  labels: TaskTimeLabels,
+  now?: Date,
+): string {
+  const iso = task[field];
+  if (!iso) return "";
+  return formatTaskTime(iso, {
+    timeZone: displayTimeZone(task),
+    serverLocal:
+      task.schedule_type === "interval" ? undefined : task.local_times?.[field],
+    locale,
+    labels,
+    now,
+  });
 }
 
 /**
- * An absolute "Oct 7 09:00" / "10月7日 09:00" (the year only when it differs
- * from `now`'s), for places that have no relative-day labels at hand. Returns
- * "" for an invalid value.
+ * The schedule's own wall clock. Without relative-day labels, use an
+ * absolute "Oct 7 09:00" / "10月7日 09:00". Returns "" for an invalid value.
  */
 export function formatTaskDateTime(
   iso: string,
-  options: Omit<FormatTaskTimeOptions, "labels">,
+  options: Omit<FormatTaskTimeOptions, "labels"> & { labels?: TaskTimeLabels },
 ): string {
   return render(iso, options)?.text ?? "";
 }
@@ -206,50 +300,35 @@ export function formatWithViewerTime(
   if (!task) {
     return "";
   }
+  if (task.fallback) return task.text;
   const viewerTimeZone = options.viewerTimeZone ?? browserTimeZone();
-  if (sameZone(viewerTimeZone, taskTimeZone, iso)) {
+  if (!task.serverLocal && viewerTimeZone === taskTimeZone) {
     return task.text;
   }
-  const viewer = render(iso, { ...options, timeZone: viewerTimeZone });
-  if (!viewer) {
-    return task.text;
+  const at = task.serverLocal
+    ? scheduleTimeText(iso, task.serverLocal)
+    : task.text;
+  const viewer = render(iso, {
+    ...options,
+    serverLocal: undefined,
+    timeZone: viewerTimeZone,
+  });
+  if (!viewer || viewer.fallback || viewer.wall === task.wall) {
+    return at;
   }
   const viewerText = viewer.day === task.day ? viewer.time : viewer.text;
-  return `${task.text} · ${options.labels.yourTime.replace("{time}", viewerText)}`;
-}
-
-/** Same zone name, or two names that show the same wall time for this instant. */
-function sameZone(a: string, b: string, iso: string): boolean {
-  if (a === b) {
-    return true;
-  }
-  try {
-    const date = new Date(iso);
-    const left = zonedParts(date, a);
-    const right = zonedParts(date, b);
-    return (
-      left.year === right.year &&
-      left.month === right.month &&
-      left.day === right.day &&
-      left.hour === right.hour &&
-      left.minute === right.minute
-    );
-  } catch {
-    return false;
-  }
+  return `${at} · ${options.labels.yourTime.replace("{time}", viewerText)}`;
 }
 
 /** The viewer's IANA zone, or "UTC" when the browser cannot tell. */
 export function browserTimeZone(): string {
   try {
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    if (typeof timeZone === "string" && timeZone.length > 0) {
-      return timeZone;
-    }
-  } catch {
-    // resolvedOptions unavailable
+    return timeZoneFormatter(timeZone) ? timeZone : "UTC";
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return "UTC";
   }
-  return "UTC";
 }
 
 /**

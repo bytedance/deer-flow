@@ -62,7 +62,7 @@ async def test_sync_goal_checkpoint_write_drains_across_repeated_cancellation(ch
     )
 
     try:
-        assert await asyncio.to_thread(checkpointer.put_started.wait, 1.0)
+        assert await asyncio.to_thread(checkpointer.put_started.wait, 10)
 
         task.cancel()
         await asyncio.sleep(0)

@@ -143,6 +143,40 @@ afterEach(() => {
 });
 
 describe("ScheduledTasksPage", () => {
+  it("shows the stored occurrence in the list and detail when the device reads a different local day", async () => {
+    const saved = task({
+      timezone: "Etc/UTC",
+      schedule_spec: { cron: "15 0 * * *" },
+      next_run_at: "2027-07-15T23:15:00Z",
+      local_times: { next_run_at: "2027-07-16T00:15:00+01:00" },
+    });
+    mocks.fetchTasks.mockResolvedValue([saved]);
+    renderPage();
+    const item = await screen.findByTestId("scheduled-task-item-task-a");
+    for (const view of [item, detail()]) {
+      expect(view.textContent).toContain("2027-07-16 00:15");
+      expect(view.textContent).toContain("23:15 UTC");
+    }
+  });
+
+  it("keeps the explicit one-time schedule visible after dispatch clears the next run", async () => {
+    mocks.fetchTasks.mockResolvedValue([
+      task({
+        timezone: "Etc/UTC",
+        status: "completed",
+        schedule_type: "once",
+        schedule_spec: { run_at: "2027-07-15T08:35:00Z" },
+        next_run_at: null,
+        local_times: { run_at: "2027-07-15T09:35:00+01:00" },
+      }),
+    ]);
+    renderPage();
+    const item = await screen.findByTestId("scheduled-task-item-task-a");
+    for (const view of [item, detail()]) {
+      expect(view.textContent).toContain("2027-07-15 09:35");
+    }
+  });
+
   it("keeps a paused task with a null schedule and its healthy sibling visible", async () => {
     mocks.fetchTasks.mockResolvedValue([
       task({

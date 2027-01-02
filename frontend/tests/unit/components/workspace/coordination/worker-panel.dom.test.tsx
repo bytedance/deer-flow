@@ -1330,14 +1330,15 @@ it.each(["durable", "live"] as const)(
     mocks.fetchWrite.mockResolvedValue(Response.json(task));
     mocks.submitHitlApproval.mockResolvedValue(true);
 
-    render(
+    const panel = (item: TaskSummary) => (
       <Providers>
-        <WorkerPanelProvider tasks={[task]} onOpen={() => undefined}>
+        <WorkerPanelProvider tasks={[item]} onOpen={() => undefined}>
           <ThreadWorkersTrigger />
           <WorkerThreadPanel />
         </WorkerPanelProvider>
-      </Providers>,
+      </Providers>
     );
+    const view = render(panel(task));
     fireEvent.click(screen.getByRole("button", { name: "Session relations" }));
     expectComposerHidden();
     fireEvent.click(screen.getByRole("button", { name: "Approve" }));
@@ -1369,6 +1370,34 @@ it.each(["durable", "live"] as const)(
         expected_interrupt_id: "hitl_approval:worker:call-1",
       });
       expect(mocks.submitHitlApproval).not.toHaveBeenCalled();
+
+      // A failed admission can restore the same interrupt in another
+      // execution. Metadata still advertises the original decisions.
+      const recovered = worker("Review", "running", true);
+      recovered.execution = {
+        ...task.execution!,
+        id: "retry",
+        status: "waiting_for_input",
+        pending_input: {
+          kind: "hitl_approval",
+          request: { ...request, allowed_decisions: ["reject"] },
+        },
+      };
+      mocks.fetchWrite.mockResolvedValueOnce(Response.json(recovered));
+      view.rerender(panel(recovered));
+      expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+      const reject = screen.getByRole<HTMLButtonElement>("button", {
+        name: "Reject",
+      });
+      expect(reject.disabled).toBe(false);
+      fireEvent.click(reject);
+      fireEvent.click(screen.getByRole("button", { name: "Submit decisions" }));
+      await waitFor(() => expect(mocks.fetchWrite).toHaveBeenCalledTimes(2));
+      expect(requestBody(1)).toMatchObject({
+        expected_execution_id: "retry",
+        expected_interrupt_id: request.request_id,
+        value: { responses: [{ option_id: "reject" }] },
+      });
     }
   },
 );

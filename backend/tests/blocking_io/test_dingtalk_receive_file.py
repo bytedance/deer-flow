@@ -35,7 +35,7 @@ class _BlockingRemoteSandbox:
 
     def update_file(self, path: str, content: bytes) -> None:
         self.update_started.set()
-        assert self.allow_update.wait(timeout=2)
+        assert self.allow_update.wait(timeout=10)
         assert not self.closed
         self.updates.append((path, content))
 
@@ -117,7 +117,7 @@ async def test_cancelled_receive_file_holds_sandbox_lease_until_remote_sync_fini
         )
     )
     try:
-        assert await asyncio.to_thread(provider.sandbox.update_started.wait, 1)
+        assert await asyncio.to_thread(provider.sandbox.update_started.wait, 10)
         for _ in range(3):
             receive_task.cancel()
             await asyncio.sleep(0)

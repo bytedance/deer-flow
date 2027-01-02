@@ -784,12 +784,7 @@ export const enUS: Translations = {
     reasoningEffortMaxDescription: "The provider's deepest reasoning budget",
     surpriseMe: "Surprise",
     surpriseMePrompt: "Surprise me",
-    followupLoading: "Generating follow-up questions...",
-    followupConfirmTitle: "Send suggestion?",
-    followupConfirmDescription:
-      "You already have text in the input. Choose how to send it.",
-    followupConfirmAppend: "Append & send",
-    followupConfirmReplace: "Replace & send",
+    acceptSuggestion: "Accept",
     suggestionPlaceholderRequired:
       "Replace the suggestion placeholder before sending.",
     goalCommandDescription: "Set, show, or clear an active goal",
@@ -1317,6 +1312,18 @@ export const enUS: Translations = {
 
   // Scheduled tasks
   scheduledTasks: {
+    timePreview: {
+      loading: "Checking the time with the server…",
+      failed: "Couldn’t verify the time with the server.",
+      retry: "Retry preview",
+      scheduled: "Scheduled for {time}",
+      next: "Next run at {time}",
+      random:
+        "This schedule picks a random time when saved. One example is {time}.",
+      end: "Ends at {time}",
+      different:
+        "Your browser shows {time} for the same instant. The server’s timezone rules apply.",
+    },
     scheduleType: {
       cron: "Recurring",
       once: "One-time",
@@ -1341,6 +1348,8 @@ export const enUS: Translations = {
       invalidRunAt:
         "This local time does not exist in the selected timezone. Choose another time.",
       timezone: "Timezone",
+      unsupportedTimezone:
+        "This browser doesn’t support {tz}. Use a browser that supports this timezone to edit or copy one-time schedules and end times.",
       intervalAmount: "Every",
       intervalUnit: "Interval unit",
       intervalUnitSeconds: "seconds",
@@ -2054,6 +2063,7 @@ export const enUS: Translations = {
     reconnect: "Reconnect",
     addConnection: "Add connection",
     reconnectForNotifications: "Reconnect for notifications",
+    linkPrivateChat: "Link private chat",
     unlinkMyAccount: "Unlink my account",
     accountUnlinked: "Account unlinked",
     channelAdministration: "Channel administration",
@@ -2176,6 +2186,10 @@ export const enUS: Translations = {
       wecom: "WeCom messages through your DeerFlow AI bot.",
     },
     scheduledUpdates: {
+      dingtalkPrivateBinding:
+        "To enable DingTalk notifications, get the /connect command in Settings → Channels and send it privately to the bot.",
+      dingtalkRestricted:
+        "The administrator limits who this DingTalk bot can message, and your linked account isn't on the list. Ask to be added, or link another private chat.",
       supported:
         "Scheduled task updates: supported; manage in Notification settings",
       supportedAfterConnect:
@@ -2259,6 +2273,14 @@ export const enUS: Translations = {
     emptyError: "Enter an answer before submitting.",
     requiredError: "Fill in all required fields before submitting.",
     requiredA11yLabel: "required",
+    fileChoose: "Choose a file or drop it here",
+    fileUploading: "Uploading…",
+    fileUploaded: "Uploaded",
+    fileFailed: "Upload failed. Check the file and try again.",
+    fileInvalid: "Choose one file of a supported type.",
+    fileCancel: "Cancel upload",
+    fileRemove: "Remove attachment",
+    fileUnavailable: "File requests are available in Web chat.",
     selectPlaceholder: "Select...",
     answeredValue: (value: string) => `Answered: ${value}`,
     approval: {
@@ -2293,6 +2315,8 @@ export const enUS: Translations = {
       reject: "Reject",
       approveAll: "Approve all",
       rejectAll: "Reject all and finish",
+      legacyRecovery:
+        "This older request has missing or duplicate tool call IDs. Reject all calls to continue this conversation. None of these calls will run.",
       submitDecisions: "Submit decisions",
       reasonLabel: "Rejection reason (optional)",
       reasonPlaceholder: "Tell the agent why it should not run these tools...",
@@ -2300,6 +2324,8 @@ export const enUS: Translations = {
         "The approval could not be submitted. Review your decisions and try again.",
       submitTimeout:
         "The approval submission timed out and was stopped. Review your decisions and try again.",
+      modeNotAllowed:
+        "The selected tool permission mode is no longer allowed. Check Tool permissions, then send again.",
       featureDisabled:
         "Tool approval is now disabled. You can still reject all and finish safely.",
       noPending:
@@ -2357,7 +2383,7 @@ export const enUS: Translations = {
       "No token usage yet. Usage appears only after a successful model response when the provider returns usage_metadata.",
     unavailableShort: "No usage returned",
     collecting: "Collecting tokens",
-    note: "Header totals use persisted thread usage, plus visible in-flight usage while a run is still streaming. Per-turn and debug usage come from currently visible messages only. Totals may differ from provider billing pages.",
+    note: "The header includes reported subagent usage. Totals refresh periodically while streaming and may lag behind task cards. Per-turn and debug usage come from visible messages only. Totals may differ from provider billing pages.",
     presets: {
       off: "Off",
       summary: "Summary",
@@ -2615,6 +2641,12 @@ export const enUS: Translations = {
       factDeleteConfirmDescription:
         "This fact will be removed from memory immediately. This action cannot be undone.",
       factDeleteSuccess: "Fact deleted",
+      confirmFact: "Confirm",
+      confirmFactSuccess: "Fact confirmed",
+      confirmFactStale:
+        "This fact changed since you last viewed it. Review the updated version before confirming.",
+      factConfirmed: "Confirmed",
+      factConfirmationCount: "Confirmations",
       factContentLabel: "Content",
       factCategoryLabel: "Category",
       factConfidenceLabel: "Confidence",
@@ -2626,7 +2658,7 @@ export const enUS: Translations = {
       factValidationConfidence: "Confidence must be a number between 0 and 1.",
       noFacts: "No saved facts yet.",
       summaryReadOnly:
-        "Summary sections are read-only for now. You can currently add, edit, or delete individual facts, or clear all memory.",
+        "Summary sections are read-only for now. You can currently add, edit, confirm, or delete individual facts, or clear all memory.",
       memoryFullyEmpty: "No memory saved yet.",
       factPreviewLabel: "Fact to delete",
       searchPlaceholder: "Search memory",
@@ -3083,6 +3115,7 @@ export const enUS: Translations = {
           wecom: "WeCom",
           wechat: "WeChat",
           qq: "QQ",
+          dingtalk: "DingTalk (private chat only)",
         },
         toggleLabel: (provider: string) =>
           `${provider} scheduled task notifications`,

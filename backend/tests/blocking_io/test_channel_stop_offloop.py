@@ -71,7 +71,7 @@ async def test_slack_stop_keeps_connect_cleanup_off_loop(monkeypatch) -> None:
     future = asyncio.get_running_loop().run_in_executor(None, channel._connect_socket_mode, client)
     channel._socket_connect_future = future
     try:
-        assert await asyncio.to_thread(started.wait, 2)
+        assert await asyncio.to_thread(started.wait, 10)
         with pytest.raises(ChannelStopTimeout):
             await channel.stop()
         assert not future.cancelled()

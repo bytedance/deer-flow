@@ -49,6 +49,7 @@ import {
 } from "@/core/scheduled-tasks/errors";
 import {
   displayTimeZone,
+  formatStoredTime,
   formatTaskTime,
   formatWithViewerTime,
 } from "@/core/scheduled-tasks/format";
@@ -106,6 +107,10 @@ export function nextRunLine(
   const st = t.scheduledTasks;
   const at = (iso: string) =>
     formatWithViewerTime(iso, displayTimeZone(task), {
+      serverLocal:
+        task.schedule_type === "interval"
+          ? undefined
+          : task.local_times?.next_run_at,
       locale,
       labels: st.time,
       now,
@@ -152,8 +157,7 @@ export function stopLines(
 ): { primary: string; reached: string | null; secondary: string[] } {
   const st = t.scheduledTasks;
   const tz = displayTimeZone(task);
-  const at = (iso: string) =>
-    formatTaskTime(iso, { timeZone: tz, locale, labels: st.time });
+  const endTime = formatStoredTime(task, "end_at", locale, st.time);
   const used = task.automatic_runs_used ?? 0;
   const max = task.max_runs ?? null;
   const end = task.end_at ?? null;
@@ -162,7 +166,7 @@ export function stopLines(
 
   const capLine = (): string | null => {
     if (max != null && end) {
-      return fill(st.stop.capBoth, { max, time: at(end) });
+      return fill(st.stop.capBoth, { max, time: endTime });
     }
     if (max != null) {
       return used > 0
@@ -170,7 +174,7 @@ export function stopLines(
         : fill(st.stop.capRuns, { max });
     }
     if (end) {
-      return fill(st.stop.capEnd, { time: at(end) });
+      return fill(st.stop.capEnd, { time: endTime });
     }
     return null;
   };
@@ -187,10 +191,10 @@ export function stopLines(
   } else if (max != null || end) {
     primary =
       max != null && end
-        ? fill(st.stop.capBoth, { max, time: at(end) })
+        ? fill(st.stop.capBoth, { max, time: endTime })
         : max != null
           ? fill(st.stop.afterRuns, { max })
-          : fill(st.stop.atTime, { time: at(end ?? "") });
+          : fill(st.stop.atTime, { time: endTime });
     if (max != null && used > 0) {
       secondary.push(fill(st.stop.capRunsUsed, { used, max }));
     }
@@ -290,13 +294,7 @@ export function TaskDetail({
   );
 
   const resumedToast = (resumed: ScheduledTask) => {
-    const next = resumed.next_run_at
-      ? formatTaskTime(resumed.next_run_at, {
-          timeZone: displayTimeZone(resumed),
-          locale,
-          labels: st.time,
-        })
-      : null;
+    const next = formatStoredTime(resumed, "next_run_at", locale, st.time);
     toast.success(
       next
         ? fill(st.feedback.resumed, { time: next })

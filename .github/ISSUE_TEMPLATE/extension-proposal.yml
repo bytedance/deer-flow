@@ -14,6 +14,10 @@ body:
         If you request organization hosting, a maintainer reviews the proposal
         before adding `extension:provision-approved` to request a provisioning
         draft PR. The `extension` label alone is only a classification.
+        After provisioning and initialization are reviewed and merged, coordinate
+        PyPI Trusted Publishing with maintainers before the first real release.
+        See [Contribute and Publish Extensions](https://deerflow.tech/en/docs/harness/extensions/contributing)
+        for the full lifecycle, including Registry admission.
 
   - type: input
     id: name
@@ -72,7 +76,7 @@ body:
     id: maintenance
     attributes:
       label: Maintainers and support
-      description: Say whether you are willing to maintain the extension, who else can help, and what support you need with repository setup, CI or releases.
+      description: List the consenting maintainers' GitHub logins, license and copyright/attribution, and any help needed with repository setup, CI or publishing. The automated draft proposes Maintain access for the issue author; other logins and roles must be reviewed manually. If importing code, specify the source commit and subdirectory for review.
     validations:
       required: true
 
@@ -80,4 +84,4 @@ body:
     id: repository
     attributes:
       label: Existing repository or prototype
-      description: Link to any existing work.
+      description: Link the repository you intend to import into the new extension repository, if any. Put reference-only repositories in the use case instead; leave this blank for a new Python starter.

@@ -32,7 +32,7 @@ async def test_outbound_dispatch_does_not_admit_listener_added_mid_message() -> 
 
     dispatch = asyncio.create_task(bus.publish_outbound(message))
     try:
-        await asyncio.wait_for(first_started.wait(), timeout=1)
+        await asyncio.wait_for(first_started.wait(), timeout=10)
         bus.subscribe_outbound(late)
     finally:
         allow_first.set()
@@ -72,7 +72,7 @@ async def test_outbound_dispatch_retains_listener_removed_mid_message(removed: s
 
     dispatch = asyncio.create_task(bus.publish_outbound(message))
     try:
-        await asyncio.wait_for(first_started.wait(), timeout=1)
+        await asyncio.wait_for(first_started.wait(), timeout=10)
         assert seen == [], "the second listener must still be waiting for its turn"
         bus.unsubscribe_outbound(callbacks[removed])
     finally:

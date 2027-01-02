@@ -3,7 +3,7 @@
 
 ``.github/workflows/website-deploy.yml`` runs ``package`` in a job that holds no
 secrets, then ``release`` in a job of the ``website-production`` environment,
-which waits for a required reviewer before GitHub hands it the BytePlus key.
+which gives the BytePlus key only to runs on ``main``, without a manual approval.
 
 ``package`` zips the standalone output of ``make build-static`` under a top-level
 ``standalone/`` directory, because the functions start with

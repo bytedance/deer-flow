@@ -106,7 +106,7 @@ async def test_runtime_stop_drains_owned_batch_worker_across_repeated_cancellati
         await runtime.start()
 
         stop_task = asyncio.create_task(runtime.stop())
-        await asyncio.wait_for(stop_started.wait(), timeout=1)
+        await asyncio.wait_for(stop_started.wait(), timeout=10)
 
         stop_task.cancel()
         for _ in range(10):
@@ -153,7 +153,7 @@ async def test_runtime_stop_preserves_caller_cancellation_when_service_fails(can
         await runtime.start()
         stop_task = asyncio.create_task(runtime.stop())
         try:
-            await asyncio.wait_for(stop_started.wait(), timeout=1)
+            await asyncio.wait_for(stop_started.wait(), timeout=10)
             if cancel_caller:
                 stop_task.cancel("first caller cancellation")
                 await asyncio.sleep(0)

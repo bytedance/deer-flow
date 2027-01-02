@@ -77,10 +77,12 @@ async def test_upgrade_downgrade_reupgrade_and_old_reader_projection(tmp_path, b
         async with engine.connect() as conn:
             columns = await conn.run_sync(lambda sync: {column["name"] for column in sa.inspect(sync).get_columns("runs")})
             assert "idempotency_request_json" in columns
+            assert "final_output" in columns
+            assert (await conn.execute(sa.select(RunRow.final_output).where(RunRow.run_id == "legacy-run"))).scalar_one() is None
             assert (await conn.execute(sa.select(RunRow.idempotency_request_json).where(RunRow.run_id == "legacy-run"))).scalar_one() is None
 
         async with engine.begin() as conn:
-            await conn.execute(sa.update(RunRow).where(RunRow.run_id == "legacy-run").values(idempotency_request_json=_IDENTITY))
+            await conn.execute(sa.update(RunRow).where(RunRow.run_id == "legacy-run").values(idempotency_request_json=_IDENTITY, final_output={"output_status": "invalid"}))
 
         async with engine.connect() as conn:
             private = (await conn.execute(sa.select(RunRow.idempotency_request_json).where(RunRow.run_id == "legacy-run"))).scalar_one()
@@ -97,10 +99,12 @@ async def test_upgrade_downgrade_reupgrade_and_old_reader_projection(tmp_path, b
         async with engine.connect() as conn:
             columns = await conn.run_sync(lambda sync: {column["name"] for column in sa.inspect(sync).get_columns("runs")})
             assert "idempotency_request_json" not in columns
+            assert "final_output" not in columns
             assert (await conn.execute(sa.select(old_runs.c.kwargs_json).where(old_runs.c.run_id == "legacy-run"))).scalar_one() == detail
 
         await bootstrap.bootstrap_schema(engine, backend=backend, postgres_schema=schema or "")
         async with engine.connect() as conn:
+            assert (await conn.execute(sa.select(RunRow.final_output).where(RunRow.run_id == "legacy-run"))).scalar_one() is None
             assert (await conn.execute(sa.select(RunRow.idempotency_request_json).where(RunRow.run_id == "legacy-run"))).scalar_one() is None
     finally:
         if schema:

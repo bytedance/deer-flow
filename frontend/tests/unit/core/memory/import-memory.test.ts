@@ -200,6 +200,8 @@ describe("legacy memory import compatibility (TDD)", () => {
           content: "User prefers conclusions first.",
           category: "cognitive",
           topics: ["communication"],
+          lastConfirmedAt: "2026-08-13T12:00:00Z",
+          confirmationCount: 2,
         },
       ],
     };
@@ -221,6 +223,8 @@ describe("legacy memory import compatibility (TDD)", () => {
     });
     expect(result!.facts[0]).toMatchObject({
       topics: ["communication"],
+      lastConfirmedAt: "2026-08-13T12:00:00Z",
+      confirmationCount: 2,
     });
     expect(result!.user.cognitiveStyle).toEqual({
       summary: "",

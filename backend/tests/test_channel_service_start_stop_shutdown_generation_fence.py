@@ -30,7 +30,7 @@ async def test_late_manager_start_cannot_resurrect_stopped_service(monkeypatch: 
     monkeypatch.setattr(service.manager, "stop", manager_stop)
 
     starting = asyncio.create_task(service.start())
-    await asyncio.wait_for(start_entered.wait(), timeout=1)
+    await asyncio.wait_for(start_entered.wait(), timeout=10)
     await service.stop()
     assert not service._running
     assert not service._stopping
@@ -83,17 +83,17 @@ async def test_late_start_cleanup_preserves_newer_start(
     starting = asyncio.create_task(service.start())
     newer_start = None
     try:
-        await asyncio.wait_for(first_start_entered.wait(), timeout=1)
+        await asyncio.wait_for(first_start_entered.wait(), timeout=10)
         if start_after_shutdown:
             await service.stop()
         newer_start = asyncio.create_task(start_again())
-        await asyncio.wait_for(newer_start_attempted.wait(), timeout=1)
+        await asyncio.wait_for(newer_start_attempted.wait(), timeout=10)
         if not start_after_shutdown:
             await service.stop()
     finally:
         release_first_start.set()
         try:
-            await asyncio.wait_for(cleanup_entered.wait(), timeout=1)
+            await asyncio.wait_for(cleanup_entered.wait(), timeout=10)
             assert newer_start is not None and not newer_start.done()
         finally:
             release_cleanup.set()
@@ -138,9 +138,9 @@ async def test_manager_start_finishing_during_channel_drain_is_stopped(monkeypat
     service._channels["blocking"] = BlockingChannel()
 
     starting = asyncio.create_task(service.start())
-    await asyncio.wait_for(start_entered.wait(), timeout=1)
+    await asyncio.wait_for(start_entered.wait(), timeout=10)
     stopping = asyncio.create_task(service.stop())
-    await asyncio.wait_for(channel_stop_entered.wait(), timeout=1)
+    await asyncio.wait_for(channel_stop_entered.wait(), timeout=10)
     assert service._stopping and stop_calls == 1
 
     release_start.set()

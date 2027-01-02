@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from itertools import count
 from typing import Any
 
@@ -270,12 +270,14 @@ async def find_replay_checkpoint_before_message(
     accessor: Any,
     head_checkpoint: Any,
     message_id: str,
+    *,
+    match_ancestor: Callable[[Any], bool] | None = None,
 ) -> Any:
     """Resolve the replay base for branching, regeneration, or edit replay."""
     deadline = asyncio.timeout(_REPLAY_LINEAGE_LOOKUP_TIMEOUT_SECONDS)
     try:
         async with deadline:
-            return await find_checkpoint_before_message(accessor, head_checkpoint, message_id, max_depth=None)
+            return await find_checkpoint_before_message(accessor, head_checkpoint, message_id, max_depth=None, match_ancestor=match_ancestor)
     except TimeoutError as exc:
         if not deadline.expired():
             raise  # The checkpoint store raised its own timeout.
@@ -288,6 +290,7 @@ async def find_checkpoint_before_message(
     message_id: str,
     *,
     max_depth: int | None,
+    match_ancestor: Callable[[Any], bool] | None = None,
 ) -> Any:
     """Walk one parent lineage and return the first checkpoint before ``message_id``.
 
@@ -296,6 +299,9 @@ async def find_checkpoint_before_message(
     a checkpoint from the wrong branch. Duration-only metadata checkpoints do not
     represent an addressable conversation state and are skipped, and so are
     checkpoints that still have pending tasks (see :func:`has_pending_tasks`).
+    A caller looking for an inherited snapshot can supply ``match_ancestor``.
+    Keep the nearest replay base while continuing on its lineage until that
+    snapshot is found or the lineage ends.
     With ``max_depth=None``, the caller must bound the lookup with a deadline.
     """
 
@@ -323,6 +329,7 @@ async def find_checkpoint_before_message(
             read_cache[identity] = checkpoint_tuple
         return checkpoint_tuple
 
+    replay_base = None
     depths = count() if max_depth is None else range(max_depth)
     for depth in depths:
         if max_depth is None and depth % 64 == 0:
@@ -330,6 +337,8 @@ async def find_checkpoint_before_message(
             await asyncio.sleep(0)
         parent_config = getattr(current, "parent_config", None)
         if parent_config is None:
+            if replay_base is not None:
+                return replay_base
             if depth == 0:
                 raise CheckpointParentMissingError("Checkpoint head has no recorded parent link")
             raise CheckpointLineageIntegrityError("Checkpoint lineage ended before the target message")
@@ -345,6 +354,13 @@ async def find_checkpoint_before_message(
         if parent_identity in visited:
             raise CheckpointLineageIntegrityError("Checkpoint lineage contains a cycle")
         visited.add(parent_identity)
+        if match_ancestor is not None and match_ancestor(parent):
+            match_ancestor = None
+        if replay_base is not None:
+            if match_ancestor is None:
+                return replay_base
+            current = parent
+            continue
 
         grandparent = None
         versions = None
@@ -373,7 +389,11 @@ async def find_checkpoint_before_message(
 
         parent_message_ids = {_message_id(message) for message in checkpoint_messages(parent)}
         if message_id not in parent_message_ids and not has_pending_tasks(parent):
-            return parent
+            if match_ancestor is None:
+                return parent
+            # Delta rollback can put a settled checkpoint_resume between the
+            # restored turn and its original history seed.
+            replay_base = parent
         current = parent
 
     raise CheckpointLineageIntegrityError(f"Checkpoint lineage exceeded the scan limit ({max_depth})")

@@ -10,7 +10,10 @@ for (const mode of ["create", "edit"] as const) {
     page.on("request", (request) => {
       if (
         request.method() === (mode === "create" ? "POST" : "PATCH") &&
-        new URL(request.url()).pathname.includes("/api/scheduled-tasks")
+        new URL(request.url()).pathname ===
+          (mode === "create"
+            ? "/api/scheduled-tasks"
+            : "/api/scheduled-tasks/dst-task")
       ) {
         writes.push(request.postDataJSON() as Record<string, unknown>);
       }
@@ -39,6 +42,28 @@ for (const mode of ["create", "edit"] as const) {
                 updated_at: "2026-09-01T00:00:00Z",
               },
             ],
+    });
+    await page.route("**/api/scheduled-tasks/preview-time", (route) => {
+      const { time, timezone } = route.request().postDataJSON() as {
+        time: string;
+        timezone: string;
+      };
+      expect(timezone).toBe("America/New_York");
+      if (time === "2027-03-14T02:30") {
+        return route.fulfill({
+          status: 422,
+          json: {
+            detail: { code: "invalid_schedule", message: "Nonexistent time" },
+          },
+        });
+      }
+      expect(time).toBe("2027-03-14T03:30");
+      return route.fulfill({
+        json: {
+          run_at: "2027-03-14T07:30:00Z",
+          local_time: "2027-03-14T03:30:00-04:00",
+        },
+      });
     });
     await page.goto("/workspace/scheduled-tasks");
     if (mode === "create") {
@@ -77,7 +102,7 @@ for (const mode of ["create", "edit"] as const) {
     await submit.click();
     await expect.poll(() => writes.length).toBe(1);
     expect(writes[0]).toMatchObject({
-      schedule_spec: { run_at: "2027-03-14T07:30:00+00:00" },
+      schedule_spec: { run_at: "2027-03-14T07:30:00Z" },
       timezone: "America/New_York",
     });
     expect(writes[0]).not.toHaveProperty("invalidRunAt");

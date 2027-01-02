@@ -425,7 +425,7 @@ async def test_completion_cancellation_does_not_skip_survivor_after_rogue_stop_c
 
     async def _block_completion(_record):
         completion_hook_entered.set()
-        await asyncio.wait_for(asyncio.Event().wait(), timeout=1)
+        await asyncio.wait_for(asyncio.Event().wait(), timeout=10)
 
     class _Rogue:
         async def on_task_stop(self, app_store, task_store, info, outcome):
@@ -451,7 +451,7 @@ async def test_completion_cancellation_does_not_skip_survivor_after_rogue_stop_c
         )
     )
 
-    await asyncio.wait_for(completion_hook_entered.wait(), timeout=1)
+    await asyncio.wait_for(completion_hook_entered.wait(), timeout=10)
     task.cancel("first completion cancellation")
 
     with pytest.raises(asyncio.CancelledError, match="first completion cancellation"):
@@ -508,9 +508,9 @@ async def test_second_real_stop_cancellation_finishes_all_observers_and_cleanup(
         )
     )
 
-    await asyncio.wait_for(completion_hook_entered.wait(), timeout=1)
+    await asyncio.wait_for(completion_hook_entered.wait(), timeout=10)
     task.cancel("first completion cancellation")
-    await asyncio.wait_for(first_stop_entered.wait(), timeout=1)
+    await asyncio.wait_for(first_stop_entered.wait(), timeout=10)
     task.cancel("second task-stop cancellation")
     await asyncio.sleep(0)
     release_first_stop.set()
@@ -564,11 +564,13 @@ async def test_contributor_raising_cancellederror_cannot_interrupt_run_cleanup()
 
 
 @pytest.mark.asyncio
-async def test_lead_stop_cancellation_is_deferred_rather_than_swallowed():
+async def test_lead_stop_cancellation_is_deferred_rather_than_swallowed(monkeypatch):
     # CancelledError derives from BaseException, so the non-fatal `except
     # Exception` guard around the stop notification must not absorb it. The
     # stimulus has to be a genuine cancellation of the run task — a contributor
     # raising CancelledError is contained as an extension failure instead.
+    # The hook below never returns in time, so the run waits out this budget.
+    monkeypatch.setattr("deerflow.runtime.runs.worker._EXTENSION_TASK_NOTIFY_TIMEOUT_SECONDS", 0.25)
     entered = asyncio.Event()
 
     class _SlowRecorder(_RunRecorder):

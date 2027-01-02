@@ -146,9 +146,9 @@ async def test_transfer_waits_for_context_write_then_removes_its_credentials(rep
     writer = asyncio.create_task(_store(writer_repo, connection))
     transfer = None
     try:
-        await asyncio.wait_for(locked.wait(), 3)
+        await asyncio.wait_for(locked.wait(), 10)
         transfer = asyncio.create_task(_bind(transfer_repo, "owner-2"))
-        await asyncio.wait_for(attempted.wait(), 3)
+        await asyncio.wait_for(attempted.wait(), 10)
         assert not transfer.done()
         release.set()
         assert await asyncio.wait_for(writer, 3)

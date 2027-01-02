@@ -1074,12 +1074,18 @@ async def test_goal_worker_stands_down_when_thread_changes_before_continuation(m
             HumanMessage(content="Please finish this task."),
             AIMessage(content="Part one is ready."),
             HumanMessage(content="Continue", additional_kwargs={"hide_from_ui": True, "deerflow_goal_continuation": True}),
+            AIMessage(content="<think>Planning part two</think>"),
+        ],
+        [
+            HumanMessage(content="Please finish this task."),
+            AIMessage(content="Part one is ready."),
+            HumanMessage(content="Continue", additional_kwargs={"hide_from_ui": True, "deerflow_goal_continuation": True}),
             AIMessage(content="", tool_calls=[{"name": "report_status", "args": {}, "id": "status"}]),
             ToolMessage(content="Part one is ready.", tool_call_id="status", name="report_status"),
         ],
         [HumanMessage(content="Review the chart."), AIMessage(content="Please upload it."), HumanMessage(content=[{"type": "image_url", "image_url": {"url": "https://example.invalid/chart.png"}}])],
     ],
-    ids=["first-turn", "tool-only-continuation", "image-only-followup"],
+    ids=["first-turn", "thinking-only-continuation", "tool-only-continuation", "image-only-followup"],
 )
 async def test_goal_worker_stands_down_without_durable_assistant_receipt(messages):
     evaluator = _FailingEvaluatorModel(AssertionError("Unexpected evaluation"))

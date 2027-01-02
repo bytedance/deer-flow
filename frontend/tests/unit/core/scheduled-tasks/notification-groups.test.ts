@@ -19,6 +19,10 @@ const group: ChannelConnection = {
 describe("additional Feishu notification groups", () => {
   test.each([
     { provider: "slack" },
+    {
+      provider: "dingtalk",
+      metadata: { conversation_type: "2", conversation_id: "oc_group" },
+    },
     { status: "revoked" },
     { status: "pending" },
     { metadata: { chat_id: "oc_group", chat_type: "p2p" } },

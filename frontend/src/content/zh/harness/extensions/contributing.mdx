@@ -5,7 +5,7 @@ description: 从提交扩展提案、选择托管方式，到测试独立 Python
 
 # 贡献与发布扩展
 
-将扩展代码和测试放在独立仓库，在 PyPI 发布可安装的包，再向 Registry 提交目录条目。下面用[分段长文写作](https://github.com/deer-flow/deerflow-extension-report-sections)说明这几个仓库如何配合。
+将扩展代码和测试放在独立仓库，在 PyPI 发布可安装的包，再由 Registry 验证和收录该发行版本。下面用[分段长文写作](https://github.com/deer-flow/deerflow-extension-report-sections)说明这几个仓库如何配合。
 
 ## 先讨论提案
 
@@ -13,10 +13,12 @@ description: 从提交扩展提案、选择托管方式，到测试独立 Python
 
 按[贡献指南](https://github.com/bytedance/deer-flow/blob/main/CONTRIBUTING.md#propose-a-new-extension)与社区确定边界。如果缺少通用接口，在上游单独讨论和实现该接口。新扩展的业务代码、浏览器资源和测试在独立仓库开发。
 
+新注册接口遵循[注册 API 演进与兼容性规则](/docs/harness/extensions/reference#注册-api-的演进原则)：优先复用现有能力，或通过类型化查找引入小型、独立的可选 Protocol，而不是扩充 `ExtensionRegistry`。在提案中说明必需与可选行为、拒绝注册的语义和最低 API 版本。`@extension(api=...)` 标记（如果使用）与包元数据应统一为必需功能实际支持的最低 API 版本，不要仅因使用可选能力而提高最低版本。
+
 ## 选择托管方式
 
-- **DeerFlow 组织托管**。在提案中选择 **Yes, I would like a repository under deer-flow** 申请仓库，确认包名、维护者账号、许可证和版权署名。社区维护者审核提案后添加 `extension:provision-approved` 标签，触发 [deer-flow-devops](https://github.com/deer-flow/deer-flow-devops) 的建仓 Draft PR。`extension` 仅用于分类，Draft PR 仍需维护者审核和合并。新项目可以使用 Python 模板，迁移项目需要确认源码仓库、完整提交 SHA 和子目录。建仓后接受 GitHub 邀请，审阅初始化 PR 和集成测试。社区可以协助维护 CI 和发布流程。
-- **自行托管**。你负责仓库权限、CI 和发布配置，可以沿用现有组织的流程。发布后同样可以申请收录。
+- **DeerFlow 组织托管**。在提案中选择 **Yes, I would like a repository under deer-flow** 申请仓库，确认包名、维护者账号、许可证和版权署名。社区维护者审核提案后添加 `extension:provision-approved` 标签，触发 [deer-flow-devops](https://github.com/deer-flow/deer-flow-devops) 的建仓 Draft PR。`extension` 仅用于分类，Draft PR 仍需维护者审核和合并。 自动生成的 Draft PR 通过 GitHub API 获取 Issue 作者账号并提议授予仓库 Maintain 权限，不解析 `Maintainers and support` 自由文本。团队维护者与仓库协作者分别审核。合并建仓 PR 前应确认作者及其他维护者的意愿，修正账号和权限，并核对模板的许可证及版权署名。新项目可以使用 Python 模板，迁移项目需要确认源码仓库、完整提交 SHA 和子目录。建仓 PR 经审核合并后，Terraform 创建仓库，Seed 工作流自动打开初始化或导入 PR。接受 GitHub 邀请，审阅源码、许可证、版权署名、维护权限和 CI 后再合并。初始化合并且 main CI 通过后，由组织维护者协助完成一次性的 PyPI Trusted Publisher 配置。不要发布尚无实际功能的空模板。社区可以协助维护 CI 和发布流程。
+- **自行托管**。你负责仓库权限、CI 和发布配置，可以沿用现有组织的流程。发布后自行提交 Registry PR，遵循相同的收录规则。
 
 ## 开发和验证
 
@@ -35,15 +37,21 @@ uv run --project backend --no-sync python scripts/check_extension.py /absolute/p
 
 打包检查通过后，在独立测试部署中安装构建出的 wheel，重启 Gateway，验证用户能完成提案中的任务。带界面的扩展还应测试打包后的[浏览器资源](/docs/harness/extensions/plugins)。把离线测试放在 `tests/`，对依赖数据库或真实服务的用例另设隔离测试任务。
 
+将安装注册测试、Provider 契约一致性测试和真实宿主验证分开。用独立注册表或 `TestRegistry` 覆盖能力缺失和拒绝注册的情况，在声明支持的最低版本上测试可选 API 导入。当注册依赖宿主特定规则（例如保留的文档后缀）时，还需要真实宿主验证。记录测试的确切宿主版本或 commit 及 Extension API 版本；使用最新上游开发版本提前发现回归，但不要将开发版本当成稳定版本。
+
 ## 发布到 PyPI
 
 使用社区[发布模板](https://github.com/deer-flow/deer-flow-devops/blob/main/template/extension-release.yml)时，首次发布前请与维护者配置 [PyPI Trusted Publishing](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)。填写发行名、GitHub 组织和仓库名、工作流文件名 `release.yml` 和环境名 `release`。
 
-在 `pyproject.toml` 中更新版本，合并到 `main`，再为该提交推送匹配的标签。例如 `0.1.1` 对应 `v0.1.1`。模板会检查仓库名、包名、版本和提交归属，运行集成测试并发布。确认 PyPI 上可以下载 wheel，并保留对应标签下的测试供 Registry 验证。
+先通过 PR 更新 `pyproject.toml` 中的版本。采用[新版共享发布工作流](https://github.com/deer-flow/deer-flow-devops#compatibility-before-a-version-release)的仓库，会在版本变更 PR 中构建候选 wheel，验证必需基线和明确要求的稳定宿主；最新稳定版与上游 main 默认作为参考，除非策略明确要求。审阅候选验证结果后合并版本 PR。main CI 可以生成封存的发布证据，维护者也可以在打标签前手动刷新。
+
+在已审核的 main 提交上推送匹配的标签，例如 `0.1.1` 对应 `v0.1.1`。[标签发布工作流](https://github.com/deer-flow/deer-flow-devops#verify-and-publish-the-reviewed-candidate)检查版本、源码、Git tree、必需宿主策略及发行文件哈希；复用可信 main CI 验证过的同一份 wheel 和 sdist，缺少可复用证据时重新构建并验证。必要检查失败则阻止发布，绝不直接发布 PR 的构建产物。已初始化的旧仓库需要经过审核迁移才采用新版工作流。确认 GitHub Release 和对应 PyPI wheel 均已发布，并保留标签中的离线测试。
 
 ## 向 Registry 提交收录 PR
 
-在 [deer-flow-registry](https://github.com/deer-flow/deer-flow-registry) 的分支或 Fork 中新增一个 `catalog/extensions/<扩展名>.json`。以下是 `catalog/extensions/report-sections.json` 的最小示例。提交时换成自己的仓库、包名、文档路径和问题反馈地址。
+对于组织托管的扩展，DevOps 定时登记任务发现相匹配的 GitHub Release 和未撤回的稳定 PyPI wheel 后，会自动在 [deer-flow-registry](https://github.com/deer-flow/deer-flow-registry) 创建 Draft PR。首次登记可预填经审核的仓库专属维护者；收录前仍要确认元数据和支持策略。已有 Draft 时不要重复提交。
+
+自行托管或手动提交时，在 Registry 的分支或 Fork 中新增一个 `catalog/extensions/<扩展名>.json`。以下是 `catalog/extensions/report-sections.json` 的最小示例。提交时换成自己的仓库、包名、文档路径和问题反馈地址。
 
 ```json
 {
@@ -58,6 +66,9 @@ uv run --project backend --no-sync python scripts/check_extension.py /absolute/p
     "type": "pypi",
     "package": "deerflow-extension-report-sections"
   },
+  "compatibility": {
+    "0.1.1": { "required_hosts": ["2.2.0"] }
+  },
   "support": {
     "level": "community-listed",
     "issue_url": "https://github.com/deer-flow/deerflow-extension-report-sections/issues"
@@ -66,6 +77,8 @@ uv run --project backend --no-sync python scripts/check_extension.py /absolute/p
 ```
 
 保持 `id` 稳定，使用小写的 `owner/repository`。`documentation.manifest_path` 指向扩展仓库 `main` 中的[本地化文档](https://github.com/deer-flow/deerflow-extension-report-sections/blob/main/deerflow_extension_report_sections/deerflow-extension.json)。在 `locales` 下提供 `zh-CN` 和 `en-US` 的 `title`、`description` 和 `usage`。也可以省略 `documentation`，在条目顶层直接提供 `name`、`summary` 和 `docs_url`。
+
+示例请求验证扩展版本 `0.1.1` 与正式宿主 `2.2.0`，实际提交时应替换为已发布版本和审核过的支持承诺。登记新版本时保留历史记录。`required_hosts` 支持确切的正式版本、`current-main` 或 `dev:<40 位完整 SHA>`，应与候选 CI 的必需宿主一致。`requires_deerflow` 只将已计划测试的匹配正式版本标记为必需，不会增加旧版本或开发快照。详见[Registry 收录规则](https://github.com/deer-flow/deer-flow-registry#verify-a-published-extension)。
 
 默认使用 `community-listed`。列出维护者前先征得同意。申请 `deerflow-community` 需与 Registry 维护者确认持续支持和验证安排。在 Registry 仓库根目录的 Python 虚拟环境中运行：
 
@@ -78,8 +91,10 @@ python -m http.server 8000 --directory dist
 
 ## 核对市场展示
 
-打开 `http://localhost:8000`，搜索包名，切换中英文，检查卡片、使用步骤、安装命令和反馈链接。构建程序从 PyPI 获取最新的稳定发行版，排除预发布和已撤回的文件。
+打开 `http://localhost:8000`，搜索包名，切换中英文，检查卡片、使用步骤、安装命令和反馈链接。市场推荐最新已登记且存在宿主验证证据的版本（`latest_verified_release`），排除预发布及已撤回的 wheel。未登记或未经验证的新 PyPI 版本不会替代推荐版本。安装前核对确切宿主兼容性。
 
-在收录 PR 中附上提案和 PyPI 链接。兼容性工作流会安装已发布的 wheel，运行对应 Git 标签中的离线测试。检查 PR 评论里的测试链接。同仓 PR 通过后，机器人可补写缺少的 `compatibility` 记录；Fork 提交者可将评论建议的 `verified_hosts` 合并到对应包版本下。只有明确承诺支持某个范围时才填写 `requires_deerflow`。
+在收录 PR 中附上提案和 PyPI 链接。Registry CI 独立安装已发布的 wheel，在确切的宿主提交上运行对应 Git 标签中的离线测试。确认 Extension API 不匹配时报告为 `not_applicable`，不是验证通过。收录至少需要一个宿主通过，且所有必需宿主均通过。检查 PR 评论中的测试链接，记录确切宿主版本和 CI URL；开发版本证据还记录完整宿主 commit。
+
+仅修改目录条目且验证成功的同仓 PR，机器人会基于确切的已测试 head 补写缺失的 `verified_hosts`。独立的 `Registry compatibility evidence` 检查只验证证据与 JSON 回写，不重复执行原兼容性矩阵。Fork 或无法自动回写时，手动补入建议记录。Registry 维护者审核元数据、兼容性与证据后人工合并；发布不等于收录。
 
 PR 合并并完成 Pages 部署后，在[扩展市场](https://deer-flow.github.io/deer-flow-registry/)搜索扩展并打开详情。复制地址栏里的链接分享给用户。发布新版本后重新验证兼容性，每个版本有独立的测试记录。

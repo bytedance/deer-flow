@@ -1,0 +1,242 @@
+---
+title: "Enforcing Five-Phase Governance and Fail-Closed Write Gates with Boost"
+description: "Prompt-only rules drift during long-horizon agent runs and subagent delegation. See how deerflow-extension-boost enforces a deterministic five-phase workflow, independent multi-perspective critic reviews, and fail-closed pre-tool-call write blocking using DeerFlow's public Extension API and GuardrailMiddleware."
+date: 2026-12-28
+tags:
+  - Extensions
+  - Governance
+  - Agents
+authors:
+  - name: jiuyueQ
+    url: https://github.com/jiuyueQ
+---
+
+## Enforcing Five-Phase Governance and Fail-Closed Write Gates with Boost
+
+Ask a coding agent to refactor a retry loop without breaking idempotency, and a familiar failure mode shows up quickly: the agent skims one file, jumps straight into editing production code, skips edge-case review, and declares the task finished after a superficial check.
+
+You can tell the model in the system prompt to explore first, write a plan, critique it, and verify every change. On short prompts that sometimes works. On long-horizon runs—across context compaction, multi-turn retries, and delegated subagents—prompt-only rules drift. Once the model emits a `write_file` or `str_replace` call too early, nothing in the prompt stops the edit from landing on disk.
+
+[`deerflow-extension-boost`](https://github.com/deer-flow/deerflow-extension-boost) moves that workflow discipline out of prompt reminders and into DeerFlow's runtime. Built strictly against the public `deerflow-extension-api` contract (zero private `deerflow.*` imports), it combines a persistent five-phase state machine, host-governed multi-perspective critic reviews, and a structural fail-closed `GuardrailProvider` that blocks premature source edits before the tool executes.
+
+## How Boost plugs into DeerFlow
+
+[Spotlight 01](/blog/posts/deerflow-extension-ecosystem-architecture) explains why DeerFlow separates its public `deerflow-extension-api` contract from internal host code. Boost uses that boundary end to end (`@extension(api="0.2.7", name="boost")`), contributing five pieces under namespace `community.boost`:
+
+- **13 `ModelTool` tools** (`response_format="content_and_artifact"`): `boost_start`, `boost_status`, `boost_record_explore`, `boost_record_plan`, `boost_run_critic_review`, `boost_record_review`, `boost_resolve_review`, `boost_record_execution`, `boost_record_verification`, `boost_advance`, `boost_rollback`, `boost_complete`, and `boost_cancel`.
+- **3 `BackendAction` endpoints**: `status`, `cancel` (session-only), and `reset` (session-only) for Gateway and UI callers.
+- **1 `ExtensionService` (`BoostService`)**: binds DeerFlow's host-governed `ExtensionRuntimeDeps.model_invoker` on Gateway startup and clears it on shutdown, so independent critic calls inherit host model routing, concurrency limits, and timeouts.
+- **1 `TaskLifecycleContributor` (`BoostTaskLifecycle`) + 1 `MiddlewareContributor` (`BoostMiddlewareContributor`)**: captures `(owner, thread_id)` per task and attaches `BoostWriteGateMiddleware` at `Placement.TOOL_VISIBLE` for both lead agents and subagents (`AgentScope.BOTH`).
+- **1 structural `BoostGuardrailProvider`**: conforms to DeerFlow's duck-typed `GuardrailProvider` protocol (still with zero private host imports) so operators can wire hard, fail-closed pre-tool-call write blocking through DeerFlow's `GuardrailMiddleware`.
+
+```mermaid
+flowchart LR
+  S["boost_start"] --> E["explore"]
+  E -->|"explore notes"| P["plan"]
+  P -->|"plan + acceptance criteria"| R["review"]
+  R -->|"perspectives + 0 open blockers"| X["execute"]
+  X -->|"execution summary"| V["verify"]
+  V -->|"passing checks"| C["completed"]
+  X -. "boost_rollback" .-> P
+  V -. "boost_rollback" .-> X
+```
+
+During `explore`, `plan`, and `review`, the state machine rejects phase transitions (`GATE_BLOCKED`) whenever exit criteria are missing or a review `blocker` remains unresolved. Meanwhile, the write gate inspects every protected file-write tool call on that thread.
+
+### Why Boost pairs middleware with `GuardrailMiddleware`
+
+One architectural detail mattered immediately when testing Boost against the real DeerFlow host runtime rather than standalone mocks: in DeerFlow 0.2.x, extension middlewares registered via `registry.middlewares(...)` run inside `IsolatedMiddleware`, which is intentionally **fail-open** and requires every extension wrapper to call the downstream `handler(request)`.
+
+That is the right safety default for general extensions—a buggy observability plugin should not break agent execution. For hard pre-tool-call enforcement, however, `registry.middlewares(...)` alone can only log and observe.
+
+To give operators real blocking without importing private host modules, `BoostWriteGateMiddleware` runs in `observational=True` mode inside `registry.middlewares(...)`, while `BoostGuardrailProvider` plugs into DeerFlow's official `GuardrailMiddleware` (`guardrails.provider.use: deerflow_extension_boost:BoostGuardrailProvider`). Both share the process-active `BoostEngine` registered by `install()`, or a configured `storage_path` SQLite store.
+
+```mermaid
+flowchart TB
+  T["Lead agent or subagent tool call"] --> MW["IsolatedMiddleware -> BoostWriteGateMiddleware (observational, TOOL_VISIBLE)"]
+  MW --> GM["DeerFlow GuardrailMiddleware (fail-closed)"]
+  GM --> GP["BoostGuardrailProvider.evaluate()"]
+  GP -->|"checks (owner, thread_id) & phase"| EN["BoostEngine (SQLite / Memory)"]
+  GP -->|"allow=False (pre-execute source write)"| ERR["Error ToolMessage returned before execution"]
+  GP -->|"allow=True (reads, allowlisted docs, execute/verify, non-Boost threads)"| EXEC["Tool execution"]
+```
+
+## Install and configure (`v0.1.0`)
+
+> **Compatibility note.** `deerflow-extension-boost==0.1.0` declares `deerflow-extension-api>=0.2.7,<0.3`. It has been verified against both DeerFlow **v2.2.0** (`deerflow-extension-api==0.2.9`) and **main / 2.3.0-dev** (`deerflow-extension-api==0.2.16`). See the [Registry entry](https://deer-flow.github.io/deer-flow-registry/?entry=deer-flow/deerflow-extension-boost) and [PyPI release 0.1.0](https://pypi.org/project/deerflow-extension-boost/0.1.0/) for published metadata and compatibility status.
+
+Extensions execute inside the Gateway process with Gateway privileges. Review the source repository and version before installing from the root of a DeerFlow checkout:
+
+```bash
+make extension-install SOURCE="deerflow-extension-boost==0.1.0"
+make extension-list
+```
+
+Then configure `plugins:` (including `host_access.model_invocation` if you want independent critic reviews) and opt in to `guardrails:` in `config.yaml`:
+
+```yaml
+plugins:
+  - name: boost
+    package: deerflow-extension-boost
+    use: deerflow_extension_boost:install
+    enabled: true
+    host_access:
+      model_invocation:
+        roles:
+          default: my-chat-model
+          # Optional dedicated critic role. For thinking models (e.g. Qwen3),
+          # set enable_thinking: false on this model to stay under DeerFlow's 30s tool timeout.
+          critic: my-critic-model
+        max_concurrency: 2
+        timeout_seconds: 30
+    config:
+      enabled: true
+      storage_path: "/var/lib/deerflow/extensions/boost.sqlite3"
+      default_profile: "standard"       # standard | strict
+      enforcement: "block"              # block | warn | off
+      block_writes_before_execute: true
+      extra_gated_tools: []             # opt-in: e.g. ["bash"] to gate shell tools too
+      min_review_perspectives: 2
+      critic_enabled: true
+      critic_model_role: "critic"       # or null to use the "default" role
+      critic_timeout_seconds: 25
+      critic_max_concurrency: 2
+      require_independent_critic: false
+
+# Enable hard fail-closed pre-tool-call blocking via DeerFlow's GuardrailMiddleware
+guardrails:
+  enabled: true
+  fail_closed: true
+  provider:
+    use: deerflow_extension_boost:BoostGuardrailProvider
+```
+
+Restart the Gateway after editing `config.yaml`. For Docker and Helm deployments, see [Operating Extensions](https://deerflow.tech/en/docs/harness/extensions/operations).
+
+## Walkthrough: a guarded run from `explore` to `completed`
+
+The outputs below come directly from running `deerflow-extension-boost` `v0.1.0` (`BoostEngine` + `BoostGuardrailProvider`) in `strict` profile (`enforcement: "block"`), where `review` requires at least 3 distinct perspectives and zero open blockers before `execute` unlocks.
+
+### 1. Start a session in `explore`
+
+Calling `boost_start` initializes thread-scoped state for `(owner, thread_id)`:
+
+```text
+[OK] Boost session boost-8b653773 started in phase 'explore' (profile: strict).
+
+Next steps:
+- Inspect the workspace and constraints without modifying production source files.
+- Record findings with `boost_record_explore`, then call `boost_advance` to enter `plan`.
+```
+
+### 2. Premature source writes are denied; docs stay writable; traversal is caught
+
+While the thread is in `explore` (or `plan`, or `review`), `BoostGuardrailProvider.evaluate()` evaluates every write tool call before the tool runs:
+
+- `write_file` targeting `src/client.py` is **denied** (`boost.write_gate.blocked`):
+
+```text
+[deerflow-boost] Write tool 'write_file' on 'src/client.py' is gated during phase 'explore'. Complete exploration, planning, and multi-perspective review (advance to 'execute') before modifying source files, or call `boost_cancel` to leave Boost mode.
+```
+
+- `write_file` targeting `docs/design.md` is **allowed**, because `docs/**`, `*.md`, and `.deerflow/**` are allowlisted so the agent can draft specs and plans safely.
+- `write_file` targeting `docs/../src/client.py` is **denied** (`boost.write_gate.blocked`), because path-allowlist matching normalizes paths and rejects `..` traversal.
+- `write_file` targeting `src/client.py` on a **different thread** without an active Boost session (`thread-regular`) is **allowed**—normal DeerFlow conversations are untouched.
+- `write_file` on a protected tool when runtime context is unexpectedly missing `thread_id` is **denied fail-closed** (`boost.write_gate.missing_thread_id`):
+
+```text
+[deerflow-boost] Protected write tool 'write_file' denied because runtime context is missing `thread_id`; Boost cannot verify whether this run is in a pre-execute gate.
+```
+
+Under DeerFlow's `GuardrailMiddleware`, every `allow=False` decision returns an error `ToolMessage` to the model before the downstream tool executes—covering both the lead agent and any subagents sharing the same thread.
+
+### 3. Multi-perspective review and blocker enforcement
+
+After recording exploration notes (`boost_record_explore`), a plan and acceptance criteria (`boost_record_plan`), and advancing into `review`, the agent can run `boost_run_critic_review` to dispatch bounded parallel critiques (`architecture`, `edge-cases`, `security`, `maintainability`, `performance`) via DeerFlow's `ModelInvoker`, or record reviews explicitly with `boost_record_review`.
+
+If a reviewer raises a `blocker` (for example, `rev-2` flagging missing validation on `max_delay`), `boost_advance` refuses to enter `execute`:
+
+```text
+[BLOCKED (GATE_BLOCKED)] Cannot advance from 'review' because exit criteria are not met.
+
+Next steps:
+- Record reviews from at least 3 distinct perspectives (current: 2).
+- Resolve all open review blockers (rev-2) via `boost_resolve_review`.
+```
+
+Once a third perspective is recorded and `rev-2` is resolved via `boost_resolve_review`, `boost_advance` transitions the thread into `execute`, and `write_file` on `src/client.py` now returns `allow=True`:
+
+```text
+[OK] Marked review rev-2 as resolved.
+
+Next steps:
+- Review gate satisfied. Call `boost_advance` to enter `execute`.
+
+[OK] Advanced Boost phase to 'execute'.
+
+Next steps:
+- Implement the approved plan, call `boost_record_execution`, then `boost_advance`.
+```
+
+### 4. Verification with secret redaction and completion
+
+After implementing the change and advancing to `verify`, `boost_record_verification` records command output while automatically redacting credentials (API keys, Bearer tokens, private keys) before persisting them to state. Passing `"12 passed; auth header Bearer sk-secret-token-1234567890abcd was redacted."` stores:
+
+```text
+12 passed; auth header Bearer [REDACTED] was redacted.
+```
+
+Calling `boost_complete` closes the session once the verification gate is satisfied:
+
+```text
+[OK] Recorded test verification (ver-1): passed.
+
+Next steps:
+- Verification gate satisfied. Call `boost_complete` to finish the Boost session.
+
+[OK] Boost session boost-cdc32fbf completed successfully.
+
+Next steps:
+- Report verified results, residual risks, and rollout steps to the user.
+```
+
+You can reproduce the full guardrail integration matrix against a real DeerFlow host checkout by running `pytest tests/test_guardrail_host_integration.py` from the [`deerflow-extension-boost`](https://github.com/deer-flow/deerflow-extension-boost) repository (no live model API key required).
+
+## Enforcement boundary and scope
+
+Boost aims to make its runtime guarantees explicit rather than overstated:
+
+| Runtime context / operation | Behavior with `BoostGuardrailProvider` (`enforcement: "block"`) |
+| --- | --- |
+| Built-in file-write tools (`write`, `edit`, `multiedit`, `patch`, `apply_patch`, `write_file`, `edit_file`, `create_file`, `str_replace`, `str_replace_editor`, `replace_file_content`, `multi_replace_file_content`) during `explore` / `plan` / `review` | **Denied** before execution (covers both lead agents and subagents sharing the thread). |
+| Allowlisted doc paths (`docs/**`, `*.md`, `.deerflow/**`, with `..` traversal rejected) | **Allowed** in pre-execute phases. |
+| Read-only tools and `boost_*` governance tools | **Allowed** in all phases. |
+| Non-Boost threads (valid `BoostEngine` + valid `thread_id`, no active Boost session) | **Allowed**—non-Boost conversations are unaffected. |
+| Unexpected missing context on protected write tools (missing `BoostEngine` or missing `thread_id`) | **Denied** (`fail_closed_on_missing_context=True` by default, returning `boost.write_gate.missing_engine` or `boost.write_gate.missing_thread_id`). |
+| Corrupted stored Boost session (valid `BoostEngine` + valid `thread_id`, unreadable or corrupt state) | **Denied** in `"block"` mode, returning `boost.write_gate.blocked`; recover by calling `boost_start` or `reset` before editing. |
+| Arbitrary shell / command tools (`bash`, `execute_command`, etc.) | **Not gated by default**, because read-only exploration often relies on shell commands (`git status`, `rg`, `pytest`). Add tool names to `extra_gated_tools` to block them before `execute`, or pair Boost with DeerFlow sandbox / OAP command policies. |
+| Plugin-only deployment without `guardrails.provider` | **Observational only**—DeerFlow 0.2.x wraps `registry.middlewares(...)` in fail-open `IsolatedMiddleware`. |
+
+## Engineering lessons and honest limitations
+
+Building and testing Boost against a real DeerFlow host surfaced three practical lessons worth sharing with other extension authors:
+
+1. **Test enforcement against the real host runtime, not only unit mocks.** Unit tests calling `BoostWriteGateMiddleware` directly showed hard blocking; running inside DeerFlow's real `IsolatedMiddleware` immediately revealed that `registry.middlewares(...)` is fail-open by design. Separating observational middleware from the structural `BoostGuardrailProvider` kept zero private host imports while giving operators real fail-closed blocking.
+2. **Budget critic timeouts below DeerFlow's tool timeout.** DeerFlow's default tool call timeout is 30 seconds, so `boost_run_critic_review` caps its batch budget at 27 seconds (`critic_timeout_seconds: 25` by default) and uses structured JSON schema output with a tolerant JSON-extraction fallback and graceful partial-failure reporting. When routing `critic_model_role` to reasoning models (such as Qwen3 with extended thinking enabled), disabling thinking on the critic role (`enable_thinking: false`) avoids burning the 30-second budget before JSON output arrives.
+3. **Scope state strictly and fail closed only on protected writes.** SQLite/in-memory state is keyed by `(principal.user_id, thread_id)`, destructive `BackendAction` endpoints (`cancel`, `reset`) require `interaction == "session"`, and missing context fails closed only for protected write tools so read-only tools and non-Boost threads keep working normally.
+
+### Released `v0.1.0` vs unreleased `main`
+
+To keep expectations accurate for readers installing the published wheel:
+
+- **Released `v0.1.0`** on [PyPI](https://pypi.org/project/deerflow-extension-boost/0.1.0/) and in the [DeerFlow Registry](https://deer-flow.github.io/deer-flow-registry/?entry=deer-flow/deerflow-extension-boost) includes the full 5-phase engine, 13 tools, 3 backend actions, `ModelInvoker` critic runner, observational middleware, and `BoostGuardrailProvider`. Its `deerflow-extension.json` manifest uses `"icon": "shield"`.
+- **Unreleased `main`** ([PR #3](https://github.com/deer-flow/deerflow-extension-boost/pull/3), commit `15d0f94`) updates the manifest icon to `"shield-alert"` to align with DeerFlow's Capability Center icon allowlist; that change will ship in the next release.
+
+## Links
+
+- Source repository: [deer-flow/deerflow-extension-boost](https://github.com/deer-flow/deerflow-extension-boost)
+- PyPI package: [deerflow-extension-boost 0.1.0](https://pypi.org/project/deerflow-extension-boost/0.1.0/)
+- Registry entry: [Boost Governance Gate](https://deer-flow.github.io/deer-flow-registry/?entry=deer-flow/deerflow-extension-boost)
+- Upstream extension proposal: [bytedance/deer-flow#9672](https://github.com/bytedance/deer-flow/issues/9672)
+
+Thanks to `@zhfeng` and the DeerFlow community for reviewing the proposal, hosting the repository under the `deer-flow` organization, and helping shape the public-API integration. Issues, edge cases, and feedback are welcome in [deer-flow/deerflow-extension-boost/issues](https://github.com/deer-flow/deerflow-extension-boost/issues).

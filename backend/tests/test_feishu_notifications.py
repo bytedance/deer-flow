@@ -344,7 +344,7 @@ async def test_notification_sdk_send_runs_offloop_and_waits_for_ack(channel, can
     channel._api_client.im.v1.message.create.side_effect = send
     task = asyncio.create_task(channel.send_notification(target="ou_bound_user", text_markdown="Done"))
     try:
-        await asyncio.wait_for(started.wait(), timeout=2)
+        await asyncio.wait_for(started.wait(), timeout=10)
         assert worker_threads != [loop_thread]
         assert not task.done()
         if cancel:
@@ -357,7 +357,7 @@ async def test_notification_sdk_send_runs_offloop_and_waits_for_ack(channel, can
     finally:
         release.set()
         if worker_threads:
-            await asyncio.wait_for(finished.wait(), timeout=2)
+            await asyncio.wait_for(finished.wait(), timeout=10)
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)

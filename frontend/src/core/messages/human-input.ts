@@ -19,7 +19,8 @@ export type HumanInputFieldType =
   | "select"
   | "multi_select"
   | "checkbox"
-  | "date";
+  | "date"
+  | "file";
 
 export type HumanInputField = {
   name: string;
@@ -27,6 +28,7 @@ export type HumanInputField = {
   type: HumanInputFieldType;
   required: boolean;
   placeholder?: string;
+  accept?: string[];
   options?: HumanInputOption[];
 };
 
@@ -64,6 +66,7 @@ export type HumanInputResponse =
       request_id: string;
       response_kind: "text";
       value: string;
+      uploads?: Record<string, { filename: string; receipt: string }>;
     };
 
 export type HitlApprovalDecision =
@@ -92,6 +95,8 @@ export type HitlApprovalRequest = {
   actions: HitlApprovalAction[];
   allowed_decisions: HitlApprovalDecision[];
   pending_tool_call_ids: string[];
+  /** Original v1 wire IDs. Positional keys are only for rendering this batch. */
+  legacyToolCallIds?: (string | null)[];
   transport?: "live";
   run_id?: string;
   agent_id?: string;
@@ -103,7 +108,7 @@ export type HitlApprovalResponse = {
   kind: "human_input_response";
   source: "hitl_approval";
   request_id: string;
-  tool_call_id: string;
+  tool_call_id: string | null;
   response_kind: "option";
   option_id: HitlApprovalDecision;
   value: string;
@@ -140,6 +145,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
+
+// Match legacy_rejection: ECMAScript whitespace (including BOM) plus
+// Python's additional separators and NEXT LINE. Never rewrite the wire ID.
+const blankLegacyCallId = /^[\s\u001c-\u001f\u0085]*$/u;
 
 function isApprovalDecision(value: unknown): value is HitlApprovalDecision {
   return (
@@ -182,21 +191,51 @@ export function parseHitlApprovalRequest(
   }
 
   const actions: HitlApprovalAction[] = [];
+  const ids: unknown[] = value.pending_tool_call_ids;
+  const legacy =
+    value.version === 1 &&
+    value.transport === undefined &&
+    (ids.some(
+      (id) =>
+        id === null || (typeof id === "string" && blankLegacyCallId.test(id)),
+    ) ||
+      new Set(ids).size !== ids.length);
+  const legacyToolCallIds: (string | null)[] = [];
+  if (
+    legacy &&
+    (!allowedDecisions.includes("reject") ||
+      ids.length !== value.actions.length)
+  )
+    return null;
   const toolCallIds = new Set<string>();
   const requestIds = new Set<string>();
   for (const action of value.actions) {
     if (
       !isRecord(action) ||
-      !isNonEmptyString(action.tool_call_id) ||
       !isNonEmptyString(action.tool_name) ||
       (typeof action.args_summary !== "string" &&
         !isRecord(action.args_summary)) ||
-      !isNonEmptyString(action.request_id) ||
-      toolCallIds.has(action.tool_call_id) ||
-      requestIds.has(action.request_id)
+      !isNonEmptyString(action.request_id)
     ) {
       return null;
     }
+    let key = action.tool_call_id;
+    if (legacy) {
+      // Preserve even blank v1 IDs on the wire. Only the local key must be unique.
+      if (
+        key !== ids[actions.length] ||
+        (key !== null && typeof key !== "string")
+      )
+        return null;
+      legacyToolCallIds.push(key);
+      key = `legacy-${actions.length}`;
+    }
+    if (
+      !isNonEmptyString(key) ||
+      toolCallIds.has(key) ||
+      (!legacy && requestIds.has(action.request_id))
+    )
+      return null;
     if (
       value.version === 2 &&
       (!isRecord(action.args) ||
@@ -205,10 +244,10 @@ export function parseHitlApprovalRequest(
         Array.isArray(action.args_schema))
     )
       return null;
-    toolCallIds.add(action.tool_call_id);
+    toolCallIds.add(key);
     requestIds.add(action.request_id);
     actions.push({
-      tool_call_id: action.tool_call_id,
+      tool_call_id: key,
       tool_name: action.tool_name,
       args_summary: action.args_summary,
       request_id: action.request_id,
@@ -228,11 +267,12 @@ export function parseHitlApprovalRequest(
   }
 
   if (
-    value.pending_tool_call_ids.length !== actions.length ||
-    value.pending_tool_call_ids.some(
-      (id) => typeof id !== "string" || !toolCallIds.has(id),
-    ) ||
-    new Set(value.pending_tool_call_ids).size !== actions.length
+    !legacy &&
+    (value.pending_tool_call_ids.length !== actions.length ||
+      value.pending_tool_call_ids.some(
+        (id) => typeof id !== "string" || !toolCallIds.has(id),
+      ) ||
+      new Set(value.pending_tool_call_ids).size !== actions.length)
   ) {
     return null;
   }
@@ -242,8 +282,11 @@ export function parseHitlApprovalRequest(
     kind: "hitl_approval",
     request_id: value.request_id,
     actions,
-    allowed_decisions: allowedDecisions,
-    pending_tool_call_ids: [...value.pending_tool_call_ids] as string[],
+    allowed_decisions: legacy ? ["reject"] : allowedDecisions,
+    pending_tool_call_ids: legacy
+      ? [...toolCallIds]
+      : ([...value.pending_tool_call_ids] as string[]),
+    ...(legacy ? { legacyToolCallIds } : {}),
     ...(value.transport === "live"
       ? { transport: "live" as const, run_id: value.run_id as string }
       : {}),
@@ -304,6 +347,10 @@ export function createHitlApprovalResponses(
 ): HitlApprovalResponse[] | null {
   const responses: HitlApprovalResponse[] = [];
   for (const action of request.actions) {
+    const toolCallId = request.legacyToolCallIds
+      ? request.legacyToolCallIds[responses.length]
+      : action.tool_call_id;
+    if (toolCallId === undefined) return null;
     const decision = decisions[action.tool_call_id];
     if (!decision || !request.allowed_decisions.includes(decision)) return null;
     if (decision === "edit" && !editedArguments[action.tool_call_id])
@@ -315,7 +362,7 @@ export function createHitlApprovalResponses(
       kind: "human_input_response",
       source: "hitl_approval",
       request_id: action.request_id,
-      tool_call_id: action.tool_call_id,
+      tool_call_id: toolCallId,
       response_kind: "option",
       option_id: decision,
       value: decision === "reject" ? rejectionReason : "",
@@ -482,7 +529,8 @@ function isHumanInputFieldType(value: unknown): value is HumanInputFieldType {
     value === "select" ||
     value === "multi_select" ||
     value === "checkbox" ||
-    value === "date"
+    value === "date" ||
+    value === "file"
   );
 }
 
@@ -569,10 +617,25 @@ function parseFields(value: unknown): HumanInputField[] | undefined {
     ) {
       return undefined;
     }
+    const accept = field.accept;
+    if (
+      type === "file" &&
+      accept !== undefined &&
+      (!Array.isArray(accept) ||
+        accept.length > 24 ||
+        !accept.every(
+          (ext) => typeof ext === "string" && /^\.[a-z0-9]{1,10}$/.test(ext),
+        ))
+    ) {
+      return undefined;
+    }
     fields.push({
       name,
       label,
       type,
+      ...(type === "file" && Array.isArray(accept)
+        ? { accept: accept as string[] }
+        : {}),
       required: required === true,
       ...(readOptionalString(field.placeholder)
         ? { placeholder: readOptionalString(field.placeholder) }

@@ -13,9 +13,18 @@ from sqlalchemy.orm import aliased
 
 from deerflow.persistence.run import RunRepository
 from deerflow.persistence.run.model import RunRow
-from deerflow.persistence.scheduled_task_runs.finalization import FinalizationObserver, end_condition_reached, finalize_occurrence, finish_task_at_end_condition, is_host_pause_marker
+from deerflow.persistence.scheduled_task_runs.finalization import FinalizationObserver, end_condition_reached, finalize_occurrence, finish_task_at_end_condition, is_host_pause_marker, utc
 from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
-from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project, once_run_still_scheduled, pause_unschedulable, run_metadata_links_occurrence, run_metadata_matches_occurrence
+from deerflow.persistence.scheduled_task_runs.projection import (
+    account_launch,
+    advance_schedule,
+    can_project,
+    is_fixed_cron_occurrence,
+    once_run_still_scheduled,
+    pause_unschedulable,
+    run_metadata_links_occurrence,
+    run_metadata_matches_occurrence,
+)
 from deerflow.persistence.scheduled_tasks.model import (
     ACTIVE_RUN_STATUSES,
     TERMINAL_RUN_STATUSES,
@@ -24,7 +33,7 @@ from deerflow.persistence.scheduled_tasks.model import (
 )
 from deerflow.runtime.events.terminal import RecoveryTerminalPublisher, RecoveryTerminalTarget
 from deerflow.scheduler.host_notes import RUN_ERROR_END_REACHED
-from deerflow.scheduler.schedules import should_advance_schedule_cursor, stored_next_run_at
+from deerflow.scheduler.schedules import should_advance_schedule_cursor
 from deerflow.utils.time import coerce_iso
 
 logger = logging.getLogger(__name__)
@@ -200,6 +209,9 @@ class ScheduledTaskRunRepository:
     @staticmethod
     def _row_to_dict(row: ScheduledTaskRunRow) -> dict[str, Any]:
         data = row.to_dict(exclude={"occurrence_seq", "launch_accounted"})
+        if row.status == "launching" and row.run_id is None:
+            # A claim's tentative start is not yet proof of a launch.
+            data["started_at"] = None
         for key in (
             "scheduled_for",
             "lease_expires_at",
@@ -231,7 +243,7 @@ class ScheduledTaskRunRepository:
             row.started_at = candidate.created_at
 
     @staticmethod
-    def _associate_task_with_run(
+    async def _associate_task_with_run(
         task: ScheduledTaskRow | None,
         row: ScheduledTaskRunRow,
         candidate: RunRow,
@@ -242,9 +254,9 @@ class ScheduledTaskRunRepository:
         account_launch(task, row, candidate.run_id)
         if task.last_run_id == candidate.run_id or not can_project(task, row):
             return
-        launched_at = candidate.created_at
-        if launched_at.tzinfo is None:
-            launched_at = launched_at.replace(tzinfo=UTC)
+        # Match completion's projection even if the run store's clock falls
+        # on the other side of a cron slot from the recorded launch attempt.
+        launched_at = utc(row.started_at if row.started_at is not None and is_fixed_cron_occurrence(task, row) else candidate.created_at)
         task.last_run_at = launched_at
         task.last_run_id = candidate.run_id
         task.last_thread_id = row.thread_id
@@ -252,12 +264,7 @@ class ScheduledTaskRunRepository:
         # cadence while repairing launch bookkeeping after a crash.
         schedule_error = None
         if should_advance_schedule_cursor(task.schedule_type, trigger=row.trigger):
-            task.next_run_at, schedule_error = stored_next_run_at(
-                task.schedule_type,
-                task.schedule_spec,
-                task.timezone,
-                now=launched_at,
-            )
+            schedule_error = await advance_schedule(task, row, now=launched_at)
         task.lease_owner = None
         task.lease_expires_at = None
         task.updated_at = datetime.now(UTC)
@@ -449,11 +456,16 @@ class ScheduledTaskRunRepository:
         evaluator's reason is deliberately not the summary; it stays in
         ``goal_verdict``.
         """
-        number = run_number_expression(ScheduledTaskRunRow).label("run_number")
-        stmt = select(ScheduledTaskRunRow, number, RunRow.total_tokens, RunRow.last_ai_message).outerjoin(RunRow, RunRow.run_id == ScheduledTaskRunRow.run_id).where(ScheduledTaskRunRow.task_id == task_id)
+        # Pick the page before counting launches for each row. Otherwise SQLite
+        # can run the correlated count for every occurrence it considers while sorting.
+        order = (ScheduledTaskRunRow.created_at.desc(), ScheduledTaskRunRow.id.desc())
+        ids = select(ScheduledTaskRunRow.id).where(ScheduledTaskRunRow.task_id == task_id)
         if status is not None:
-            stmt = stmt.where(ScheduledTaskRunRow.status == status)
-        stmt = stmt.order_by(ScheduledTaskRunRow.created_at.desc(), ScheduledTaskRunRow.id.desc()).limit(limit).offset(offset)
+            ids = ids.where(ScheduledTaskRunRow.status == status)
+        page = ids.order_by(*order).limit(limit).offset(offset).subquery()
+        number = run_number_expression(ScheduledTaskRunRow).label("run_number")
+        stmt = select(ScheduledTaskRunRow, number, RunRow.total_tokens, RunRow.last_ai_message).join(page, page.c.id == ScheduledTaskRunRow.id)
+        stmt = stmt.outerjoin(RunRow, RunRow.run_id == ScheduledTaskRunRow.run_id).order_by(*order)
         async with self._sf() as session:
             result = await session.execute(stmt)
             rows = []
@@ -673,12 +685,18 @@ class ScheduledTaskRunRepository:
             ]
             if created_after is not None:
                 claim_conditions.append(ScheduledTaskRunRow.created_at > created_after)
+            # A queued retry can cross another cron slot. If completion wins
+            # the race with launch bookkeeping, it needs this attempt's clock
+            # before it releases the active slot. Keep scheduled_for as the
+            # admission time for queue expiry and late launch reconciliation.
+            delayed_cron = is_fixed_cron_occurrence(task, row) and utc(row.scheduled_for) < utc(now)
             # Start the lease in the UPDATE, after any wait for the claim locks.
             claimed = await session.scalar(
                 update(ScheduledTaskRunRow)
                 .where(*claim_conditions)
                 .values(
                     status="launching",
+                    started_at=now if delayed_cron else None,
                     lease_owner=lease_owner,
                     lease_expires_at=_launch_lease_time(session, seconds_from_now=lease_seconds),
                     # attempt_count doubles as the launch-claim generation:
@@ -718,6 +736,7 @@ class ScheduledTaskRunRepository:
                 .where(*conditions)
                 .values(
                     status="queued",
+                    started_at=None,
                     lease_owner=None,
                     lease_expires_at=None,
                     error=error,
@@ -784,18 +803,11 @@ class ScheduledTaskRunRepository:
                         else:
                             schedule_error = None
                             if row.trigger == "manual":
-                                next_at = task.next_run_at
                                 task_status = task.status or "enabled"
                             else:
-                                next_at, schedule_error = stored_next_run_at(
-                                    task.schedule_type,
-                                    task.schedule_spec,
-                                    task.timezone,
-                                    now=now,
-                                )
+                                schedule_error = await advance_schedule(task, row, now=now)
                                 task_status = "failed" if task.schedule_type == "once" else "enabled"
                             task.status = task_status
-                            task.next_run_at = next_at
                             task.last_thread_id = row.thread_id
                             task.last_error = error
                             task.lease_owner = None
@@ -850,17 +862,10 @@ class ScheduledTaskRunRepository:
                 schedule_error = None
                 if row.trigger == "manual":
                     task_status = task.status or "enabled"
-                    next_at = task.next_run_at
                 else:
                     task_status = "failed" if task.schedule_type == "once" else "enabled"
-                    next_at, schedule_error = stored_next_run_at(
-                        task.schedule_type,
-                        task.schedule_spec,
-                        task.timezone,
-                        now=now,
-                    )
+                    schedule_error = await advance_schedule(task, row, now=now)
                 task.status = task_status
-                task.next_run_at = next_at
                 task.last_run_at = now
                 task.last_run_id = None
                 task.last_thread_id = row.thread_id
@@ -990,9 +995,10 @@ class ScheduledTaskRunRepository:
                     row.lease_expires_at = None
                     if candidate is None:
                         row.status = "queued"
+                        row.started_at = None
                     elif candidate.status in {"pending", "running"}:
                         self._associate_scheduled_run(row, candidate)
-                        self._associate_task_with_run(task, row, candidate)
+                        await self._associate_task_with_run(task, row, candidate)
                         row.status = "running"
                         row.error = None
                     else:
@@ -1155,6 +1161,7 @@ class ScheduledTaskRunRepository:
                     candidate = await self._find_underlying_run(session, row, task)
                     if row.status == "launching" and candidate is None:
                         row.status = "queued"
+                        row.started_at = None
                     else:
                         await self._finalize_recovered(session, task, row, candidate, error=error, now=now)
                     await session.commit()
@@ -1260,7 +1267,7 @@ class ScheduledTaskRunRepository:
                                 row.status = "running"
                                 row.lease_owner = None
                                 row.lease_expires_at = None
-                            self._associate_task_with_run(task, row, candidate)
+                            await self._associate_task_with_run(task, row, candidate)
                             await session.commit()
                             continue
                         # Run takeover commits in its own short transaction. The
@@ -1288,7 +1295,7 @@ class ScheduledTaskRunRepository:
                         if not claimed:
                             refreshed = await self._run_repository.get(candidate.run_id, user_id=None)
                             if refreshed is not None and refreshed.get("status") in {"pending", "running"}:
-                                self._associate_task_with_run(task, row, candidate)
+                                await self._associate_task_with_run(task, row, candidate)
                                 await session.commit()
                                 continue
                             if refreshed is not None:
@@ -1310,6 +1317,7 @@ class ScheduledTaskRunRepository:
                             await session.rollback()
                             continue
                         row.status = "queued"
+                        row.started_at = None
                         row.lease_owner = None
                         row.lease_expires_at = None
                         await session.commit()
