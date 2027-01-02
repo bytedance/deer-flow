@@ -1,13 +1,19 @@
 """CachedHistorySaver composition vs. the saver's own full walk."""
 
-from typing import Any
+from typing import Annotated, Any, TypedDict
 from uuid import uuid4
 
 import pytest
 from langgraph.checkpoint.base import BaseCheckpointSaver, CheckpointTuple, empty_checkpoint
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from langgraph.graph import START, StateGraph
+from langgraph.types import interrupt
+from pydantic import BaseModel
 
 from deerflow.runtime.checkpoint_cache.memory import MemoryCheckpointHistoryCache
+from deerflow.runtime.checkpoint_cache.redis import RedisCheckpointHistoryCache
+from deerflow.runtime.checkpoint_state import CheckpointStateAccessor
 from deerflow.runtime.checkpointer.cached_saver import CachedHistorySaver
 
 PREFIX = "test-history-cache"
@@ -544,3 +550,79 @@ def test_sync_fanout_distinct_task_paths_compose_matches_inner_order():
 
     assert _write_task_ids(composed) == _write_task_ids(expected)
     assert composed[_FANOUT_CHANNEL]["writes"] == expected[_FANOUT_CHANNEL]["writes"]
+
+
+class _CachedCount(BaseModel):
+    value: int = 0
+
+
+def _add_cached_counts(left: _CachedCount, right: _CachedCount) -> _CachedCount:
+    return _CachedCount(value=left.value + right.value)
+
+
+@pytest.mark.anyio
+async def test_cached_history_saver_propagates_allowlist_to_inner_and_redis_cache(monkeypatch):
+    monkeypatch.setattr("langgraph._internal._serde.STRICT_MSGPACK_ENABLED", True)
+
+    class CountState(TypedDict):
+        count: Annotated[_CachedCount, _add_cached_counts]
+
+    builder = StateGraph(CountState)
+    builder.add_node("write", lambda state: {"count": _CachedCount(value=1)})
+    builder.add_node("pause", lambda state: {"answer": interrupt("choose")})
+    builder.add_edge(START, "write")
+    builder.add_edge(START, "pause")
+    builder.set_finish_point("write")
+    builder.set_finish_point("pause")
+
+    raw_saver = InMemorySaver(serde=JsonPlusSerializer(allowed_msgpack_modules=None))
+    saver = _wrap(raw_saver, MemoryCheckpointHistoryCache(max_entries=16))
+    assert saver.with_allowlist(()) is saver
+
+    graph = builder.compile(checkpointer=saver)
+    assert graph.checkpointer is not saver
+    assert graph.checkpointer._inner.serde is graph.checkpointer.serde
+
+    config = {"configurable": {"thread_id": "strict-cached-msgpack"}}
+    await graph.ainvoke({"count": _CachedCount()}, config)
+
+    result = await CheckpointStateAccessor.bind(graph, saver).aget_with_pending_writes(config)
+    assert result.snapshot.values["count"] == _CachedCount(value=1)
+
+    class _MiniRedis:
+        def __init__(self) -> None:
+            self.store: dict[str, bytes] = {}
+
+        async def mget(self, keys: list[str]) -> list[bytes | None]:
+            return [self.store.get(k) for k in keys]
+
+        def pipeline(self, transaction: bool = False):
+            outer = self
+
+            class _Pipe:
+                def set(self, key: str, value: bytes, ex: int | None = None):
+                    outer.store[key] = value
+                    return self
+
+                async def execute(self) -> None:
+                    pass
+
+            return _Pipe()
+
+    fake_redis = _MiniRedis()
+    monkeypatch.setattr("deerflow.runtime.checkpoint_cache.redis._create_client", lambda *_a, **_kw: fake_redis)
+    monkeypatch.setattr("deerflow.runtime.checkpoint_cache.redis._redis_error", lambda: RuntimeError)
+    redis_inner = InMemorySaver(serde=JsonPlusSerializer(allowed_msgpack_modules=None))
+    redis_cache = RedisCheckpointHistoryCache("redis://example:6379/0", serde=redis_inner.serde, ttl_seconds=60)
+    redis_saver = _wrap(redis_inner, redis_cache)
+
+    cloned = redis_saver.with_allowlist([(_CachedCount.__module__, _CachedCount.__qualname__)])
+    assert cloned is not redis_saver
+    assert cloned._cache._client is redis_cache._client
+    assert cloned._cache._serde is cloned.serde
+    assert cloned._inner.serde is cloned.serde
+
+    entry = {"writes": [("task-1", "count", _CachedCount(value=7))]}
+    await cloned._cache.aset_many({"k": entry})
+    loaded = await cloned._cache.aget_many(["k"])
+    assert loaded["k"]["writes"][0][2] == _CachedCount(value=7)

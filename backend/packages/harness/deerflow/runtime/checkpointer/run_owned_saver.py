@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from contextlib import asynccontextmanager, nullcontext
 from typing import Any
 
@@ -38,6 +38,15 @@ class RunOwnedSaver(BaseCheckpointSaver):
     @property
     def config_specs(self):
         return self._inner.config_specs
+
+    def with_allowlist(self, extra_allowlist: Collection[tuple[str, ...]]) -> RunOwnedSaver:
+        with_allowlist = getattr(self._inner, "with_allowlist", None)
+        if not callable(with_allowlist):
+            return super().with_allowlist(extra_allowlist)
+        inner_clone = with_allowlist(extra_allowlist)
+        if inner_clone is self._inner:
+            return self
+        return RunOwnedSaver(inner_clone, self._run_manager, self._record)
 
     def get_next_version(self, current, channel):
         return self._inner.get_next_version(current, channel)
@@ -100,7 +109,7 @@ class RunOwnedSaver(BaseCheckpointSaver):
             )
             if await cursor.fetchone() is None:
                 raise CheckpointOwnershipLostError("Run lost checkpoint write ownership")
-            yield AsyncPostgresSaver(conn=conn, pipe=None if pooled else source.pipe, serde=source.serde)
+            yield AsyncPostgresSaver(conn=conn, pipe=None if pooled else source.pipe, serde=self.serde)
 
     def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
         return self._inner.get_tuple(config)
@@ -154,4 +163,7 @@ class RunOwnedSaver(BaseCheckpointSaver):
         return await self._inner.aget_delta_channel_history(config=config, channels=channels)
 
     def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
+        inner = self.__dict__.get("_inner")
+        if inner is None:
+            raise AttributeError(name)
+        return getattr(inner, name)
