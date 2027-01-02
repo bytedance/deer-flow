@@ -24,6 +24,13 @@ from deerflow.authz.provider import AuthorizationProvider, AuthzDecision, AuthzR
 from deerflow.guardrails.provider import GuardrailDecision, GuardrailReason, GuardrailRequest
 
 
+def _validated_authz_decision(decision: object, *, method_name: str) -> AuthzDecision:
+    """Reject a verdict that is not an ``AuthzDecision`` with a real ``bool`` allow."""
+    if not isinstance(decision, AuthzDecision) or type(decision.allow) is not bool:
+        raise TypeError(f"AuthorizationProvider.{method_name} must return AuthzDecision with a bool allow")
+    return decision
+
+
 class GuardrailAuthorizationAdapter:
     """Adapt an :class:`AuthorizationProvider` to the ``GuardrailProvider`` Protocol.
 
@@ -134,7 +141,7 @@ class GuardrailAuthorizationAdapter:
         """
         if infrastructure_decision := self._infrastructure_decision(request):
             return infrastructure_decision
-        decision = self._provider.authorize(self._to_authz(request))
+        decision = _validated_authz_decision(self._provider.authorize(self._to_authz(request)), method_name="authorize")
         return self._to_guardrail(decision)
 
     async def aevaluate(self, request: GuardrailRequest) -> GuardrailDecision:
@@ -144,5 +151,5 @@ class GuardrailAuthorizationAdapter:
         """
         if infrastructure_decision := self._infrastructure_decision(request):
             return infrastructure_decision
-        decision = await self._provider.aauthorize(self._to_authz(request))
+        decision = _validated_authz_decision(await self._provider.aauthorize(self._to_authz(request)), method_name="aauthorize")
         return self._to_guardrail(decision)

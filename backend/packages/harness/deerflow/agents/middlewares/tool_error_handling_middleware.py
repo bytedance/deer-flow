@@ -554,10 +554,10 @@ def _build_runtime_middlewares(
             authorization_provider = resolve_authorization_provider(authorization_config)
         if authorization_provider is not None:
             from deerflow.authz.adapter import GuardrailAuthorizationAdapter
-            from deerflow.guardrails.middleware import GuardrailMiddleware
+            from deerflow.guardrails.middleware import AuthorizationGuardrailMiddleware
 
             tail.append(
-                GuardrailMiddleware(
+                AuthorizationGuardrailMiddleware(
                     GuardrailAuthorizationAdapter(
                         authorization_provider,
                         default_role=authorization_config.default_role,
@@ -573,6 +573,7 @@ def _build_runtime_middlewares(
         import inspect
 
         from deerflow.guardrails.middleware import GuardrailMiddleware
+        from deerflow.guardrails.oap_adapter import adapt_guardrail_provider
         from deerflow.reflection import resolve_variable
 
         provider_cls = resolve_variable(guardrails_config.provider.use)
@@ -587,7 +588,7 @@ def _build_runtime_middlewares(
                     provider_kwargs["framework"] = "deerflow"
             except (ValueError, TypeError):
                 pass
-        provider = provider_cls(**provider_kwargs)
+        provider = adapt_guardrail_provider(provider_cls(**provider_kwargs), provider_use=guardrails_config.provider.use)
         tail.append(GuardrailMiddleware(provider, fail_closed=guardrails_config.fail_closed, passport=guardrails_config.passport))
 
     from deerflow.agents.middlewares.sandbox_audit_middleware import SandboxAuditMiddleware

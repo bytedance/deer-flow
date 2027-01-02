@@ -5,7 +5,15 @@ export interface MemoryFact {
   confidence: number;
   createdAt: string;
   source: string;
+  revision?: number | null;
+  lastConfirmedAt?: string | null;
+  confirmationCount?: number | null;
   [key: string]: unknown;
+}
+
+export interface MemoryFactConfirmInput {
+  expectedRevision?: number;
+  expectedContent?: string;
 }
 
 export interface MemoryFactInput {

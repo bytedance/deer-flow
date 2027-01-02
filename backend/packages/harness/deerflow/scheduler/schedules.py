@@ -187,13 +187,14 @@ def _next_cron_run(
 
     clock = fixed_cron_time(schedule_spec) if previous is not None or not_before_day is not None else None
     consumed = None
-    if previous is not None and clock is not None:
+    if previous is not None:
         due = datetime.fromisoformat(previous) if isinstance(previous, str) else previous
         due = due.replace(tzinfo=UTC) if due.tzinfo is None else due.astimezone(UTC)
         # The durable launch clock can lag the scheduler. The admitted slot
         # is already consumed even if recovery reports an earlier start.
         now = max(now, due)
-        consumed = _consumed_cron_day(due, previous_local, zone, clock)
+        if clock is not None:
+            consumed = _consumed_cron_day(due, previous_local, zone, clock)
     elif clock is not None and not_before_day is not None and not_before_day > date.min:
         # A renewed or resumed task may need a new UTC instant, but its
         # first unconsumed date still bounds the search under today's rules.
@@ -275,8 +276,8 @@ def stored_next_run_at(
 ) -> tuple[datetime | None, str | None]:
     """``next_run_at`` for an admitted schedule, or why it no longer computes.
 
-    When advancing a fixed-time cron, ``previous`` is the pending UTC cursor
-    being consumed. ``previous_local`` records the same instant with its
+    When advancing a cron schedule, ``previous`` is the UTC slot being
+    consumed. For a fixed-time cron, ``previous_local`` also records its
     original local date and offset, when available.
 
     Admission validates every schedule, but a stored one can stop computing

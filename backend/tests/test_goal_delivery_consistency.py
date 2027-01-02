@@ -47,6 +47,8 @@ async def _run_goal_delivery(
     scheduled=False,
     goal_without_created_at=False,
     shared_handoff=False,
+    final_response_schema=None,
+    blocker="goal_not_met_yet",
 ):
     """Keep graphs, checkpoints, output scanning and delivery verification real.
 
@@ -134,7 +136,7 @@ async def _run_goal_delivery(
                 content=json.dumps(
                     {
                         "satisfied": satisfied,
-                        "blocker": "none" if satisfied else "goal_not_met_yet",
+                        "blocker": "none" if satisfied else blocker,
                         "reason": "Fixed evaluator response for the worker regression.",
                         "evidence_summary": "The assistant reports that the report is complete.",
                         "relied_on_assumption": False,
@@ -203,6 +205,7 @@ async def _run_goal_delivery(
         graph_input={"messages": [HumanMessage(content="Finish the report now.")]},
         config={"configurable": {"thread_id": thread_id}, **({"context": {"non_interactive": True, "user_id": scheduled_owner}} if scheduled else {})},
         stream_modes=["values"],
+        final_response_schema=final_response_schema,
     )
 
     events = await event_store.list_events(thread_id, record.run_id)
@@ -303,6 +306,20 @@ async def test_goal_completion_waits_for_durable_delivery_receipt(tmp_path, monk
     assert result.goal is not None
     assert result.goal["objective"] == result.original_goal["objective"]
     assert result.goal_outcome is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocker", ["needs_user_input", "goal_not_met_yet"])
+async def test_goal_final_response_waits_for_a_completed_turn(tmp_path, monkeypatch, blocker):
+    formatter = AsyncMock(return_value={"output_status": "ready", "structured_response": {"done": True}})
+    monkeypatch.setattr("deerflow.runtime.runs.structured_output.format_final_response", formatter)
+    result = await _run_goal_delivery(tmp_path, monkeypatch, produce=False, verdicts=(False, True), blocker=blocker, final_response_schema='{"type":"object"}')
+    if blocker == "needs_user_input":
+        assert result.turns == [1] and result.durable_run["final_output"] == {"output_status": "needs_input"}
+        formatter.assert_not_awaited()
+    else:
+        assert result.turns == [1, 2] and result.durable_run["final_output"] == formatter.return_value
+        formatter.assert_awaited_once()
 
 
 @pytest.mark.asyncio

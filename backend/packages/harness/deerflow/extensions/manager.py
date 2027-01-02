@@ -18,6 +18,7 @@ import urllib.parse
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
@@ -210,6 +211,8 @@ class ExtensionManager:
         source_path = source_argument.resolve()
         managed_source: Path | None = None
         metadata: tuple[str, str, str] | None = None
+        remote_distribution: str | None = None
+        stale_source: str | None = None
         uv_source = source
         if source_path.is_dir():
             _validate_local_snapshot(source_path)
@@ -228,15 +231,16 @@ class ExtensionManager:
         else:
             if source_argument.exists():
                 raise ValueError("local extension sources must be directories so they can be snapshotted for deployment")
-            _validate_remote_source(source)
+            requirement = _validate_remote_source(source)
             if replace:
-                try:
-                    remote_distribution = _normalize_distribution(Requirement(source).name)
-                except InvalidRequirement:
-                    remote_distribution = None
-                if remote_distribution is not None:
+                if requirement is not None:
+                    remote_distribution = _normalize_distribution(requirement.name)
                     if remote_distribution not in _extension_dependency_names(self.pyproject_path):
                         raise ValueError(f"extension {remote_distribution!r} is not installed; use install")
+                    if requirement.url is None:
+                        stale_source = _overriding_source(remote_distribution, self.pyproject_path)
+                        if stale_source is not None and (member := _member_inheriting_source(remote_distribution, self.backend_dir)):
+                            raise ValueError(f"workspace member {member} also uses the old source of {stale_source!r}; give it a source of its own in [tool.uv.sources] first")
                 elif _installed_git_distribution(source, self.pyproject_path) is None:
                     # Bare git+ URLs are not named Requirements; resolve them
                     # against the already-installed extensions group instead.
@@ -276,6 +280,20 @@ class ExtensionManager:
                 )
             uv_attempted = True
             try:
+                if stale_source is not None:
+                    # uv add keeps the source entry of a plain requirement, so
+                    # the old Git, URL or path source would still be installed.
+                    _run_uv(
+                        ["uv", "remove", "--project", str(self.backend_dir), "--group", "extensions", "--frozen", "--", stale_source],
+                        self.backend_dir,
+                    )
+                    # uv add merges its requirement into these, which keeps the
+                    # extras. One command for both would loosen the new pin.
+                    if extras := _extras_without_version(stale_source, specs_before):
+                        _run_uv(
+                            ["uv", "add", "--project", str(self.backend_dir), "--group", "extensions", "--frozen", "--", *extras],
+                            self.backend_dir,
+                        )
                 _run_uv(
                     [
                         "uv",
@@ -298,10 +316,12 @@ class ExtensionManager:
                 managed_dependency_contents = tuple(_read_optional_bytes(snapshot.path) for snapshot in dependency_snapshots)
                 raise
             managed_dependency_contents = tuple(_read_optional_bytes(snapshot.path) for snapshot in dependency_snapshots)
+            if stale_source is not None and _overriding_source(stale_source, self.pyproject_path) is not None:
+                raise ValueError(f"another dependency group still uses the old source of {stale_source!r}; remove it from [tool.uv.sources] first")
             _validate_locked_local_sources(self.backend_dir / "uv.lock", self.backend_dir)
             _sync_environment(self.project_root, self.backend_dir, self.config_path)
             if metadata is None:
-                distribution = _identify_uv_added_distribution(
+                distribution = remote_distribution or _identify_uv_added_distribution(
                     self.pyproject_path,
                     specs_before=specs_before,
                     sources_before=sources_before,
@@ -726,14 +746,15 @@ def _is_link_like(path: Path) -> bool:
     return path.is_symlink() or path.is_junction()
 
 
-def _validate_remote_source(source: str) -> None:
+def _validate_remote_source(source: str) -> Requirement | None:
+    """Reject a source that is not deployable. Return its requirement, or None for a bare URL."""
     raw_source = source.strip()
     try:
         requirement = Requirement(raw_source)
     except InvalidRequirement:
         requirement = None
     if requirement is not None and requirement.url is None:
-        return
+        return requirement
 
     candidate = _strip_git_prefix(requirement.url if requirement is not None else raw_source)
     parsed = urllib.parse.urlsplit(candidate)
@@ -755,6 +776,7 @@ def _validate_remote_source(source: str) -> None:
         raise ValueError("remote extension sources must use HTTPS")
     if parsed.password is not None or (parsed.username is not None and scheme != "ssh"):
         raise ValueError("extension source URLs cannot contain embedded credentials")
+    return requirement
 
 
 def _strip_git_prefix(reference: str) -> str:
@@ -813,6 +835,66 @@ def _uv_sources(pyproject: Path) -> dict[str, Any]:
         document = tomllib.load(stream)
     sources = document.get("tool", {}).get("uv", {}).get("sources", {})
     return sources if isinstance(sources, dict) else {}
+
+
+def _overriding_source(distribution: str, pyproject: Path) -> str | None:
+    """Return the source entry that would override a plain package requirement.
+
+    An ``index`` entry only selects the package index, so it still applies.
+    ``uv remove`` drops all entries of a package, so a mix of both is refused.
+    """
+    for name, declared in _uv_sources(pyproject).items():
+        if _normalize_distribution(name) != _normalize_distribution(distribution):
+            continue
+        overrides = ["index" not in entry for entry in (declared if isinstance(declared, list) else [declared])]
+        if any(overrides) and not all(overrides):
+            raise ValueError(f"{name!r} has an index and another source in [tool.uv.sources]; edit them before the upgrade")
+        if any(overrides):
+            return name
+    return None
+
+
+def _extras_without_version(distribution: str, specs: tuple[str, ...]) -> list[str]:
+    """Return the requirements of *distribution* that select extras, without version and URL."""
+    kept = []
+    for spec in specs:
+        if _distribution_name_from_spec(spec) != _normalize_distribution(distribution):
+            continue
+        requirement = Requirement(spec)
+        if requirement.extras:
+            marker = f"; {requirement.marker}" if requirement.marker else ""
+            kept.append(f"{requirement.name}[{','.join(sorted(requirement.extras))}]{marker}")
+    return kept
+
+
+def _member_inheriting_source(distribution: str, backend_dir: Path) -> str | None:
+    """Return a workspace member that depends on *distribution* through the root source entry.
+
+    ``uv remove`` drops that entry without a look at the members.
+    """
+    root = backend_dir.resolve()
+    with (root / "pyproject.toml").open("rb") as stream:
+        excluded = tomllib.load(stream).get("tool", {}).get("uv", {}).get("workspace", {}).get("exclude", [])
+    for member in sorted(_workspace_member_dirs(root) - {root}):
+        name = member.relative_to(root, walk_up=True).as_posix()
+        # Like uv, match the text of the path: "x/**" does not exclude "x".
+        if any(fnmatchcase(name, pattern) for pattern in excluded):
+            continue
+        pyproject = member / "pyproject.toml"
+        if not pyproject.is_file() or distribution in map(_normalize_distribution, _uv_sources(pyproject)):
+            continue
+        with pyproject.open("rb") as stream:
+            document = tomllib.load(stream)
+        project = document.get("project", {})
+        declared = [
+            project.get("dependencies", []),
+            *project.get("optional-dependencies", {}).values(),
+            *document.get("dependency-groups", {}).values(),
+            document.get("tool", {}).get("uv", {}).get("dev-dependencies", []),
+        ]
+        if any(isinstance(spec, str) and _distribution_name_from_spec(spec) == distribution for specs in declared for spec in specs):
+            return name
+    return None
 
 
 def _distribution_name_from_spec(spec: str) -> str | None:

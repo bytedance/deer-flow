@@ -14,7 +14,7 @@ from sqlalchemy.exc import DatabaseError as SQLAlchemyDatabaseError
 from deerflow.config.run_ownership_config import RunOwnershipConfig
 from deerflow.runtime import DisconnectMode, RunManager, RunStatus, ThreadOperationKind
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
-from deerflow.runtime.runs.manager import CancelOutcome, ConflictError, PersistenceRetryPolicy, RunStartOutcome
+from deerflow.runtime.runs.manager import CancelOutcome, ConflictError, PersistenceRetryPolicy, RunIdempotencyKeyMismatch, RunStartOutcome
 from deerflow.runtime.runs.store.memory import MemoryRunStore
 
 ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
@@ -384,6 +384,96 @@ async def test_status_persistence_recreates_missing_store_row():
     assert stored is not None
     assert stored["status"] == "error"
     assert stored["error"] == "boom"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", ["missing", "lost_ack"])
+async def test_status_retry_preserves_output_without_a_completion_journal(failure, monkeypatch):
+    store = MemoryRunStore()
+    manager = RunManager(store=store)
+    identity = {"kind": "input", "schema_sha256": "b" * 64}
+    record = await manager.create_or_reject("thread-1", idempotency_key="first", idempotency_request=identity)
+    if failure == "missing":
+        await store.delete(record.run_id)
+    else:
+        commit = store.update_status
+
+        async def lose_ack(*args, **kwargs):
+            if await commit(*args, **kwargs):
+                raise sqlite3.OperationalError("database is locked")
+            return False
+
+        monkeypatch.setattr(store, "update_status", lose_ack)
+
+    output = {"output_status": "invalid"}
+    await manager.set_status_if_not_cancelled(record.run_id, RunStatus.success, final_output=output)
+    assert record.terminal_status_persisted and record.final_output == output
+    replay = await RunManager(store=store).create_or_reject("thread-1", idempotency_key="first", idempotency_request=identity)
+    assert replay.idempotency_reused and replay.run_id == record.run_id
+    assert replay.status == RunStatus.success and replay.final_output == output
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("structured", [True, False])
+async def test_heartbeat_lost_commit_ack_reads_structured_output_without_restoring_ownership(structured, monkeypatch):
+    store = MemoryRunStore()
+    owner = RunManager(store=store, worker_id="owner", run_ownership_config=RunOwnershipConfig(heartbeat_enabled=True))
+    peer = RunManager(store=store, worker_id="peer")
+    identity = {"kind": "input", "schema_sha256": "b" * 64} if structured else None
+    request = {"user_id": "alice", "idempotency_key": "submit", "idempotency_request": identity}
+    record = await owner.create_or_reject("thread", **request)
+    commit = store.finalize_if_not_cancelled
+    committed = []
+
+    async def lose_ack(*args, **kwargs):
+        result = await commit(*args, **kwargs)
+        committed.append(result.finalized)
+        raise OSError("lost terminal acknowledgement")
+
+    monkeypatch.setattr(store, "finalize_if_not_cancelled", lose_ack)
+    output = {"output_status": "ready", "structured_response": {"id": 1}} if structured else None
+    await owner.set_status_if_not_cancelled(record.run_id, RunStatus.success, persist=False)
+    await owner.set_status_if_not_cancelled(record.run_id, RunStatus.success, final_output=output)
+    assert committed == [True]
+    durable = await peer.get(record.run_id, user_id="alice")
+    assert durable.status == RunStatus.success and durable.final_output == output
+    stored = dict(await store.get(record.run_id))
+
+    detail = await owner.get(record.run_id, user_id="alice")
+    replay = await owner.create_or_reject("thread", **request)
+    assert replay.idempotency_reused
+    if structured:
+        (listed,) = await owner.list_by_thread("thread", user_id="alice")
+        batch = await owner.get_many_by_thread("thread", {record.run_id}, user_id="alice")
+        for snapshot in (detail, replay, listed, batch[record.run_id]):
+            assert snapshot.store_only and snapshot.run_id == record.run_id
+            assert snapshot.status == durable.status and snapshot.final_output == durable.final_output
+        assert await owner.get(record.run_id, user_id="bob") is None
+    else:
+        assert detail is replay is record
+    assert record.ownership_lost and record.status == RunStatus.error and record.final_output is None
+    assert owner.terminal_event_status(record) is None
+    assert await store.get(record.run_id) == stored
+
+
+@pytest.mark.anyio
+async def test_final_output_does_not_outlive_a_thread_deleted_by_a_peer():
+    store = MemoryRunStore()
+    first = RunManager(store=store, worker_id="first")
+    peer = RunManager(store=store, worker_id="peer")
+    request = {"user_id": "owner", "idempotency_key": "submit", "idempotency_request": {"kind": "input", "schema_sha256": "b" * 64}}
+    old = await first.create_or_reject("thread", **request)
+    await first.set_status_if_not_cancelled(old.run_id, RunStatus.success, final_output={"output_status": "ready", "structured_response": {"id": 1}})
+    await store.delete_by_thread("thread", user_id="owner")
+    with pytest.raises(RunIdempotencyKeyMismatch):
+        await first.create_or_reject("thread", **request)
+    current = await peer.create_or_reject("thread", **request)
+    await peer.set_status_if_not_cancelled(current.run_id, RunStatus.success, final_output={"output_status": "invalid"})
+
+    retry = await first.create_or_reject("thread", **request)
+    assert retry.idempotency_reused and retry.run_id == current.run_id
+    assert retry.final_output == {"output_status": "invalid"}
+    assert await first.get(old.run_id, user_id="owner") is None
 
 
 @pytest.mark.anyio

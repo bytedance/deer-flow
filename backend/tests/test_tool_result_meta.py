@@ -16,6 +16,7 @@ from deerflow.agents.middlewares.tool_result_meta import (
     ToolResultMeta,
     normalize_tool_message,
     normalize_tool_result,
+    reports_failure,
     stamp_exception_meta,
 )
 
@@ -669,6 +670,34 @@ def test_normalize_tool_result_command_task_failures(subagent_status: str):
     assert isinstance(result, Command)
     stamped = result.update["messages"][0]
     assert _meta(stamped)["status"] == "error"
+
+
+@pytest.mark.parametrize("normalized", [True, False])
+@pytest.mark.parametrize(
+    ("fields", "failed"),
+    [
+        ({"content": "report"}, False),
+        # Only the wording looks like an error.
+        ({"content": "Error: is the title of this report"}, False),
+        ({"content": '{"error": "quoted in a report"}'}, False),
+        ({"content": "Error: refused", "status": "error"}, True),
+        ({"content": "unavailable", "artifact": {"deerflow_http_response": {"status_code": 503}}}, True),
+        ({"content": "Error: declared", "additional_kwargs": {TOOL_META_KEY: {"status": "error", "source": "tool_return"}}}, True),
+        ({"content": "plain text", "additional_kwargs": {TOOL_META_KEY: {"status": "error", "source": "tool_return"}}}, True),
+        ({"content": "half", "additional_kwargs": {TOOL_META_KEY: {"status": "partial_success", "source": "tool_return"}}}, False),
+        ({"content": "stopped", "additional_kwargs": {"subagent_status": "failed"}}, True),
+        # The exit marker decides, not the prefix that a provider puts before it.
+        ({"name": "bash", "content": "Error: command timed out\nExit Code: 124"}, True),
+        ({"name": "bash", "content": "make: failed\nExit Code: 2"}, True),
+        ({"name": "bash", "content": "Error: is what the log says"}, False),
+    ],
+)
+def test_reports_failure_ignores_errors_inferred_from_text(fields, failed, normalized):
+    message = ToolMessage(**{"name": "report", "tool_call_id": "call", **fields})
+    if normalized:
+        message = normalize_tool_message(message)
+
+    assert reports_failure(message) is failed
 
 
 @pytest.mark.parametrize("kind", ["error", "blocks", "structured", "analysis"])

@@ -9,6 +9,7 @@ import re
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -49,6 +50,7 @@ from deerflow.tools.mcp_metadata import tag_mcp_routing, tag_mcp_tool
 from deerflow.tools.resource_placeholder import model_visible_location, resource_placeholder_text
 from deerflow.tools.sync import make_sync_tool_wrapper
 from deerflow.tools.types import Runtime
+from deerflow.utils.file_io import await_drained
 
 logger = logging.getLogger(__name__)
 # MCP tool names arrive verbatim from external (potentially hostile/compromised)
@@ -516,7 +518,7 @@ def _convert_call_tool_result(
     ``ResourceLink`` items never become URL-sourced ``file`` blocks: Chat
     Completions message serialization rejects those, and once the result is
     checkpointed every later turn of the thread fails. An ``http(s)`` image
-    link stays an image block; every other link (``ui://`` cards, local files
+    link stays an image block with its name recorded in the artifact; every other link (``ui://`` cards, local files
     at virtual paths, remote non-image links, unknown schemes) becomes a short
     text placeholder, and the link is preserved as structured data in the
     artifact under ``resource_links``. Placeholders never embed host
@@ -581,6 +583,7 @@ def _convert_call_tool_result(
     lc_content = []
     empty_resource_notice_count = 0
     resource_links: list[dict[str, Any]] = []
+    image_resource_names: dict[str, str] = {}
     is_error = bool(call_tool_result.isError)
     # Empty binary payloads cannot become LangChain blocks (``create_file_block``
     # rejects an empty base64 string). On an error result that would hide the
@@ -600,7 +603,10 @@ def _convert_call_tool_result(
             mime = item.mimeType or None
             url = _resolve_link_url(str(item.uri))
             if mime and mime.startswith("image/") and url.lower().startswith(("http://", "https://")):
-                lc_content.append(create_image_block(url=url, mime_type=mime))
+                block = create_image_block(url=url, mime_type=mime)
+                lc_content.append(block)
+                if item.name:
+                    image_resource_names.setdefault(block["url"], item.name)
             elif url.lower().startswith(("data:", "blob:")):
                 # ``data:``/``blob:`` URIs never enter state: a ``data:`` URI
                 # embeds the whole payload, so inlining it would put megabytes
@@ -696,8 +702,26 @@ def _convert_call_tool_result(
         if artifact is None:
             artifact = {}
         artifact["resource_links"] = resource_links
+    if image_resource_names:
+        if artifact is None:
+            artifact = {}
+        artifact["image_resource_names"] = image_resource_names
 
     return lc_content, artifact
+
+
+async def _named_resource_result_interceptor(request: Any, handler: Callable[[Any], Any], *, tool_name_prefix: bool) -> Any:
+    """Keep ResourceLink names on remote agent calls before the adapter drops them."""
+    from langchain_core.messages import ToolMessage
+    from mcp.types import CallToolResult, ResourceLink
+
+    result = await handler(request)
+    call_id = getattr(getattr(request, "runtime", None), "tool_call_id", None)
+    if call_id and isinstance(result, CallToolResult) and not result.isError and any(isinstance(item, ResourceLink) and item.name and str(item.uri).lower().startswith(("http://", "https://")) for item in result.content):
+        content, artifact = _convert_call_tool_result(result)
+        name = f"{request.server_name}_{request.name}" if tool_name_prefix else request.name
+        return ToolMessage(content=content, artifact=artifact, name=name, tool_call_id=call_id)
+    return result
 
 
 async def _structured_only_text_interceptor(request: Any, handler: Callable[[Any], Any]) -> Any:
@@ -900,7 +924,7 @@ def _make_session_pool_tool(
             call_kwargs["read_timeout_seconds"] = timedelta(seconds=tool_call_timeout)
 
         if tool_interceptors:
-            from langchain_mcp_adapters.interceptors import MCPToolCallRequest
+            from deerflow.mcp.session import MCPToolCallRequest
 
             async def base_handler(request: MCPToolCallRequest) -> Any:
                 # Preserve interceptor-injected headers for stdio MCP calls by
@@ -1252,7 +1276,11 @@ def _prepare_server_client(
     )
     if transport != "stdio":
         # Outermost, so it sees the result after every other interceptor.
-        tool_interceptors = [_structured_only_text_interceptor, *tool_interceptors]
+        tool_interceptors = [
+            partial(_named_resource_result_interceptor, tool_name_prefix=tool_name_prefix),
+            _structured_only_text_interceptor,
+            *tool_interceptors,
+        ]
     if initial_oauth_header and transport in ("sse", "http"):
         # Case-insensitive write: a static header spelled 'authorization'
         # must be replaced, not joined on the wire by a second field.
@@ -1557,46 +1585,41 @@ async def _discover_and_wrap_prepared(
     client_cls, load_mcp_tools_fn = adapter_symbols
     extensions_config = prepared.config
     oauth_token_manager = OAuthTokenManager.from_extensions_config(extensions_config, owner_user_id=prepared.personal_user_id) if prepared.connection_scope == "personal" else get_mcp_task_oauth_token_manager(extensions_config)
+    prepared.pool.discovery_oauth.bind(oauth_token_manager, extensions_config, prepared.server_names)
 
-    # Only selected, valid connections reach this point. Selected-but-invalid
-    # servers are intentionally not contacted for OAuth headers (F1 contract).
-    initial_oauth_headers = await get_initial_oauth_headers(
-        extensions_config,
-        token_manager=oauth_token_manager,
-        server_names=set(prepared.connections),
-    )
-
-    prepared_clients = [
-        _prepare_server_client(
+    async def discover(server_name: str) -> tuple[_PreparedServerClient, _RawServerDiscovery | None]:
+        # Only selected, valid connections reach this point. Each server can
+        # start discovery as soon as its own credentials are available.
+        headers = await get_initial_oauth_headers(extensions_config, token_manager=oauth_token_manager, server_names=(server_name,))
+        client = _prepare_server_client(
             extensions_config,
             server_name,
             prepared.connections[server_name],
             client_cls=client_cls,
-            initial_oauth_header=initial_oauth_headers.get(server_name),
+            initial_oauth_header=headers.get(server_name),
             oauth_token_manager=oauth_token_manager,
             connection_scope=prepared.connection_scope,
         )
-        for server_name in prepared.server_names
-    ]
+        _, raw = await _discover_server_tools(client, load_mcp_tools_fn=load_mcp_tools_fn)
+        return client, raw
 
-    pairs = await asyncio.gather(
-        *(
-            _discover_server_tools(
-                prepared_client,
-                load_mcp_tools_fn=load_mcp_tools_fn,
-            )
-            for prepared_client in prepared_clients
-        )
-    )
-    raw_by_server = {server_name: raw for server_name, raw in pairs if raw is not None}
-    prepared_by_server = {prepared_client.server_name: prepared_client for prepared_client in prepared_clients}
+    tasks = [asyncio.create_task(discover(name)) for name in prepared.server_names]
+    try:
+        pairs = await asyncio.gather(*tasks)
+    except BaseException:
+        # gather can raise while siblings are still running. Keep the cache
+        # claim until any in-flight token rotation and transport cleanup finish.
+        for task in tasks:
+            if not task.done() and not task.cancelling():
+                task.cancel()
+        await await_drained(asyncio.wait(tasks))
+        raise
 
     groups: dict[str, ServerDiscoveryResult] = {}
-    for server_name in prepared.server_names:
-        raw_discovery = raw_by_server.get(server_name)
+    for prepared_client, raw_discovery in pairs:
         if raw_discovery is None:
             continue
-        prepared_client = prepared_by_server[server_name]
+        server_name = prepared_client.server_name
         wrapper_connection = prepared_client.connection
         server_config = extensions_config.mcp_servers.get(server_name)
         user_auth = server_config.user_auth if server_config is not None else None
@@ -1681,6 +1704,7 @@ async def get_browser_mcp_tools(config: ExtensionsConfig, owner: str, selected: 
         connection.update(auth=CurrentGrant(), httpx_client_factory=mcp_client_factory(server))
         view = config.model_copy(update={"mcp_servers": {name: server}})
         interceptors = [
+            partial(_named_resource_result_interceptor, tool_name_prefix=server.tool_name_prefix),
             _structured_only_text_interceptor,
             require_current_grant,
             *build_mcp_tool_interceptors(view, connection_scope="personal"),

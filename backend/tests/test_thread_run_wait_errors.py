@@ -96,6 +96,50 @@ async def test_successful_wait_preserves_checkpoint_and_reused_status_contract(w
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reused", [False, True], ids=["created", "reused"])
+@pytest.mark.parametrize("output", [{"output_status": "ready", "structured_response": {"result": "done"}}, {"output_status": "invalid"}, {"output_status": "needs_input"}])
+async def test_structured_wait_and_detail_return_only_acknowledged_run_output(wait_client, monkeypatch, reused, output):
+    record = wait_client.record
+    record.user_id = "owner"
+    monkeypatch.setattr(thread_runs, "get_current_user", AsyncMock(return_value=record.user_id))
+    record.idempotency_reused = reused
+    record.idempotency_request = {"kind": "input", "schema_sha256": "a" * 64}
+    if output["output_status"] == "needs_input":
+        record.status = RunStatus.waiting_for_input
+    url = f"/threads/{record.thread_id}/runs/{record.run_id}"
+    record.terminal_status_persisted = False
+    pending = (await wait_client.http.get(url)).raise_for_status().json()
+    assert pending["status"] == "running" and "output_status" not in pending
+    assert await services.read_wait_run_result(None, record) == {"status": "running", "error": None}
+    wait_client.accessor.aget.assert_not_awaited()
+
+    record.final_output = output
+    record.terminal_status_persisted = True
+    wait_client.snapshot.values.update(output_status="ready", structured_response={"stale": True})
+    detail = (await wait_client.http.get(url)).raise_for_status().json()
+    response = await wait_client.client.runs.wait("thread-1", "lead_agent", input={"messages": []}, context={"final_response_schema": {"type": "object"}})
+    for payload in (detail, response):
+        assert {key: payload[key] for key in ("output_status", "structured_response") if key in payload} == output
+    assert "output_status" not in thread_runs._record_to_response(record).model_dump()
+    if reused:
+        assert response["status"] == record.status.value
+        wait_client.accessor.aget.assert_not_awaited()
+    else:
+        assert response["messages"][0]["content"] == "Historical answer."
+        wait_client.accessor.aget.assert_awaited_once()
+    record.user_id = "other"
+    assert (await wait_client.http.get(url)).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_structured_wait_requires_read_access_before_starting(wait_client, monkeypatch):
+    monkeypatch.setattr(thread_runs, "get_auth_context", lambda request: SimpleNamespace(has_permission=lambda resource, action: action == "create"))
+    result = await wait_client.http.post("/threads/thread-1/runs/wait", json={"context": {"final_response_schema": {"type": "object"}}})
+    assert result.status_code == 403
+    assert wait_client.record.task is None
+
+
+@pytest.mark.asyncio
 async def test_wait_returns_status_when_pinned_checkpoint_has_been_pruned(wait_client):
     # A missing historical snapshot echoes the requested config with no metadata.
     wait_client.snapshot.metadata = None

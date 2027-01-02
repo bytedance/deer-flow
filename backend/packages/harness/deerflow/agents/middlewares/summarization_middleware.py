@@ -32,6 +32,7 @@ from deerflow.agents.middlewares.message_utils import is_genuine_user_message
 from deerflow.agents.middlewares.model_length_termination_detectors import OllamaLengthDetector, default_detectors
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
 from deerflow.agents.middlewares.todo_middleware import is_todo_reminder_message
+from deerflow.agents.middlewares.tool_result_meta import tool_result_for_model
 from deerflow.config.app_config import get_app_config
 from deerflow.config.summarization_config import DEFAULT_KEEP, MIN_USABLE_INPUT_BUDGET, SMALL_WINDOW_TRIGGER_TOKENS
 from deerflow.config.task_continuity_config import TaskContinuityConfig
@@ -122,6 +123,22 @@ def _summary_message(message: AnyMessage) -> AnyMessage:
         content.append({"type": "text", "text": text} if text is not None else block)
         changed = changed or text is not None
     return message.model_copy(update={"content": content}) if changed else message
+
+
+def _summary_tool_result(message: ToolMessage, *, redact: bool = False) -> ToolMessage:
+    """Project a tool result for compaction without touching stored messages.
+
+    SDK tools and LangChain `@tool` calls can return text-only content block
+    lists, including plain string items. Flatten those on a request-local copy
+    so the shared string projection preserves execution status alongside the
+    original text and any approval notice; document blocks and mixed media keep
+    their existing rendering path. ``redact`` follows the current PII policy so
+    approval edits stay hidden when filtering is enabled.
+    """
+    content = message.content
+    if isinstance(content, list) and content and all(isinstance(block, str) or (isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)) for block in content):
+        message = message.model_copy(update={"content": str(message.text)})
+    return tool_result_for_model(message, redact=redact)
 
 
 class _ReusedSummary(str):
@@ -445,10 +462,17 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         return stripped or None
 
     def _summary_source_text(self, messages: list[AnyMessage]) -> str:
+        # Project tool results onto their request-local model view before rendering so
+        # a failed tool call and a successful read of the same diagnostic text produce
+        # distinct summary inputs. The view is a copy; stored checkpoint messages and
+        # their raw text stay untouched.
+        pii_redaction = getattr(self._app_config, "pii_redaction", None)
+        redact = bool(pii_redaction and getattr(pii_redaction, "enabled", False))
+        projected = [_summary_tool_result(message, redact=redact) if isinstance(message, ToolMessage) else message for message in messages]
         # Redact the complete source before splitting: an identifier spanning a
         # chunk boundary must not bypass PII screening. Input remains plain text,
         # so the chat-message human-anchor filter is neither needed nor safe.
-        return redact_text(get_buffer_string([_summary_message(message) for message in messages]), getattr(self._app_config, "pii_redaction", None))
+        return redact_text(get_buffer_string([_summary_message(message) for message in projected]), pii_redaction)
 
     def _summarize_with(self, messages_to_summarize: list[AnyMessage], previous_summary: str | None = None, *, runtime: Runtime | None = None) -> str | None:
         """Fold every selected source fragment before committing any removal.

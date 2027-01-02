@@ -21,7 +21,8 @@ from deerflow.persistence.mcp_oauth_tokens import McpOAuthTokenRow
 from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 
 REVISION = "0047_mcp_oauth_tokens"
-HEAD = "0072_scheduled_cron_cursor"
+HEAD = "0073_run_final_output"
+CRON_CURSOR_REVISION = "0072_scheduled_cron_cursor"
 BATCH_CLAIM_ORDER_REVISION = "0071_batch_claim_order_index"
 GROUP_SHARED_AGENTS_REVISION = "0070_group_shared_agents"
 BATCH_RECOVERY_REVISION = "0069_batch_recovery"
@@ -64,7 +65,8 @@ async def test_0047_remains_in_the_single_migration_chain(monkeypatch):
     assert script.get_current_head() == HEAD
     monkeypatch.setattr(bootstrap, "_HEAD_REVISION", None)
     assert bootstrap._get_head_revision() == HEAD
-    assert script.get_revision(HEAD).down_revision == BATCH_CLAIM_ORDER_REVISION
+    assert script.get_revision(HEAD).down_revision == CRON_CURSOR_REVISION
+    assert script.get_revision(CRON_CURSOR_REVISION).down_revision == BATCH_CLAIM_ORDER_REVISION
     assert script.get_revision(BATCH_CLAIM_ORDER_REVISION).down_revision == GROUP_SHARED_AGENTS_REVISION
     assert script.get_revision(GROUP_SHARED_AGENTS_REVISION).down_revision == BATCH_RECOVERY_REVISION
     assert script.get_revision(BATCH_RECOVERY_REVISION).down_revision == COORDINATION_PARENT_THREAD_REVISION

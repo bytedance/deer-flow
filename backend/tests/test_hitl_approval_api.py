@@ -319,6 +319,41 @@ def test_approval_pause_then_approve_executes(isolated_app):
         assert duplicate.json()["detail"]["code"] == "no_pending_approval"
 
 
+def test_structured_output_approval_retries_do_not_repeat_the_write(isolated_app):
+    from deerflow.sandbox.local.local_sandbox import LocalSandbox
+
+    _enable_approval()
+    context = {"final_response_schema": {"type": "object", "required": ["resource_id"]}}
+    with (
+        patch(_MODEL_PATCH, new=_fake_model),
+        patch.object(LocalSandbox, "write_file", autospec=True, side_effect=LocalSandbox.write_file) as write,
+        patch("deerflow.utils.oneshot_llm.create_chat_model", return_value=FakeMessagesListChatModel(responses=[AIMessage(content="{}")])) as formatter,
+        TestClient(isolated_app) as client,
+    ):
+        csrf = _register_user(client)
+        tid = _create_thread(client, csrf)
+        path = f"/api/threads/{tid}/runs"
+        rid = _run(client, csrf, tid, _run_body(context=context)).raise_for_status().json()["run_id"]
+        paused = _wait_run_status(client, tid, rid, "waiting_for_input")
+        assert paused["output_status"] == "needs_input" and "structured_response" not in paused
+        assert client.get(f"{path}/{rid}/join").status_code == 200
+        write.assert_not_called()
+        formatter.assert_not_called()
+
+        reply = {"option_id": "approve", "tool_call_id": "call_hitl_1", "request_id": _approval_request_id(client, tid, "call_hitl_1")}
+        resume = {"command": {"resume": {"responses": [reply]}}, "context": context}
+        headers = {"X-CSRF-Token": csrf, "Idempotency-Key": "approve-write"}
+        result = client.post(f"{path}/wait", json=resume, headers=headers).raise_for_status().json()
+        assert result["messages"][-1]["content"] == "final answer"
+        assert result["output_status"] == "invalid" and "structured_response" not in result
+        retry = client.post(f"{path}/wait", json=resume, headers=headers).raise_for_status().json()
+        assert retry["status"] == "success" and retry["output_status"] == "invalid" and "structured_response" not in retry
+        assert client.get(f"{path}/{rid}").json()["output_status"] == "needs_input"
+        assert client.post(f"{path}/wait", json={**resume, "context": {}}, headers=headers).status_code == 409
+        write.assert_called_once()
+        formatter.assert_called_once()
+
+
 def test_checkpointed_approval_survives_gateway_restart(isolated_app):
     _enable_approval()
     with patch(_MODEL_PATCH, new=_fake_model):

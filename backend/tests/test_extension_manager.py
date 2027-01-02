@@ -191,7 +191,7 @@ def _assert_demo_entry_point_loads(backend: Path) -> None:
     assert completed.returncode == 0, completed.stderr
 
 
-def _write_demo_wheel(directory: Path, *, version: str = "1.0.0", marker: str | None = None) -> Path:
+def _write_demo_wheel(directory: Path, *, version: str = "1.0.0", marker: str | None = None, sql_extra: bool = False) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     wheel = directory / f"deerflow_extension_demo-{version}-py3-none-any.whl"
     dist_info = f"deerflow_extension_demo-{version}.dist-info"
@@ -200,7 +200,7 @@ def _write_demo_wheel(directory: Path, *, version: str = "1.0.0", marker: str | 
         init = f"MARKER = {marker!r}\n{init}"
     records = {
         "demo_extension/__init__.py": init,
-        f"{dist_info}/METADATA": (f"Metadata-Version: 2.1\nName: deerflow-extension-demo\nVersion: {version}\nRequires-Python: >=3.12\n"),
+        f"{dist_info}/METADATA": (f"Metadata-Version: 2.1\nName: deerflow-extension-demo\nVersion: {version}\nRequires-Python: >=3.12\n" + ('Provides-Extra: sql\nRequires-Dist: demo-driver; extra == "sql"\n' if sql_extra else "")),
         f"{dist_info}/WHEEL": ("Wheel-Version: 1.0\nGenerator: deerflow-extension-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"),
         f"{dist_info}/entry_points.txt": ("[deerflow.extensions]\ndemo = demo_extension:install\n"),
     }
@@ -476,14 +476,16 @@ def test_upgrade_repins_an_installed_git_source_and_preserves_private_config(tmp
     ]
 
 
+@pytest.mark.parametrize("previous", ["requirement", "git", "git-with-new-version", "directory"])
 def test_upgrade_repins_an_installed_requirement_and_preserves_private_config(
     tmp_path: Path,
     monkeypatch,
+    previous: str,
 ) -> None:
-    """Re-pinning ==2.0.0 to ==3.0.0 keeps the same distribution name.
+    """The source entry of a Git or directory install must not outlive the upgrade.
 
-    added_names is empty; identification must take the added_specs fallback so
-    private config/required/enabled survive the lock re-pin.
+    uv add keeps that entry, so the old code would stay installed. Private
+    config/required/enabled survive the change of source.
     """
     root = tmp_path / "deer-flow"
     simple_root = tmp_path / "simple"
@@ -503,16 +505,53 @@ def test_upgrade_repins_an_installed_requirement_and_preserves_private_config(
         encoding="utf-8",
     )
 
+    source = tmp_path / "demo-source"
+    source.mkdir()
+    _write_local_extension(source)
+
     with _serve_directory(simple_root) as index_url:
-        monkeypatch.setenv("UV_DEFAULT_INDEX", index_url)
         manager = ExtensionManager(root)
-        manager.install("deerflow-extension-demo==2.0.0", yes=True)
+        if previous == "requirement":
+            monkeypatch.setenv("UV_DEFAULT_INDEX", index_url)
+            manager.install("deerflow-extension-demo==2.0.0", yes=True)
+        elif previous.startswith("git"):
+            revision = _commit_local_extension(source)
+            bare_repository = simple_root / "demo.git"
+            subprocess.run(["git", "clone", "-q", "--bare", str(source), str(bare_repository)], check=True)
+            subprocess.run(["git", "--git-dir", str(bare_repository), "update-server-info"], check=True)
+            manager.install(f"git+{index_url}/demo.git@{revision}", yes=True)
+            if previous == "git-with-new-version":
+                # Earlier managers changed the version but left the Git source.
+                project = root / "backend" / "pyproject.toml"
+                project.write_text(project.read_text(encoding="utf-8").replace('"deerflow-extension-demo"', '"deerflow-extension-demo==3.0.0"'), encoding="utf-8")
+        else:
+            manager.install(str(source), yes=True)
+        monkeypatch.setenv("UV_DEFAULT_INDEX", index_url)
         config_path = root / "config.yaml"
         config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
         config["plugins"][0]["required"] = True
         config["plugins"][0]["config"] = {"label": "keep-this"}
         config["plugins"][0]["enabled"] = False
         config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+
+        dependency_files = [root / "backend" / name for name in ("pyproject.toml", "uv.lock")]
+        before = [path.read_bytes() for path in dependency_files]
+        with pytest.raises(subprocess.CalledProcessError):
+            manager.upgrade("deerflow-extension-demo==9.0.0", yes=True)
+        assert [path.read_bytes() for path in dependency_files] == before
+        _assert_demo_entry_point_loads(root / "backend")
+
+        if previous == "git":
+            shared = dependency_files[0].read_text(encoding="utf-8").replace("[dependency-groups]\n", '[dependency-groups]\nother = ["deerflow-extension-demo"]\n')
+            dependency_files[0].write_text(shared, encoding="utf-8")
+            subprocess.run(["uv", "lock"], cwd=root / "backend", check=True)
+            locked = dependency_files[1].read_bytes()
+            with pytest.raises(ValueError, match="another dependency group"):
+                manager.upgrade("deerflow-extension-demo==3.0.0", yes=True)
+            assert dependency_files[0].read_text(encoding="utf-8") == shared
+            assert dependency_files[1].read_bytes() == locked
+            for path, content in zip(dependency_files, before, strict=True):
+                path.write_bytes(content)
 
         result = manager.upgrade("deerflow-extension-demo==3.0.0", yes=True)
 
@@ -535,7 +574,8 @@ def test_upgrade_repins_an_installed_requirement_and_preserves_private_config(
     assert "deerflow-extension-demo==3.0.0" in pyproject
     assert "deerflow-extension-demo==2.0.0" not in pyproject
     assert re.search(r'name = "deerflow-extension-demo"\s+version = "3.0.0"', lock) is not None
-    assert not (root / "backend" / "extensions" / "sources" / "deerflow-extension-demo").exists()
+    assert "deerflow-extension-demo" not in tomllib.loads(pyproject)["tool"]["uv"].get("sources", {})
+    assert previous == "directory" or not (root / "backend" / "extensions" / "sources" / "deerflow-extension-demo").exists()
     plugins = yaml.safe_load((root / "config.yaml").read_text(encoding="utf-8"))["plugins"]
     assert plugins == [
         {
@@ -547,6 +587,118 @@ def test_upgrade_repins_an_installed_requirement_and_preserves_private_config(
             "config": {"label": "keep-this"},
         }
     ]
+
+
+def test_upgrade_keeps_the_source_that_a_workspace_member_inherits(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "deer-flow"
+    source = tmp_path / "demo-source"
+    index = tmp_path / "simple" / "deerflow-extension-demo"
+    root.mkdir()
+    source.mkdir()
+    _write_host_project(root)
+    _write_local_extension(source)
+    wheel = _write_demo_wheel(index, version="3.0.0")
+    (index / "index.html").write_text(f'<a href="{wheel.name}">{wheel.name}</a>', encoding="utf-8")
+    manager = ExtensionManager(root)
+    manager.install(str(source), yes=True)
+    backend = root / "backend"
+    project, lock = backend / "pyproject.toml", backend / "uv.lock"
+    project.write_text(project.read_text(encoding="utf-8") + '\n[tool.uv.workspace]\nmembers = ["packages/*"]\n', encoding="utf-8")
+    member = backend / "packages" / "member" / "pyproject.toml"
+    member.parent.mkdir(parents=True)
+    header = '[project]\nname = "member"\nversion = "0.0.0"\nrequires-python = ">=3.12"\n'
+
+    with _serve_directory(index.parent) as index_url:
+        monkeypatch.setenv("UV_DEFAULT_INDEX", index_url)
+        for declaration in (
+            'dependencies = ["Deerflow_Extension.Demo"]\n',
+            '[project.optional-dependencies]\nextra = ["deerflow-extension-demo"]\n',
+            '[dependency-groups]\nother = ["deerflow-extension-demo"]\n',
+        ):
+            member.write_text(header + declaration, encoding="utf-8")
+            subprocess.run(["uv", "lock"], cwd=backend, check=True)
+            before = project.read_bytes(), lock.read_bytes()
+            with pytest.raises(ValueError, match="workspace member packages/member"):
+                manager.upgrade("deerflow-extension-demo==3.0.0", yes=True)
+            assert (project.read_bytes(), lock.read_bytes()) == before
+
+        # This pattern excludes what is below the member, but not the member.
+        included = project.read_text(encoding="utf-8")
+        project.write_text(included + 'exclude = ["packages/member/**"]\n', encoding="utf-8")
+        subprocess.run(["uv", "lock"], cwd=backend, check=True)
+        assert 'name = "member"' in lock.read_text(encoding="utf-8")
+        with pytest.raises(ValueError, match="workspace member packages/member"):
+            manager.upgrade("deerflow-extension-demo==3.0.0", yes=True)
+
+        # An excluded project, or a member without the dependency, does not block the upgrade.
+        for workspace, dependencies in ((included + 'exclude = ["packages/mem*"]\n', declaration), (included, "")):
+            project.write_text(workspace, encoding="utf-8")
+            member.write_text(header + dependencies, encoding="utf-8")
+            subprocess.run(["uv", "lock"], cwd=backend, check=True)
+            assert ('name = "member"' in lock.read_text(encoding="utf-8")) is (not dependencies)
+            manager.upgrade("deerflow-extension-demo==3.0.0", yes=True)
+            assert re.search(r'name = "deerflow-extension-demo"\s+version = "3.0.0"', lock.read_text(encoding="utf-8")) is not None
+
+
+@pytest.mark.parametrize("installed", ["[sql]", "[sql]==1.0.0", "[sql]; python_version >= '3.12'"])
+def test_upgrade_to_the_index_keeps_the_installed_extras(tmp_path: Path, monkeypatch, installed: str) -> None:
+    root = tmp_path / "deer-flow"
+    source = tmp_path / "demo-source"
+    simple = tmp_path / "simple"
+    root.mkdir()
+    source.mkdir()
+    _write_host_project(root)
+    _write_local_extension(source)
+    local = source / "pyproject.toml"
+    local.write_text(local.read_text(encoding="utf-8") + '\n[project.optional-dependencies]\nsql = ["demo-driver"]\n', encoding="utf-8")
+    wheels = [_write_demo_wheel(simple / "deerflow-extension-demo", version=version, sql_extra=True) for version in ("2.0.0", "3.0.0")]
+    driver = simple / "demo-driver" / "demo_driver-1.0.0-py3-none-any.whl"
+    driver.parent.mkdir()
+    with zipfile.ZipFile(driver, "w") as archive:
+        archive.writestr("demo_driver.py", "")
+        archive.writestr("demo_driver-1.0.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: demo-driver\nVersion: 1.0.0\n")
+        archive.writestr("demo_driver-1.0.0.dist-info/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+        archive.writestr("demo_driver-1.0.0.dist-info/RECORD", "")
+    for directory in simple.iterdir():
+        names = [wheel.name for wheel in (*wheels, driver) if wheel.parent == directory]
+        (directory / "index.html").write_text("".join(f'<a href="{name}">{name}</a>' for name in names), encoding="utf-8")
+
+    manager = ExtensionManager(root)
+    manager.install(str(source), yes=True)
+    project = root / "backend" / "pyproject.toml"
+    project.write_text(project.read_text(encoding="utf-8").replace('"deerflow-extension-demo"', f'"deerflow-extension-demo{installed}"'), encoding="utf-8")
+    marker = installed.partition(";")[2]
+    with _serve_directory(simple) as index_url:
+        monkeypatch.setenv("UV_DEFAULT_INDEX", index_url)
+        manager.upgrade("deerflow-extension-demo==2.0.0" + (f";{marker}" if marker else ""), yes=True)
+
+    specs = tomllib.loads(project.read_text(encoding="utf-8"))["dependency-groups"]["extensions"]
+    assert [spec.partition(";")[0].strip() for spec in specs] == ["deerflow-extension-demo[sql]==2.0.0"]
+    python = root / "backend" / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    subprocess.run([str(python), "-c", "import demo_driver"], check=True)
+
+
+def test_upgrade_keeps_an_index_that_is_mixed_with_another_source(tmp_path: Path) -> None:
+    _write_host_project(tmp_path)
+    project = tmp_path / "backend" / "pyproject.toml"
+    content = project.read_text(encoding="utf-8").replace("extensions = []", 'extensions = ["deerflow-extension-demo"]')
+    content += """
+[[tool.uv.index]]
+name = "private"
+url = "https://example.com/simple"
+
+[tool.uv.sources]
+deerflow-extension-demo = [
+    { index = "private", marker = "sys_platform == 'linux'" },
+    { path = "extensions/sources/deerflow-extension-demo", marker = "sys_platform != 'linux'" },
+]
+"""
+    project.write_text(content, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="has an index and another source"):
+        ExtensionManager(tmp_path).upgrade("deerflow-extension-demo==3.0.0", yes=True)
+
+    assert project.read_text(encoding="utf-8") == content
 
 
 def test_failed_upgrade_leaves_snapshot_when_staging_rename_fails(tmp_path: Path, monkeypatch) -> None:

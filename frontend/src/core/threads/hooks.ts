@@ -25,6 +25,7 @@ import type { PromptInputMessage } from "@/components/ai-elements/prompt-input";
 import { getToolCalls } from "@/core/messages/tool-calls";
 
 import { getAPIClient } from "../api";
+import { StreamDisconnectedError } from "../api/api-client";
 import { GatewayApiError } from "../api/errors";
 import { fetch } from "../api/fetcher";
 import { AuthQueryScopeContext } from "../auth/query-scope";
@@ -2652,6 +2653,14 @@ export function useThreadStream({
   useLayoutEffect(() => {
     const controller = new AbortController();
     unmountAbortRef.current = controller;
+    // A page that goes leaves its chat too, unless the browser keeps it.
+    window.addEventListener(
+      "pagehide",
+      (event) => {
+        if (!event.persisted) controller.abort();
+      },
+      { signal: controller.signal },
+    );
     return () => controller.abort();
   }, []);
   const liveInterruptSnapshotSeqRef = useRef<{
@@ -2874,7 +2883,11 @@ export function useThreadStream({
           ? current
           : { threadId: current.threadId, requestIds };
       });
-      scheduleActiveRunRejoinRetry(run);
+      if (run && error instanceof StreamDisconnectedError) {
+        completedRunIdsRef.current.add(run.run_id);
+      } else {
+        scheduleActiveRunRejoinRetry(run);
+      }
       setOptimisticMessages([]);
       setOptimisticThreadId(null);
       setLiveMessagesThreadId(null);

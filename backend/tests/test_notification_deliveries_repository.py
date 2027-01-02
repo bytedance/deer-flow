@@ -12,6 +12,8 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from app.channels.message_bus import MessageBus
+from app.channels.wecom import WeComChannel
 from app.scheduler.notification_delivery import NotificationDeliveryWorker
 from deerflow.persistence.notification_deliveries import NotificationDeliveryRepository, NotificationDeliveryRow
 from deerflow.persistence.notification_deliveries.sql import (
@@ -279,6 +281,57 @@ class TestNotificationDeliveryRepository:
         after_late_failure = await repo.mark_failed(sent["id"], claim_token=sent_claim["claim_token"], error="late failure", count_attempt=False)
         assert after_late_failure["status"] == "sent"
         assert after_late_failure["last_error"] is None
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("retry", [False, True])
+    async def test_cancelled_send_dependency_leaves_only_that_delivery_for_stale_recovery(self, repo, monkeypatch, retry):
+        targets = {"alice", "bob", "carol", "dave"}
+        for target in targets:
+            await repo.enqueue(**_enqueue_kwargs(target=target))
+        started = []
+        delivered = []
+        next_poll = asyncio.Event()
+
+        async def fail_send():
+            raise ConnectionError("transport failed")
+
+        class Transport:
+            async def send_message(self, chatid, body):
+                started.append(chatid)
+                if retry and len(started) == 1:
+                    # A failed TaskGroup can leave a cancellation request on its parent.
+                    async with asyncio.TaskGroup() as group:
+                        group.create_task(fail_send())
+                if chatid == started[0]:
+                    ack = asyncio.get_running_loop().create_future()
+                    ack.cancel()
+                    await ack
+                delivered.append(chatid)
+                if len(delivered) == 3:
+                    next_poll.set()
+                return {"errcode": 0}
+
+        channel = WeComChannel(bus=MessageBus(), config={})
+        channel._ws_client = Transport()
+        channel._running = channel._ws_transport_up = True
+        monkeypatch.setattr(channel, "_outbound_retry_delay", lambda *_: 0)
+        # Three rows in the first batch, one more only reachable on the next poll.
+        worker = NotificationDeliveryWorker(delivery_repo=repo, resolve_channel=lambda _: channel, batch_size=3, poll_interval_seconds=0)
+        await worker.start()
+        try:
+            await asyncio.wait_for(next_poll.wait(), timeout=5)
+            assert not worker._task.done()
+        finally:
+            await worker.stop()
+
+        assert started == [started[0]] * (2 if retry else 1) + delivered
+        assert set(delivered) == targets - {started[0]}
+        now = datetime.now(UTC)
+        assert await repo.claim_due_deliveries(now=now, limit=10) == []
+        later = now + timedelta(minutes=11)
+        assert await repo.reset_stale_sending_rows(now=later, timeout=timedelta(minutes=10)) == 1
+        recovered = await repo.claim_due_deliveries(now=later, limit=10)
+        assert [row["target"] for row in recovered] == [started[0]]
 
     @pytest.mark.anyio
     async def test_cancelled_worker_releases_only_unstarted_deliveries(self, repo):

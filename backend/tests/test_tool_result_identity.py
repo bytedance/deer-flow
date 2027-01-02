@@ -148,3 +148,62 @@ async def test_deferred_task_completion_keeps_its_pending_id_when_provider_ids_r
         assert [(message["id"], message["content"]) for message in messages] == [("result-0", "Pending"), ("result-0", "Completed"), ("result-1", "Pending"), ("result-1", "Completed")]
     finally:
         await journal.close()
+
+
+@pytest.mark.anyio
+async def test_concurrent_deferred_cancellations_with_reused_call_id_persist_both_by_message_id():
+    from deerflow.subagents.status_contract import make_subagent_additional_kwargs
+
+    store = MemoryRunEventStore()
+    journal = RunJournal("run-a", "thread", store)
+    try:
+        for index in range(2):
+            assistant = AIMessage(id=f"assistant-{index}", content="", tool_calls=[{"id": "call_0", "name": "task", "args": {}}])
+            journal.on_llm_end(LLMResult(generations=[[ChatGeneration(message=assistant)]]), run_id=uuid4(), tags=["lead_agent"])
+            pending = ToolMessage(id=f"result-{index}", content="Pending", name="task", tool_call_id="call_0", additional_kwargs={"subagent_pending": True})
+            journal.on_chat_model_start({}, [[assistant, pending]], run_id=uuid4(), tags=["lead_agent"])
+        # Both steered tasks stay pending until run cancellation flushes both outcomes together.
+        for index in range(2):
+            cancelled = ToolMessage(id=f"result-{index}", content=f"Cancelled-{index}", name="task", tool_call_id="call_0", additional_kwargs=make_subagent_additional_kwargs("cancelled", error="cancelled"))
+            journal.record_deferred_task_result(cancelled)
+            journal.record_deferred_task_result(cancelled)
+        # Legacy ID-less fallback still deduplicates by tool_call_id.
+        legacy = ToolMessage(content="Legacy-cancelled", name="task", tool_call_id="call_0", additional_kwargs=make_subagent_additional_kwargs("cancelled", error="cancelled"))
+        journal.record_deferred_task_result(legacy)
+        await journal.flush()
+        messages = [row["content"] for row in await store.list_messages("thread") if row["content"].get("type") == "tool"]
+        assert [(message["id"], message["content"]) for message in messages] == [
+            ("result-0", "Pending"),
+            ("result-1", "Pending"),
+            ("result-0", "Cancelled-0"),
+            ("result-1", "Cancelled-1"),
+        ]
+    finally:
+        await journal.close()
+
+
+@pytest.mark.anyio
+async def test_idless_terminal_task_replay_and_reused_call_id_after_non_task_tool():
+    from deerflow.subagents.status_contract import make_subagent_additional_kwargs
+
+    store = MemoryRunEventStore()
+    journal = RunJournal("run-a", "thread", store)
+    try:
+        # Turn 1 dispatches task(call_0); Turn 2 reuses call_0 for a non-task tool.
+        ai_task = AIMessage(id="ai-1", content="", tool_calls=[{"id": "call_0", "name": "task", "args": {}}])
+        journal.on_llm_end(LLMResult(generations=[[ChatGeneration(message=ai_task)]]), run_id=uuid4(), tags=["lead_agent"])
+        ai_bash = AIMessage(id="ai-2", content="", tool_calls=[{"id": "call_0", "name": "bash", "args": {}}])
+        journal.on_llm_end(LLMResult(generations=[[ChatGeneration(message=ai_bash)]]), run_id=uuid4(), tags=["lead_agent"])
+
+        # Replaying an initially ID-less terminal ToolMessage (same object or serialized copy) must persist once.
+        legacy = ToolMessage(content="Cancelled", name="task", tool_call_id="call_0", additional_kwargs=make_subagent_additional_kwargs("cancelled", error="cancelled"))
+        journal.record_deferred_task_result(legacy)
+        assert legacy.id
+        journal.record_deferred_task_result(legacy)
+        journal.record_deferred_task_result(ToolMessage.model_validate(legacy.model_dump()))
+        await journal.flush()
+
+        messages = [row["content"] for row in await store.list_messages("thread") if row["content"].get("type") == "tool"]
+        assert [(message["id"], message["content"]) for message in messages] == [(legacy.id, "Cancelled")]
+    finally:
+        await journal.close()
