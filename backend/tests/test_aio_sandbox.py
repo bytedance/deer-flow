@@ -3279,6 +3279,369 @@ class TestConcurrentFileWrites:
 
         assert storage["content"] in {"seed\nA\nB\n", "seed\nB\nA\n"}
 
+    def test_file_and_dir_ops_do_not_wait_for_running_lead_shell_command(self, sandbox):
+        """A long lead shell command must not block subagent file writes, downloads, list_dir, or find-based glob."""
+        sandbox._default_shell_corrupted = True
+        sandbox._recovery_session_id = "recovery-lead"
+
+        lead_running = threading.Event()
+        release_lead = threading.Event()
+        created_sessions: list[str] = []
+        cleaned_sessions: list[str] = []
+        exec_session_ids: list[tuple[str, str | None]] = []
+        writes: list[tuple[str, str, str | None]] = []
+
+        def create_session(id, **kwargs):
+            created_sessions.append(id)
+            return SimpleNamespace(data=SimpleNamespace(session_id=id))
+
+        def cleanup_session(session_id, **kwargs):
+            cleaned_sessions.append(session_id)
+
+        def exec_command(command, **kwargs):
+            sid = kwargs.get("id")
+            exec_session_ids.append((command, sid))
+            if command == "sleep 60":
+                lead_running.set()
+                assert release_lead.wait(timeout=5), "timed out waiting to release lead command"
+                return SimpleNamespace(data=SimpleNamespace(output="lead done", exit_code=0, status="completed"))
+            return SimpleNamespace(data=SimpleNamespace(output="/mnt/user-data/workspace/a.txt\n\n__DF_FIND_STATUS__:0\n", exit_code=0, status="completed"))
+
+        def write_file(*, file, content, append=False, encoding=None, **kwargs):
+            writes.append((file, content, encoding))
+            return SimpleNamespace(data=SimpleNamespace())
+
+        sandbox._client.shell.create_session = create_session
+        sandbox._client.shell.cleanup_session = cleanup_session
+        sandbox._client.shell.exec_command = exec_command
+        sandbox._client.file.write_file = write_file
+        sandbox._client.file.download_file = MagicMock(return_value=iter([b"payload"]))
+
+        lead_results: list[object] = []
+        lead_thread = threading.Thread(target=lambda: lead_results.append(sandbox.execute_command("sleep 60")), daemon=True)
+        lead_thread.start()
+
+        subagent_results: dict[str, object] = {}
+        subagent_errors: list[BaseException] = []
+        subagent_done = threading.Event()
+
+        def run_subagent_ops() -> None:
+            try:
+                sandbox.write_file("/mnt/user-data/workspace/out.txt", "hello")
+                sandbox.update_file("/mnt/user-data/workspace/bin.dat", b"raw")
+                subagent_results["download"] = sandbox.download_file("/mnt/user-data/workspace/in.bin")
+                subagent_results["list_dir"] = sandbox.list_dir("/mnt/user-data/workspace")
+                subagent_results["glob"] = sandbox.glob("/mnt/user-data/workspace", "*.txt", include_dirs=True)
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                subagent_errors.append(exc)
+            finally:
+                subagent_done.set()
+
+        subagent_thread = threading.Thread(target=run_subagent_ops, daemon=True)
+        finished_while_lead_running = False
+        try:
+            assert lead_running.wait(timeout=10), "lead command did not start"
+            subagent_thread.start()
+            finished_while_lead_running = subagent_done.wait(timeout=10)
+        finally:
+            release_lead.set()
+            lead_thread.join(timeout=10)
+            subagent_thread.join(timeout=10)
+
+        assert not subagent_errors
+        assert finished_while_lead_running, "file/dir operations blocked behind running lead shell command"
+        assert lead_results == ["lead done"]
+        assert subagent_results["download"] == b"payload"
+        assert subagent_results["list_dir"] == ["/mnt/user-data/workspace/a.txt"]
+        assert subagent_results["glob"] == (["/mnt/user-data/workspace/a.txt"], False)
+        assert len(writes) == 2
+        # list_dir and find-based glob must each use an ephemeral session distinct from recovery-lead and clean it up.
+        non_lead_sessions = [sid for cmd, sid in exec_session_ids if cmd != "sleep 60"]
+        assert len(non_lead_sessions) == 2
+        assert all(sid is not None and sid != "recovery-lead" for sid in non_lead_sessions)
+        assert set(non_lead_sessions) == set(created_sessions)
+        assert set(non_lead_sessions) == set(cleaned_sessions)
+
+    def test_concurrent_ephemeral_find_sessions_are_bounded_to_one(self, sandbox):
+        """Parallel list_dir/glob calls while lead holds _lock must allocate at most one ephemeral session at a time."""
+        lead_running = threading.Event()
+        release_lead = threading.Event()
+        first_find_entered = threading.Event()
+        release_first_find = threading.Event()
+        active_ephemeral = 0
+        max_active_ephemeral = 0
+        counter_lock = threading.Lock()
+
+        def create_session(id, **kwargs):
+            nonlocal active_ephemeral, max_active_ephemeral
+            with counter_lock:
+                active_ephemeral += 1
+                max_active_ephemeral = max(max_active_ephemeral, active_ephemeral)
+            return SimpleNamespace(data=SimpleNamespace(session_id=id))
+
+        def cleanup_session(session_id, **kwargs):
+            nonlocal active_ephemeral
+            with counter_lock:
+                active_ephemeral -= 1
+
+        def exec_command(command, **kwargs):
+            if command == "sleep 60":
+                lead_running.set()
+                assert release_lead.wait(timeout=10)
+                return SimpleNamespace(data=SimpleNamespace(output="lead done", exit_code=0, status="completed"))
+            if not first_find_entered.is_set():
+                first_find_entered.set()
+                assert release_first_find.wait(timeout=10)
+            return SimpleNamespace(data=SimpleNamespace(output="/mnt/user-data/workspace/a.txt\n\n__DF_FIND_STATUS__:0\n", exit_code=0, status="completed"))
+
+        sandbox._client.shell.create_session = create_session
+        sandbox._client.shell.cleanup_session = cleanup_session
+        sandbox._client.shell.exec_command = exec_command
+
+        lead_thread = threading.Thread(target=lambda: sandbox.execute_command("sleep 60"), daemon=True)
+        done_a = threading.Event()
+        done_b = threading.Event()
+        results: list[list[str]] = []
+
+        def run_list(done_event: threading.Event) -> None:
+            try:
+                results.append(sandbox.list_dir("/mnt/user-data/workspace"))
+            finally:
+                done_event.set()
+
+        t_a = threading.Thread(target=run_list, args=(done_a,), daemon=True)
+        t_b = threading.Thread(target=run_list, args=(done_b,), daemon=True)
+        lead_thread.start()
+        try:
+            assert lead_running.wait(timeout=10)
+            t_a.start()
+            assert first_find_entered.wait(timeout=10)
+            t_b.start()
+            release_first_find.set()
+            assert done_a.wait(timeout=10)
+            assert done_b.wait(timeout=10)
+        finally:
+            release_first_find.set()
+            release_lead.set()
+            lead_thread.join(timeout=10)
+            t_a.join(timeout=10)
+            t_b.join(timeout=10)
+
+        assert len(results) == 2
+        assert max_active_ephemeral == 1
+        assert active_ephemeral == 0
+
+    def test_list_dir_falls_back_to_default_shell_on_http_501_session_create(self, monkeypatch):
+        """HTTP 501 from /v1/shell/sessions/create is a definite failure that reaches the default-shell fallback without quarantining the sandbox."""
+        import json
+
+        from agent_sandbox import Sandbox as RealSdkClient
+
+        import deerflow.community.aio_sandbox.aio_sandbox as aio_module
+
+        lead_running = threading.Event()
+        saw_501 = threading.Event()
+        release_lead = threading.Event()
+        shell_create_attempts = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal shell_create_attempts
+            path = request.url.path
+            if path == "/v1/shell/sessions/create":
+                shell_create_attempts += 1
+                saw_501.set()
+                return httpx.Response(501, json={"success": False, "message": "Not Implemented"})
+            if path == "/v1/shell/exec":
+                body = json.loads(request.content.decode("utf-8"))
+                if body.get("command") == "sleep 60":
+                    lead_running.set()
+                    assert release_lead.wait(timeout=10), "timed out waiting to release lead command"
+                    return httpx.Response(
+                        200,
+                        json={
+                            "success": True,
+                            "message": "ok",
+                            "data": {"session_id": "default", "command": "sleep 60", "status": "completed", "output": "lead done", "exit_code": 0},
+                        },
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": True,
+                        "message": "ok",
+                        "data": {
+                            "session_id": "default",
+                            "command": body.get("command", ""),
+                            "status": "completed",
+                            "output": "/mnt/user-data/workspace/a.txt\n\n__DF_FIND_STATUS__:0\n",
+                            "exit_code": 0,
+                        },
+                    },
+                )
+            return httpx.Response(404, json={"success": False, "message": "Not Found"})
+
+        transport_client = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True)
+        monkeypatch.setattr(aio_module, "AioSandboxClient", lambda **kwargs: RealSdkClient(**{**kwargs, "httpx_client": transport_client}))
+        real_sandbox = aio_module.AioSandbox(id="sb-501", base_url="http://localhost:8080")
+
+        lead_results: list[str] = []
+        list_results: list[list[str]] = []
+        list_errors: list[BaseException] = []
+
+        def run_list() -> None:
+            try:
+                list_results.append(real_sandbox.list_dir("/mnt/user-data/workspace"))
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                list_errors.append(exc)
+
+        lead_thread = threading.Thread(target=lambda: lead_results.append(real_sandbox.execute_command("sleep 60")), daemon=True)
+        list_thread = threading.Thread(target=run_list, daemon=True)
+        try:
+            lead_thread.start()
+            assert lead_running.wait(timeout=10), "lead command did not start"
+            list_thread.start()
+            assert saw_501.wait(timeout=10), "ephemeral session create did not hit HTTP 501"
+            release_lead.set()
+            lead_thread.join(timeout=10)
+            list_thread.join(timeout=10)
+        finally:
+            release_lead.set()
+            real_sandbox.close()
+            transport_client.close()
+
+        assert not list_errors
+        assert shell_create_attempts == 1
+        assert lead_results == ["lead done"]
+        assert list_results == [["/mnt/user-data/workspace/a.txt"]]
+        assert not real_sandbox.requires_container_recycle
+
+    def test_close_drains_inflight_bash_session_create_before_final_cleanup_snapshot(self, monkeypatch):
+        """close() must drain active _use_client() operations before taking the final ambiguous-session cleanup snapshot."""
+        import json
+
+        from agent_sandbox import Sandbox as RealSdkClient
+
+        import deerflow.community.aio_sandbox.aio_sandbox as aio_module
+
+        create_started = threading.Event()
+        release_create = threading.Event()
+        created_session_ids: list[str] = []
+        closed_session_ids: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/v1/bash/sessions/create":
+                body = json.loads(request.content.decode("utf-8"))
+                created_session_ids.append(body["session_id"])
+                create_started.set()
+                assert release_create.wait(timeout=10), "timed out waiting to release bash create"
+                raise httpx.ReadTimeout("timed out creating bash session", request=request)
+            if path.startswith("/v1/bash/sessions/") and path.endswith("/close"):
+                sid = path.removeprefix("/v1/bash/sessions/").removesuffix("/close")
+                closed_session_ids.append(sid)
+                return httpx.Response(200, json={"success": True, "message": "closed"})
+            return httpx.Response(404, json={"success": False, "message": "Not Found"})
+
+        transport_client = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True)
+        monkeypatch.setattr(aio_module, "AioSandboxClient", lambda **kwargs: RealSdkClient(**{**kwargs, "httpx_client": transport_client}))
+        real_sandbox = aio_module.AioSandbox(id="sb-close-drain", base_url="http://localhost:8080")
+
+        # Wrap _ambiguous_session_creation_snapshot to assert _active_client_ops is already 0 when close() takes it.
+        orig_snapshot = real_sandbox._ambiguous_session_creation_snapshot
+        active_ops_at_snapshot: list[int] = []
+
+        def observe_snapshot():
+            active_ops_at_snapshot.append(real_sandbox._active_client_ops)
+            return orig_snapshot()
+
+        real_sandbox._ambiguous_session_creation_snapshot = observe_snapshot  # type: ignore[method-assign]
+
+        # Wrap condition.wait_for so the test deterministically releases the in-flight create once close() starts draining.
+        orig_wait_for = real_sandbox._client_use_condition.wait_for
+
+        def notify_then_wait_for(predicate, timeout=None):
+            release_create.set()
+            return orig_wait_for(predicate, timeout=timeout)
+
+        monkeypatch.setattr(real_sandbox._client_use_condition, "wait_for", notify_then_wait_for)
+
+        cmd_results: list[str] = []
+        cmd_thread = threading.Thread(
+            target=lambda: cmd_results.append(real_sandbox.execute_command("echo hi", env={"DEMO": "1"})),
+            daemon=True,
+        )
+        close_thread = threading.Thread(target=real_sandbox.close, daemon=True)
+        try:
+            cmd_thread.start()
+            assert create_started.wait(timeout=10), "bash create did not start"
+            close_thread.start()
+            cmd_thread.join(timeout=10)
+            close_thread.join(timeout=10)
+        finally:
+            release_create.set()
+            transport_client.close()
+
+        assert len(created_session_ids) == 1
+        sid = created_session_ids[0]
+        assert active_ops_at_snapshot == [0]
+        # Initial ambiguous-create cleanup + close-time cleanup retry.
+        assert closed_session_ids == [sid, sid]
+        assert real_sandbox._client is None
+        assert real_sandbox._closed is True
+
+    def test_file_and_dir_ops_do_not_wait_for_running_env_bash_command(self, sandbox):
+        """A long lead env-bearing bash command must not block subagent file writes, downloads, or list_dir."""
+        lead_running = threading.Event()
+        release_lead = threading.Event()
+
+        def bash_exec(command, **kwargs):
+            lead_running.set()
+            assert release_lead.wait(timeout=10), "timed out waiting to release env bash command"
+            return SimpleNamespace(data=SimpleNamespace(stdout="env done", stderr="", exit_code=0, status="completed"))
+
+        sandbox._client.bash.create_session = MagicMock(return_value=SimpleNamespace(data=SimpleNamespace(session_id="bash-lead-1")))
+        sandbox._client.bash.close_session = MagicMock()
+        sandbox._client.bash.exec = bash_exec
+        sandbox._client.file.write_file = MagicMock(return_value=SimpleNamespace(data=SimpleNamespace()))
+        sandbox._client.file.download_file = MagicMock(return_value=iter([b"bytes"]))
+        sandbox._client.shell.exec_command = MagicMock(return_value=SimpleNamespace(data=SimpleNamespace(output="/mnt/user-data/workspace/f.txt\n\n__DF_FIND_STATUS__:0\n", exit_code=0, status="completed")))
+
+        lead_results: list[object] = []
+        lead_thread = threading.Thread(target=lambda: lead_results.append(sandbox.execute_command("sleep 60", env={"DEMO_MODE": "1"})), daemon=True)
+        lead_thread.start()
+
+        subagent_results: dict[str, object] = {}
+        subagent_errors: list[BaseException] = []
+        subagent_done = threading.Event()
+
+        def run_subagent_ops() -> None:
+            try:
+                sandbox.write_file("/mnt/user-data/workspace/out.txt", "hello")
+                sandbox.update_file("/mnt/user-data/workspace/bin.dat", b"raw")
+                subagent_results["download"] = sandbox.download_file("/mnt/user-data/workspace/in.bin")
+                subagent_results["list_dir"] = sandbox.list_dir("/mnt/user-data/workspace")
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                subagent_errors.append(exc)
+            finally:
+                subagent_done.set()
+
+        subagent_thread = threading.Thread(target=run_subagent_ops, daemon=True)
+        finished_while_lead_running = False
+        try:
+            assert lead_running.wait(timeout=10), "env bash command did not start"
+            subagent_thread.start()
+            finished_while_lead_running = subagent_done.wait(timeout=10)
+        finally:
+            release_lead.set()
+            lead_thread.join(timeout=10)
+            subagent_thread.join(timeout=10)
+
+        assert not subagent_errors
+        assert finished_while_lead_running, "file/dir operations blocked behind running env bash command"
+        assert lead_results == ["env done"]
+        assert subagent_results["download"] == b"bytes"
+        assert subagent_results["list_dir"] == ["/mnt/user-data/workspace/f.txt"]
+
 
 class TestDownloadFile:
     """Tests for AioSandbox.download_file."""
@@ -3300,19 +3663,20 @@ class TestDownloadFile:
 
         assert result == b""
 
-    def test_uses_lock_during_download(self, sandbox):
-        """download_file should hold the lock while calling the client."""
-        lock_was_held = []
+    def test_pins_client_without_holding_shell_lock_during_download(self, sandbox):
+        """download_file should track active client use for close() without holding the legacy shell lock."""
+        observed: list[tuple[bool, int]] = []
 
         def tracking_download(path):
-            lock_was_held.append(sandbox._lock.locked())
+            observed.append((sandbox._lock.locked(), sandbox._active_client_ops))
             return iter([b"data"])
 
         sandbox._client.file.download_file = tracking_download
 
         sandbox.download_file("/mnt/user-data/outputs/file.bin")
 
-        assert lock_was_held == [True], "download_file must hold the lock during client call"
+        assert observed == [(False, 1)]
+        assert sandbox._active_client_ops == 0
 
     def test_raises_oserror_on_client_error(self, sandbox):
         """download_file should wrap client exceptions as OSError."""
@@ -3375,23 +3739,28 @@ class TestClose:
         stream_closed = threading.Event()
         close_observed_cleanup = []
         outcomes = []
+        waited_for_reader = False
 
-        class ObservedLock:
-            def __init__(self):
-                self.lock = threading.Lock()
-                self.waited_for_reader = False
+        class ObservedCondition:
+            def __init__(self, wrapped):
+                self._wrapped = wrapped
 
             def __enter__(self):
-                if threading.current_thread().name == "download-close":
-                    if self.lock.acquire(blocking=False):
-                        closing.set()
-                        return
-                    self.waited_for_reader = True
-                    closing.set()
-                self.lock.acquire()
+                return self._wrapped.__enter__()
 
             def __exit__(self, *args):
-                self.lock.release()
+                return self._wrapped.__exit__(*args)
+
+            def notify_all(self):
+                return self._wrapped.notify_all()
+
+            def wait_for(self, predicate, timeout=None):
+                nonlocal waited_for_reader
+                if threading.current_thread().name == "download-close":
+                    if not predicate():
+                        waited_for_reader = True
+                    closing.set()
+                return self._wrapped.wait_for(predicate, timeout=timeout)
 
         def stream():
             try:
@@ -3408,7 +3777,7 @@ class TestClose:
         http_client.close.side_effect = close_client
         sandbox._client._client_wrapper = SimpleNamespace(httpx_client=SimpleNamespace(httpx_client=http_client))
         sandbox._client.file.download_file.return_value = stream()
-        sandbox._lock = ObservedLock()
+        sandbox._client_use_condition = ObservedCondition(sandbox._client_use_condition)
 
         def download():
             try:
@@ -3423,7 +3792,7 @@ class TestClose:
             assert reading.wait(timeout=5)
             closer.start()
             assert closing.wait(timeout=5)
-            assert sandbox._lock.waited_for_reader
+            assert waited_for_reader
             http_client.close.assert_not_called()
             assert not stream_closed.is_set()
         finally:
