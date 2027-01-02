@@ -521,6 +521,62 @@ async def test_observed_skills_survive_restart_and_event_truncation(evidence, sk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("observed", [False, True])
+async def test_same_scope_upgrade_preserves_old_snapshot_and_exposes_sealed_skills(evidence, observed):
+    from deerflow_extension_api.completed_run_evidence import CompletedRunSnapshot
+    from deerflow_extension_api.host_capabilities import HostCapabilityError
+
+    sf, events, runs, reader = evidence
+    await put_run(runs, status="waiting_for_input", owner_worker_id="worker")
+    await put_event(events)
+    journal = RunJournal("r", "t-r", events, user_id="alice")
+    try:
+        if observed:
+            journal.record_skill_usage({"category": "custom", "path": "/mnt/skills/custom/report/SKILL.md", "content": "body", "activation": "slash"})
+        receipt = await journal.finish_evidence()
+        assert await runs.seal_evidence("r", owner_worker_id="worker", receipt=receipt)
+    finally:
+        await journal.close()
+
+    # The previous reader cached an empty projection even when a new worker sealed names.
+    async with sf.begin() as session:
+        run = await session.get(RunRow, "r")
+        revision = reader.revision_for_run(run)
+        legacy = CompletedRunSnapshot(
+            snapshot_ref="legacy",
+            evidence_revision=revision,
+            retention_revision=receipt.retention_revision,
+            thread_id="t-r",
+            run_id="r",
+            owner_id="alice",
+            agent_id=run.evidence_agent_id,
+            origin=run.evidence_origin or "unknown",
+            status=run.status,
+            seal_state="sealed",
+            upper_event_seq=receipt.upper_event_seq,
+            event_count=receipt.event_count,
+        )
+        session.add(CompletedRunSnapshotRow(snapshot_ref=legacy.snapshot_ref, run_id="r", scope_digest=reader.scope_digest, evidence_revision=revision, retention_revision=legacy.retention_revision, snapshot_json=asdict(legacy)))
+
+    current = await reader.get_snapshot(thread_id="t-r", run_id="r")
+    assert current.evidence_revision == legacy.evidence_revision
+    assert current.skill_observations == (("report",) if observed else ())
+    assert (current.snapshot_ref != legacy.snapshot_ref) == observed
+    assert await reader.get_snapshot(thread_id="t-r", run_id="r") == current
+    assert await reader.resolve_snapshot(legacy.snapshot_ref) == legacy
+    old_page = await reader.read_events(snapshot_ref=legacy.snapshot_ref)
+    new_page = await reader.read_events(snapshot_ref=current.snapshot_ref)
+    assert old_page.items == new_page.items and len(old_page.items) == 1
+
+    await events.delete_by_run("t-r", "r", user_id="alice")
+    for ref in {legacy.snapshot_ref, current.snapshot_ref}:
+        with pytest.raises(HostCapabilityError, match="NOT_FOUND"):
+            await reader.resolve_snapshot(ref)
+    async with sf() as session:
+        assert await session.scalar(select(RunRow.evidence_skill_observations.is_(None)).where(RunRow.run_id == "r"))
+
+
+@pytest.mark.asyncio
 async def test_skill_observations_are_owner_bound_and_revoked_on_deletion(evidence):
     from deerflow_extension_api.host_capabilities import HostCapabilityError
 

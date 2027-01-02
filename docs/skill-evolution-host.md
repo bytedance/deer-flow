@@ -216,8 +216,23 @@ results alone do not establish PostgreSQL lock behavior.
 
 ## Upgrade and operational rollback
 
-Back up the application database and user skill directories together. Stop all
-writers, upgrade all Gateway/embedded writer processes and migrate through
+Back up the application database and user skill directories together.
+
+**Upgrade deletion paths first, even for evidence-only deployments.**
+Pause workers before upgrading. Apply the skill observations migration and
+upgrade every Gateway or embedded process that can delete run or thread
+evidence before any worker starts sealing skill names. If a Gateway also
+runs workers, keep them stopped until all deletion paths are upgraded.
+
+An older deleter marks the run as `partial` and invalidates snapshots but
+leaves the names in `runs.evidence_skill_observations`. An empty observation
+list on read does not prove erasure. Upgrading alone does not clear names
+left by an earlier deletion. The upgraded store clears the column to
+SQL `NULL` during deletion. Keep upgraded deleters in place while any stored
+runs contain names, including during rollback.
+
+For skill mutations, stop all writers, upgrade all Gateway and embedded
+writer processes and migrate through
 `0046_skill_mutations`, then restart before enabling mutation grants. Do not mix
 old and new writers on enrolled assets.
 
