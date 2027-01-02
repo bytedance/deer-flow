@@ -706,6 +706,44 @@ def test_two_refs_in_one_text_block_get_distinct_handles():
     assert {entry["real_ref"] for entry in entries} == {"/mnt/user-data/outputs/a.txt", "/mnt/user-data/outputs/b.csv"}
 
 
+@pytest.mark.parametrize("filename", ["report.csv", "Q1 Report.csv"])
+def test_grep_registers_the_matched_file_once_without_line_numbers(filename):
+    from deerflow.sandbox.search import GrepMatch
+    from deerflow.sandbox.tools import _format_grep_results
+
+    root = "/mnt/user-data/uploads/"
+    path = root + filename
+    matches = [GrepMatch(path=path, line_number=i, line="revenue,42") for i in range(1, 101)]
+    text = _format_grep_results(root, matches, truncated=True)
+    result = ToolMessage(content=text, name="grep", tool_call_id="search")
+    entries = extract_artifacts_from_result(result, thread_id="t")
+
+    assert [entry["real_ref"] for entry in entries] == [path]
+    [listed] = json.loads(artifact_registry.list_artifact_page(entries, artifact_type="file"))["artifacts"]
+    assert listed["display_name"] == filename
+    assert artifact_registry.artifact_entries_by_handle(entries)[listed["handle"]]["real_ref"] == path
+    assert result.content == text
+    assert extract_artifacts_from_result(result, thread_id="t", detect_refs_in_text=False) == []
+
+
+def test_grep_preserves_references_in_the_matched_text_and_leaves_other_tools_alone():
+    path = "/mnt/user-data/uploads/notes.txt"
+    link = "https://files.example/report.pdf"
+    text = f"Found 1 matches under {path}\n{path}:2: See log:42: {link}"
+    grep = ToolMessage(content=text, name="grep", tool_call_id="search")
+    assert [e["real_ref"] for e in extract_artifacts_from_result(grep, thread_id="t")] == [path, link]
+    other = ToolMessage(content=text, name="export", tool_call_id="other")
+    assert [e["real_ref"] for e in extract_artifacts_from_result(other, thread_id="t")] == [ref["ref"] for ref in _detect_refs_in_text(text)]
+
+
+def test_grep_keeps_distinct_files_in_a_text_block():
+    root = "/mnt/user-data/uploads/"
+    first, second = root + "Q1 Report.csv", root + "Q2 Report.csv"
+    text = f"Found 2 matches under {root}\n{first}:2: revenue,42\n{second}:3: revenue,43"
+    result = ToolMessage(content=[{"type": "text", "text": text}], name="grep", tool_call_id="search")
+    assert [e["real_ref"] for e in extract_artifacts_from_result(result, thread_id="t")] == [first, second]
+
+
 def test_string_content_with_path_captured():
     result = ToolMessage(
         content="Wrote /mnt/user-data/outputs/notes.md successfully",

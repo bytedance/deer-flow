@@ -15,7 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, datetime
 from typing import Any, Literal
 from urllib.parse import unquote, urlsplit
@@ -409,6 +409,22 @@ def _detect_refs_in_text(text: str) -> list[dict[str, str]]:
     return refs
 
 
+def _detect_tool_text_refs(tool_name: str, text: str) -> Iterator[dict[str, str]]:
+    if tool_name != "grep" or not re.match(r"Found [0-9]+ matches under .+\n", text):
+        yield from _detect_refs_in_text(text)
+        return
+
+    # _format_grep_results writes the search scope in the header, then
+    # "path:line_number: text". Only the matched path identifies the file.
+    for row in text.split("\n")[1:]:
+        if row.startswith(_SANDBOX_PATH_PREFIX) and (marker := re.search(r":[0-9]+: ", row)):
+            path = row[: marker.start()]
+            if _is_referenceable_sandbox_path(path):
+                yield {"type": "file", "ref": path, "display": _display_name_for_ref(path)}
+            row = row[marker.end() :]
+        yield from _detect_refs_in_text(row)
+
+
 def _collect_structured_refs(value: Any, found: list[tuple[str, str]]) -> bool:
     """Collect reference keys with a bounded traversal; reject oversized shapes."""
     pending = [(None, value, 0)]
@@ -692,7 +708,7 @@ def extract_artifacts_from_result(
     content = result.content
     if isinstance(content, str):
         if detect_refs_in_text and content:
-            for ref in _detect_refs_in_text(content):
+            for ref in _detect_tool_text_refs(tool_name, content):
                 _add_unique(artifact_type=ref["type"], display_name=ref["display"], real_ref=ref["ref"], from_text=True)
         return entries
     if not isinstance(content, list):
@@ -728,7 +744,7 @@ def extract_artifacts_from_result(
             text = block.get("text")
             if not isinstance(text, str):
                 continue
-            for ref in _detect_refs_in_text(text):
+            for ref in _detect_tool_text_refs(tool_name, text):
                 _add_unique(artifact_type=ref["type"], display_name=ref["display"], real_ref=ref["ref"], from_text=True)
     return entries
 
