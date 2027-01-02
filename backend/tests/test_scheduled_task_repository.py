@@ -781,6 +781,55 @@ async def test_lease_aware_once_recovery_keeps_live_peer_and_cancels_dead_run(tm
 
 
 @pytest.mark.asyncio
+async def test_once_claim_abandoned_before_admission_remains_reclaimable(tmp_path):
+    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    try:
+        sf = get_session_factory()
+        assert sf is not None
+        repo = ScheduledTaskRepository(sf)
+        now = datetime(2026, 2, 1, tzinfo=UTC)
+        await repo.create(
+            task_id="once",
+            user_id="user-1",
+            thread_id=None,
+            context_mode="fresh_thread_per_run",
+            assistant_id="lead_agent",
+            title="once",
+            prompt="p",
+            schedule_type="once",
+            schedule_spec={"run_at": now.isoformat()},
+            timezone="UTC",
+            next_run_at=now,
+        )
+        claimed = await repo.claim_due_tasks(now=now, lease_owner="worker-a", lease_seconds=30, limit=1)
+        assert [task["id"] for task in claimed] == ["once"]
+
+        # Worker A disappears before queuing the first occurrence. Multi-instance
+        # recovery reconciles once tasks before claiming due work.
+        later = now + timedelta(seconds=31)
+        assert await repo.reconcile_stuck_once_tasks(error="restart", now=later) == 0
+        reclaimed = await repo.claim_due_tasks(now=later, lease_owner="worker-b", lease_seconds=30, limit=1)
+        assert [task["id"] for task in reclaimed] == ["once"]
+        assert await repo.claim_due_tasks(now=later, lease_owner="worker-c", lease_seconds=30, limit=1) == []
+
+        # A late admission from the original owner cannot duplicate the work.
+        with pytest.raises(ScheduledTaskAdmissionRejected) as rejected:
+            await ScheduledTaskRunRepository(sf).create(
+                run_record_id="late",
+                task_id="once",
+                thread_id="thread-1",
+                scheduled_for=now,
+                trigger="scheduled",
+                status="queued",
+                coordinate_with_task=True,
+                expected_task_lease_owner="worker-a",
+            )
+        assert rejected.value.reason == "stale"
+    finally:
+        await close_engine()
+
+
+@pytest.mark.asyncio
 async def test_lease_aware_once_recovery_reclaims_expired_dispatch_lease(tmp_path):
     await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
     try:
@@ -801,6 +850,7 @@ async def test_lease_aware_once_recovery_reclaims_expired_dispatch_lease(tmp_pat
             timezone="UTC",
             next_run_at=now,
         )
+        # An expiry without an owner is not a dispatch claim from claim_due_tasks.
         await repo.update(
             "task-once-expired-lease",
             user_id="user-1",

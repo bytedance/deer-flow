@@ -1242,6 +1242,12 @@ class ScheduledTaskRepository:
                         # durable run is gone and the next pass finalises the parent.
                         await session.rollback()
                         continue
+                    # A worker can die after claiming a due task but before
+                    # admitting its first occurrence. The expired dispatch lease
+                    # lets claim_due_tasks retry it; there is no run to finalise.
+                    if run_row is None and candidate is None and task.lease_owner is not None and task.lease_expires_at is not None and task.next_run_at is not None:
+                        await session.rollback()
+                        continue
                     if run_row is not None and not can_project(task, run_row):
                         # Same eligibility rule as every other parent write.
                         await session.rollback()
