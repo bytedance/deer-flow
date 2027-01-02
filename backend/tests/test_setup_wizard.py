@@ -814,6 +814,22 @@ class TestLLMStep:
         assert result.model_name == "default-model"
         assert prompts == [("Enter choice", None), ("Select model", 1)]
 
+    @pytest.mark.parametrize("model_id", [None, "qwen/qwen3.8-flash"])
+    def test_openrouter_accepts_any_model_id(self, monkeypatch, model_id):
+        provider_index = next(i for i, p in enumerate(LLM_PROVIDERS) if p.name == "openrouter")
+        provider = LLM_PROVIDERS[provider_index]
+        # Both IDs were removed from OpenRouter, so requests with them fail.
+        assert not {"google/gemini-2.5-flash-preview", "anthropic/claude-sonnet-4"} & set(provider.models)
+
+        monkeypatch.setattr(llm_step, "ask_choice", lambda _prompt, _options, default=None: provider_index if default is None else default)
+        monkeypatch.setattr(llm_step, "ask_text", lambda _prompt, default="", **_kwargs: model_id or default)
+        monkeypatch.setattr(llm_step, "ask_secret", lambda _prompt: "key")
+
+        result = llm_step.run_llm_step()
+
+        assert result.model_name == (model_id or provider.default_model)
+        assert result.base_url == "https://openrouter.ai/api/v1"
+
     def test_base_url_prompt_is_used_for_custom_gateway(self, monkeypatch):
         provider = LLMProvider(
             name="gateway",

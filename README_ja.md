@@ -133,10 +133,10 @@ DeerFlow がまだ clone されていなければ先に clone してから、htt
        model: gpt-4o
        api_key: $OPENAI_API_KEY
 
-     - name: openrouter-gemini-2.5-flash
-       display_name: Gemini 2.5 Flash (OpenRouter)
+     - name: openrouter-gemini-3.8-flash
+       display_name: Gemini 3.8 Flash (OpenRouter)
        use: langchain_openai:ChatOpenAI
-       model: google/gemini-2.5-flash-preview
+       model: google/gemini-3.8-flash
        api_key: $OPENROUTER_API_KEY
        base_url: https://openrouter.ai/api/v1
 
