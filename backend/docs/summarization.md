@@ -478,6 +478,11 @@ tool output first, then drops old messages in order, keeping each tool call
 with its results. Checkpoints, saved messages, and the UI keep the original
 history, so the next request starts from the same state.
 
+With usage calibration, removing more history can raise the estimate. For
+example, a shorter prefix can increase the multiplier applied to a new tool
+result. Even when the current turn alone looks too large, the guard keeps the
+first version that fits as it shortens results and drops older messages.
+
 If a provider still rejects a request with a context-overflow error, the LLM
 error middleware recognizes the status and error code and retries once with the
 same request-only trim. It reserves space for output and uses the provider's
