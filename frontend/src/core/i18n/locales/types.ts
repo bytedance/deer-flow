@@ -842,6 +842,7 @@ export interface Translations {
   };
   // Sidebar projects section
   projects: {
+    openChat: string;
     title: string;
     newProject: string;
     namePlaceholder: string;

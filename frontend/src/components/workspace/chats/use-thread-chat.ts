@@ -29,15 +29,18 @@ export function resetThreadChatAfterDelete(detail: ThreadChatResetDetail) {
 // whose scope is a project-less new chat (project === null).
 const NEW_CHAT_SCOPE_UNSET = Symbol("deerflow.newChatScopeUnset");
 
-export function useThreadChat() {
-  const { thread_id: threadIdFromPath } = useParams<{ thread_id: string }>();
+export function useThreadChat(inline = false) {
+  // Inline chats are keyed by the project. They start with a local ID and
+  // keep that identity without reading or replacing the host route.
+  const params = useParams<{ thread_id: string }>();
+  const threadIdFromPath = inline ? "new" : params.thread_id;
   const pathname = usePathname();
   // Render-time values use the committed browser URL. The sync effect below
   // intentionally watches the reactive pathname so client navigation still
   // schedules a reset when window.location is stale during render.
   const actualPathname =
     typeof window === "undefined" ? pathname : window.location.pathname;
-  const isNewPath = actualPathname.endsWith("/new");
+  const isNewPath = !inline && actualPathname.endsWith("/new");
   const newThreadIdRef = useRef<string | null>(
     threadIdFromPath === "new" ? uuid() : null,
   );
@@ -65,6 +68,7 @@ export function useThreadChat() {
   }, []);
 
   useEffect(() => {
+    if (inline) return;
     if (pathname.endsWith("/new")) {
       const nextThreadId = newThreadIdRef.current ?? uuid();
       newThreadIdRef.current = nextThreadId;
@@ -81,7 +85,7 @@ export function useThreadChat() {
     }
     setIsNewThreadState(false);
     setThreadIdState(threadIdFromPath);
-  }, [pathname, threadIdFromPath]);
+  }, [inline, pathname, threadIdFromPath]);
 
   // A new-chat identity is minted for the entry scope (the new chat's
   // `project` query). The sidebar "New chat" link can leave
@@ -124,10 +128,11 @@ export function useThreadChat() {
 
       const currentPathname = window.location.pathname;
       const isDeletingCurrentThread =
-        detail.force === true ||
         detail.deletedThreadId === threadId ||
-        detail.deletedThreadId === threadIdFromPath ||
-        currentPathname.endsWith(`/${detail.deletedThreadId}`);
+        (!inline &&
+          (detail.force === true ||
+            detail.deletedThreadId === threadIdFromPath ||
+            currentPathname.endsWith(`/${detail.deletedThreadId}`)));
 
       if (!isDeletingCurrentThread) {
         return;
@@ -142,7 +147,7 @@ export function useThreadChat() {
     window.addEventListener(THREAD_CHAT_RESET_EVENT, handleReset);
     return () =>
       window.removeEventListener(THREAD_CHAT_RESET_EVENT, handleReset);
-  }, [resetToNewThread, threadId, threadIdFromPath]);
+  }, [inline, resetToNewThread, threadId, threadIdFromPath]);
 
   const setThreadId = useCallback((nextThreadId: string) => {
     newThreadIdRef.current = null;
@@ -157,13 +162,15 @@ export function useThreadChat() {
   }, []);
 
   const isMock =
-    actualPathname.startsWith(`${SHOWCASE_ROUTE_PREFIX}/`) ||
-    searchParams.get("mock") === "true";
+    !inline &&
+    (actualPathname.startsWith(`${SHOWCASE_ROUTE_PREFIX}/`) ||
+      searchParams.get("mock") === "true");
   return {
     threadId: isNewPath ? (newThreadIdRef.current ?? threadId) : threadId,
     setThreadId,
     isNewThread: isNewPath ? true : isNewThreadState,
     setIsNewThread,
+    resetToNewThread,
     isMock,
   };
 }
