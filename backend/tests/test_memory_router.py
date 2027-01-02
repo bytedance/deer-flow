@@ -1,6 +1,8 @@
 import asyncio
 import json
 import threading
+from contextlib import closing
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -11,6 +13,9 @@ from fastapi.testclient import TestClient
 from app.gateway.routers import memory
 from deerflow.agents.memory import MemoryConflictError, MemoryCorruptionError
 from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
+from deerflow.agents.memory.backends.deermem.deermem.config import DeerMemConfig
+from deerflow.agents.memory.backends.deermem.deermem.core import updater
+from deerflow.agents.memory.backends.deermem.deermem.core.eviction import select_facts_for_capacity
 from deerflow.agents.memory.backends.noop.noop_manager import NoopMemoryManager
 from deerflow.config.app_config import AppConfig
 from deerflow.config.memory_config import MemoryConfig
@@ -144,6 +149,72 @@ def test_import_route_without_agent_name_persists_default_bucket_markdown(tmp_pa
     assert [fact["id"] for fact in response.json()["facts"]] == ["fact_gateway_import"]
     facts_root = tmp_path / "users" / "alice" / "agents" / "__default__" / "facts"
     assert [path.stem for path in facts_root.glob("**/*.md")] == ["fact_gateway_import"]
+
+
+@pytest.mark.parametrize("agent_name", [None, "researcher"])
+def test_memory_backup_preserves_fact_review_metadata(tmp_path, agent_name: str | None) -> None:
+    app = make_authed_test_app()
+    app.include_router(memory.router)
+    manager = DeerMem(backend_config={"storage_path": str(tmp_path), "token_counting": "char"})
+    params = {"agent_name": agent_name} if agent_name else {}
+    review = {"expected_valid_days": 14, "lastConfirmedAt": "2026-03-21T00:00:00Z", "confirmationCount": 2}
+    facts = [
+        {"id": "recent", "content": "Use SQLite during the trial", "createdAt": "2025-08-01T00:00:00Z", **review},
+        {"id": "legacy", "content": "Use PostgreSQL in production", "expected_valid_days": True},
+        {"id": "trial", "content": "Rotate support weekly", "expected_valid_days": 7.5},
+    ]
+    try:
+        manager.import_memory({"facts": facts}, user_id="alice", agent_name=agent_name)
+        with (
+            patch("app.gateway.routers.memory.get_memory_manager", return_value=manager),
+            patch("app.gateway.routers.memory.get_effective_user_id", return_value="alice"),
+            TestClient(app) as client,
+        ):
+            backup = client.get("/api/memory/export", params=params)
+            assert backup.status_code == 200
+            manager.clear_memory(user_id="alice", agent_name=agent_name)
+            restored = client.post("/api/memory/import", params=params, json=backup.json())
+            assert restored.status_code == 200, restored.text
+        reloaded = manager.reload_memory(user_id="alice", agent_name=agent_name)
+        by_id = {fact["id"]: fact for fact in reloaded["facts"]}
+        assert {key: by_id["recent"].get(key) for key in review} == review
+        assert review.keys().isdisjoint(by_id["legacy"])
+        assert by_id["trial"]["expected_valid_days"] == 7
+    finally:
+        manager.close()
+
+
+def test_restored_confirmation_outside_utc_range_falls_back_to_creation(tmp_path) -> None:
+    now = datetime(2026, 4, 1, tzinfo=UTC)
+    facts = [
+        {"id": "underflow", "content": "Use SQLite", "createdAt": now.isoformat(), "lastConfirmedAt": "0001-01-01T00:00:00+08:00"},
+        {"id": "overflow", "content": "Keep daily backups", "createdAt": "2025-10-01T00:00:00Z", "lastConfirmedAt": "9999-12-31T23:59:59-08:00"},
+        {"id": "valid", "content": "Prefer dark mode", "createdAt": now.isoformat(), "lastConfirmedAt": "0001-01-01T00:00:00+00:00"},
+    ]
+    app = make_authed_test_app()
+    app.include_router(memory.router)
+    config = {"storage_path": str(tmp_path), "token_counting": "char"}
+    with (
+        closing(DeerMem(backend_config=config)) as manager,
+        patch("app.gateway.routers.memory.get_memory_manager", return_value=manager),
+        patch("app.gateway.routers.memory.get_effective_user_id", return_value="alice"),
+        TestClient(app) as client,
+    ):
+        response = client.post("/api/memory/import", json=_sample_memory(facts))
+        assert response.status_code == 200, response.text
+
+    with closing(DeerMem(backend_config=config)) as reopened:
+        restored = reopened.reload_memory(user_id="alice")
+    assert {f["id"]: f["lastConfirmedAt"] for f in restored["facts"]} == {f["id"]: f["lastConfirmedAt"] for f in facts}
+
+    with patch.object(updater, "datetime", wraps=datetime) as clock:
+        clock.now.return_value = now
+        stale = updater._select_stale_candidates(restored, DeerMemConfig(staleness_age_days=90))
+    assert {f["id"] for f in stale} == {"overflow", "valid"}
+    # Creation time breaks the tie between invalid confirmations. The valid year-one confirmation is older than both.
+    decision = select_facts_for_capacity(restored["facts"], max_facts=1, policy="hybrid-v1", now=now)
+    assert [f["id"] for f in decision.kept] == ["underflow"]
+    assert decision.scores["overflow"].value > decision.scores["valid"].value
 
 
 @pytest.mark.parametrize("agent_name", [None, "researcher"])

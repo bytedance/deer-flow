@@ -1,6 +1,7 @@
 """Memory API router for retrieving and managing global memory data."""
 
 import asyncio
+import math
 import re
 from typing import Any, Literal
 
@@ -88,10 +89,20 @@ class Fact(BaseModel):
     scope: dict[str, str | None] | None = Field(default=None, description="Canonical user/agent scope")
     revision: int | None = Field(default=None, description="Fact optimistic revision")
     updatedAt: str | None = Field(default=None, description="Last fact update timestamp")
+    expected_valid_days: int | None = Field(default=None, description="Per-fact staleness review window in days")
     lastConfirmedAt: str | None = Field(default=None, description="UTC ISO timestamp of the latest explicit human confirmation")
-    confirmationCount: int | None = Field(default=None, description="Number of explicit human confirmations")
+    confirmationCount: int | None = Field(default=None, ge=1, strict=True, description="Number of explicit human confirmations")
     consolidatedAt: str | None = None
     consolidatedFrom: list[str] | None = None
+
+    @field_validator("expected_valid_days", mode="before")
+    @classmethod
+    def _review_window(cls, value: Any) -> int | None:
+        # Match DeerMem's legacy lifetime handling. Coercing True or "7" to
+        # an integer would give a fact a new review deadline on restore.
+        if isinstance(value, float) and math.isfinite(value):
+            value = int(value)
+        return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
     @field_validator("source", mode="before")
     @classmethod
