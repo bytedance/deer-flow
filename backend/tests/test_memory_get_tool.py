@@ -1,6 +1,7 @@
 """Exact fact recall through the tool-mode memory boundary."""
 
 import json
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
@@ -39,6 +40,20 @@ def test_get_reads_only_the_runtime_user_and_agent(tmp_path, monkeypatch, agent_
     ):
         assert _get(SimpleNamespace(context=context), fact_id) == {"error": f"Fact not found: {fact_id}"}
     assert all(path.read_bytes() == content for path, content in before.items())
+
+
+def test_get_returns_updated_title_after_reopening(tmp_path, monkeypatch):
+    config = {"storage_path": str(tmp_path), "retrieval_adapter": ""}
+    with closing(DeerMem(backend_config=config)) as manager:
+        # Truncation at 160 leaves a trailing space that Markdown reads strip.
+        _, fact_id = manager.create_fact("a" * 159 + " old", user_id="alice")
+        manager.update_fact(fact_id, content="喜欢咖啡\n不加糖", user_id="alice")
+
+    with closing(DeerMem(backend_config=config)) as reopened:
+        monkeypatch.setattr(tools, "get_memory_manager", lambda: reopened)
+        fact = _get(SimpleNamespace(context={"user_id": "alice"}), fact_id)["fact"]
+        assert fact["title"] == "喜欢咖啡"
+        assert fact["content"] == "喜欢咖啡\n不加糖"
 
 
 def test_get_matches_id_exactly_and_preserves_unicode(monkeypatch):
