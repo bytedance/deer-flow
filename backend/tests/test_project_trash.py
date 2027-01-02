@@ -358,6 +358,28 @@ class TestRestoreService:
 
 
 class TestLifecycleCycles:
+    async def test_restore_keeps_source_if_merge_target_changes_before_lock(self, env, monkeypatch):
+        project = await env.projects.create(name="P", user_id=_USER)
+        source = await _add(env, project["id"], name="source.txt", data=b"good")
+        await _trash(env, source)
+        target = await _add(env, project["id"], name="target.txt", data=b"good")
+        original = original_file_path(env.paths, user_id=_USER, row=target)
+        restore = env.docs.restore
+
+        async def replace_then_restore(*args, **kwargs):
+            replacement = original.with_name("replacement")
+            replacement.write_bytes(b"edit")
+            replacement.replace(original)
+            return await restore(*args, **kwargs)
+
+        monkeypatch.setattr(env.docs, "restore", replace_then_restore)
+        outcome, _ = await restore_document(env.docs, env.paths, user_id=_USER, document_id=source["id"], target_project_id=project["id"])
+
+        assert original.read_bytes() == b"edit"
+        assert outcome == "content_missing"
+        assert (await env.docs.get(source["id"], user_id=_USER, include_trashed=True))["trashed_at"]
+        assert original_file_path(env.paths, user_id=_USER, row=source).read_bytes() == b"good"
+
     async def test_upload_trash_same_name_reupload_then_merge(self, env):
         """§13: upload → trash → identical same-name re-upload → restore the
         old row into the same project merges; only the discarded namespace is

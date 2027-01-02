@@ -120,6 +120,7 @@ async def test_restore_content_checks_dispatch_off_the_loop(tmp_path, monkeypatc
         assert outcome == "restored"
         assert restored is not None
         assert "_content_intact" in calls
+        assert "_merge_originals" not in calls
     finally:
         await close_engine()
 
@@ -139,6 +140,7 @@ async def test_merge_cleanup_dispatches_off_the_loop(tmp_path, monkeypatch) -> N
 
         assert outcome == "merged"
         assert doc["id"] == new["id"]
+        assert "_merge_originals" in calls
         assert "_remove_namespace_tree" in calls
     finally:
         await close_engine()

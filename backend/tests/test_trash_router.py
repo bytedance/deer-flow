@@ -19,12 +19,14 @@ import anyio
 import pytest
 from fastapi import FastAPI, Request, Response
 from fastapi.testclient import TestClient
+from sqlalchemy import event
 from starlette.middleware.base import BaseHTTPMiddleware
+from support.symlinks import symlink_or_skip
 
 from app.gateway.authz import AuthContext, Permissions
 from app.gateway.deps import get_config
 from app.gateway.routers import project_documents, projects, trash
-from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
+from deerflow.persistence.engine import close_engine, get_engine, get_session_factory, init_engine
 from deerflow.persistence.projects import ProjectDocumentRepository, ProjectRepository
 from deerflow.persistence.thread_meta import ThreadMetaRepository
 from deerflow.runtime.user_context import reset_current_user, set_current_user
@@ -389,22 +391,67 @@ class TestRestore:
         assert client.get(f"/api/projects/{project['id']}/documents").json()["total"] == 1
         assert client.get("/api/trash/documents").json()["total"] == 0
 
-    def test_restore_reports_merged_when_target_serves_identical_bytes(self, tmp_path):
+    @pytest.mark.parametrize("changed", [None, "source", "target", "linked_target"])
+    def test_restore_merges_only_identical_originals(self, tmp_path, changed):
         app = _build_app(tmp_path)
         client = TestClient(app)
         project = _create_project(client)
         old = _upload(client, project["id"], "report.txt", b"same bytes")
         _trash(client, project["id"], old["id"])
         new = _upload(client, project["id"], "report.txt", b"same bytes")
+        source = _original_path(app, _get_row(app, old["id"]))
+        target = _original_path(app, _get_row(app, new["id"]))
+        if changed == "linked_target":
+            target.unlink()
+            symlink_or_skip(target, source)
+        elif changed:
+            # A same-length edit leaves both stored sizes and digests untouched.
+            (source if changed == "source" else target).write_bytes(b"diff bytes")
 
         response = client.post(f"/api/trash/documents/{old['id']}/restore")
 
+        if changed:
+            assert response.status_code == 409
+            assert response.json()["detail"] == "content_missing"
+            assert _get_row(app, old["id"])["trashed_at"]
+            assert source.read_bytes() == (b"diff bytes" if changed == "source" else b"same bytes")
+            assert target.read_bytes() == (b"diff bytes" if changed == "target" else b"same bytes")
+            return
         assert response.status_code == 200
         payload = response.json()
         assert payload["outcome"] == "merged"
         assert payload["document"]["id"] == new["id"]
         assert client.get("/api/trash/documents").json()["total"] == 0
         assert client.get(f"/api/projects/{project['id']}/documents").json()["total"] == 1
+
+    def test_restore_preserves_source_if_target_changes_at_delete(self, tmp_path, caplog):
+        app = _build_app(tmp_path)
+        client = TestClient(app)
+        project = _create_project(client)
+        old = _upload(client, project["id"], "report.txt", b"budget=100")
+        _trash(client, project["id"], old["id"])
+        new = _upload(client, project["id"], "report.txt", b"budget=100")
+        source = _original_path(app, _get_row(app, old["id"]))
+        target = _original_path(app, _get_row(app, new["id"]))
+        engine = get_engine()
+        assert engine is not None
+
+        def edit_before_delete(conn, cursor, statement, parameters, context, executemany):
+            if statement.startswith("DELETE FROM project_documents"):
+                target.write_bytes(b"budget=900")
+
+        event.listen(engine.sync_engine, "before_cursor_execute", edit_before_delete)
+        try:
+            response = client.post(f"/api/trash/documents/{old['id']}/restore")
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", edit_before_delete)
+
+        assert response.status_code == 200
+        assert response.json()["outcome"] == "merged"
+        assert client.get("/api/trash/documents").json()["total"] == 0
+        assert target.read_bytes() == b"budget=900"
+        assert source.read_bytes() == b"budget=100"
+        assert str(source.parent.parent) in caplog.text
 
     def test_restore_into_explicit_target(self, tmp_path):
         app = _build_app(tmp_path)
