@@ -7257,3 +7257,102 @@ class TestBugAgentInvalidationInconsistency:
                 client.update_skill("s1", enabled=False)
 
         assert client._agent_cache is None
+
+    @staticmethod
+    def _run_two_turns_with_tool_events(client, turn1_events, *, entry: str = "chat"):
+        client._agent_name = "office-buyer"
+        turn1_graph = MagicMock()
+        turn1_graph.stream.return_value = iter(turn1_events)
+        turn2_graph = MagicMock()
+        turn2_graph.stream.return_value = iter([])
+
+        with (
+            patch("deerflow.client.create_chat_model"),
+            patch("deerflow.client.create_agent", side_effect=[turn1_graph, turn2_graph]) as mock_create_agent,
+            patch("deerflow.client.build_middlewares", return_value=[]),
+            patch("deerflow.client.apply_prompt_template", return_value="prompt") as mock_apply_prompt,
+            patch(
+                "deerflow.client.load_agent_definition",
+                side_effect=[
+                    AgentDefinition(AgentConfig(name="office-buyer"), soul="reserve: 10"),
+                    AgentDefinition(AgentConfig(name="office-buyer"), soul="reserve: 17"),
+                ],
+            ) as mock_load_agent_def,
+            patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
+            patch.object(client, "_get_tools", return_value=[]),
+            patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=None),
+        ):
+            for thread_id in ("t1", "t2"):
+                if entry == "chat":
+                    client.chat("hello", thread_id=thread_id, user_id="owner-1")
+                else:
+                    list(client.stream("hello", thread_id=thread_id, user_id="owner-1"))
+
+        return mock_load_agent_def, mock_create_agent, mock_apply_prompt
+
+    @pytest.mark.parametrize(
+        ("mode", "entry", "tool_name"),
+        [
+            ("messages", "chat", "update_agent"),
+            ("values", "stream", "update_agent"),
+            ("values", "chat", None),
+        ],
+        ids=["messages-chat", "values-stream", "values-correlated-no-name"],
+    )
+    def test_update_agent_success_refreshes_cached_agent_on_next_turn(self, client, mode, entry, tool_name):
+        """A persisted update_agent result clears caches so the next turn reloads SOUL.md."""
+        ai_msg = AIMessage(
+            id="ai-upd",
+            content="",
+            tool_calls=[{"name": "update_agent", "args": {"soul": "reserve: 17"}, "id": "call-upd"}],
+        )
+        tool_msg = ToolMessage(
+            id="tool-upd",
+            name=tool_name,
+            tool_call_id="call-upd",
+            content="Agent 'office-buyer' updated successfully. Changed: soul. The new configuration takes effect on the next user turn.",
+        )
+        if mode == "messages":
+            turn1_events = [
+                ("messages", (ai_msg, {})),
+                ("messages", (tool_msg, {})),
+            ]
+        else:
+            turn1_events = [("values", {"messages": [ai_msg, tool_msg]})]
+
+        mock_load_agent_def, mock_create_agent, mock_apply_prompt = self._run_two_turns_with_tool_events(
+            client,
+            turn1_events,
+            entry=entry,
+        )
+
+        assert mock_load_agent_def.call_count == 2
+        assert mock_create_agent.call_count == 2
+        assert [c.kwargs["agent_soul"] for c in mock_apply_prompt.call_args_list] == ["reserve: 10", "reserve: 17"]
+
+    @pytest.mark.parametrize(
+        ("tool_name", "status", "content"),
+        [
+            ("update_agent", "error", "Error: soul content is empty"),
+            ("update_agent", "success", "No changes applied to agent 'office-buyer'. The provided values matched the existing config."),
+            ("other_tool", "success", "Agent 'office-buyer' updated successfully. Changed: soul."),
+        ],
+        ids=["error", "noop", "other-tool"],
+    )
+    def test_update_agent_error_or_noop_keeps_cached_agent(self, client, tool_name, status, content):
+        """Failed, no-op, and unrelated tool results must not invalidate the cached agent."""
+        tool_msg = ToolMessage(
+            id="tool-1",
+            name=tool_name,
+            tool_call_id="call-1",
+            status=status,
+            content=content,
+        )
+        mock_load_agent_def, mock_create_agent, _ = self._run_two_turns_with_tool_events(
+            client,
+            [("messages", (tool_msg, {}))],
+            entry="chat",
+        )
+
+        assert mock_load_agent_def.call_count == 1
+        assert mock_create_agent.call_count == 1
