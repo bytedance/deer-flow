@@ -48,12 +48,11 @@ T = TypeVar("T")
 
 logger = logging.getLogger(__name__)
 
-# Tenki sandboxes run as the unprivileged ``tenki`` user (HOME=/home/tenki) and
+# Tenki sandboxes run as an unprivileged guest user and
 # ``/mnt`` is root-owned, so DeerFlow's ``/mnt/user-data`` virtual prefix is not
 # writable directly. Like ``community/e2b_sandbox``, file ops are remapped under
 # this home dir (the provider also best-effort symlinks /mnt/user-data → here so
 # agent shell commands using the literal path still work).
-DEFAULT_TENKI_HOME_DIR = "/home/tenki"
 # Frame size for fs.write_stream uploads.
 _STREAM_CHUNK = 1024 * 1024
 
@@ -87,8 +86,7 @@ class TenkiSandbox(Sandbox):
             per-call by the ``env`` passed to :meth:`execute_command`
             (request-scoped secrets).
         home_dir: Writable directory that backs the ``VIRTUAL_PATH_PREFIX``
-            (``/mnt/user-data``) prefix inside the sandbox. Defaults to
-            :data:`DEFAULT_TENKI_HOME_DIR`.
+            (``/mnt/user-data``) prefix inside the sandbox. Defaults to the guest home for this base image.
         on_terminal_failure: Optional callback ``(sandbox_id, reason)`` invoked
             when an operation fails with a terminal Tenki error, so the provider
             can evict the dead sandbox.
@@ -105,12 +103,16 @@ class TenkiSandbox(Sandbox):
         sandbox: TenkiClientSandbox,
         *,
         default_env: dict[str, str] | None = None,
-        home_dir: str = DEFAULT_TENKI_HOME_DIR,
+        home_dir: str | None = None,
         on_terminal_failure: Callable[[str, str], None] | None = None,
     ) -> None:
         super().__init__(id)
         self._sandbox = sandbox
         self._default_env = dict(default_env or {})
+        # The session reports its actual base, even for a custom image. Older
+        # sessions without base metadata use the original v1 layout.
+        if not home_dir:
+            home_dir = "/home/sandbox" if getattr(sandbox, "base_image_id", None) == "sandbox-v2" else "/home/tenki"
         self._home_dir = home_dir.rstrip("/") or "/"
         self._on_terminal_failure = on_terminal_failure
         self._lock = threading.Lock()

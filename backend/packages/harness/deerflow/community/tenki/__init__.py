@@ -1,6 +1,6 @@
 """Tenki cloud sandbox provider for DeerFlow.
 
-Integrates `Tenki <https://tenki.cloud>`_ cloud sandboxes behind DeerFlow's
+Integrates `Tenki <https://luxor.ai>`_ cloud sandboxes behind DeerFlow's
 :class:`Sandbox` / :class:`SandboxProvider` contract. Each sandbox is an
 isolated cloud microVM created from a stock base image; the full contract is
 implemented — ``execute_command`` plus ``read_file`` / ``write_file`` /
@@ -13,8 +13,8 @@ Configuration example (``config.yaml``)::
     sandbox:
       use: deerflow.community.tenki:TenkiSandboxProvider
       # Tenki-specific options (read via SandboxConfig's ``extra="allow"``):
-      api_key: $TENKI_API_KEY          # falls back to TENKI_API_KEY / TENKI_AUTH_TOKEN env var
-      base_url: https://tenki.cloud    # optional; SDK default when omitted
+      # api_key: $LUXOR_API_KEY  # optional; omit to use SDK environment variables
+      # base_url: https://api.luxor.ai  # SDK default
       image: my-base-image             # optional; Tenki account default base image when omitted
       workspace_id: ws_...             # optional; auto-selected if the account has exactly one
       cpu_cores: 2                     # optional per-sandbox vCPUs
@@ -23,7 +23,7 @@ Configuration example (``config.yaml``)::
       idle_timeout: 600                # warm microVM idle seconds before terminate; 0 disables
       max_duration: 14400              # Tenki sandbox lifetime in seconds; 0 uses the account default
       sticky: false                    # pin the microVM to its host (only matters with pause/resume)
-      home_dir: /home/tenki            # writable dir backing /mnt/user-data
+      # home_dir: /custom  # optional; defaults to the guest home on v1 and v2
       environment:                     # injected into every command (and as create-time env)
         PYTHONUNBUFFERED: "1"
 

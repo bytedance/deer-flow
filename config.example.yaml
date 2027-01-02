@@ -2148,8 +2148,8 @@ sandbox:
 # or add `tenki` to UV_EXTRAS (.env or Docker build arg; list every extra you need).
 # sandbox:
 #   use: deerflow.community.tenki:TenkiSandboxProvider
-#   # api_key: $TENKI_API_KEY        # falls back to TENKI_API_KEY / TENKI_AUTH_TOKEN env var
-#   # base_url: https://tenki.cloud  # optional; SDK default when omitted
+#   # api_key: $LUXOR_API_KEY  # optional; omit to use SDK environment variables
+#   # base_url: https://api.luxor.ai  # SDK default
 #   # image: my-base-image           # optional; Tenki account default base image when omitted
 #   # workspace_id: ws_...           # optional; auto-selected if the account has exactly one
 #   # Migration: sandbox.project_id is gone — Tenki 1.x removed projects, so scope
@@ -2161,7 +2161,7 @@ sandbox:
 #   # idle_timeout: 600              # warm microVM idle seconds before terminate; 0 disables
 #   # max_duration: 14400            # Tenki sandbox lifetime in seconds; 0 uses the account default
 #   # sticky: false                  # pin the microVM to its host (only matters with pause/resume)
-#   # home_dir: /home/tenki          # writable dir backing /mnt/user-data
+#   # home_dir: /custom  # optional; defaults to the guest home on v1 and v2
 #   # environment:                   # injected into every command (and as create-time env)
 #   #   PYTHONUNBUFFERED: "1"
 

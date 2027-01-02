@@ -943,6 +943,26 @@ def test_create_survives_bootstrap_failure(monkeypatch, caplog):
     provider.shutdown()
 
 
+@pytest.mark.parametrize(
+    ("image_id", "override", "home"),
+    [("sandbox", None, "/home/tenki"), ("sandbox-v2", None, "/home/sandbox"), ("sandbox-v2", "/custom", "/custom")],
+)
+def test_bootstrap_uses_the_same_home_as_file_operations(monkeypatch, image_id, override, home):
+    remote = _FakeSandbox()
+    remote.base_image_id = image_id
+    provider = _install(monkeypatch, client=_FakeClient(sandbox_factory=lambda: remote), config_attrs={"home_dir": override})
+    try:
+        box = provider.get(provider.acquire("thread-1", user_id="u1"))
+        assert box.artifact_root == home
+        box.write_file("/mnt/user-data/workspace/probe.txt", "ok")
+        assert remote.files[f"{home}/workspace/probe.txt"] == b"ok"
+        script = remote.exec_calls[0]["argv"][2]
+        assert f"mkdir -p {home}/workspace" in script
+        assert f"ln -sfn {home} /mnt/user-data" in script
+    finally:
+        provider.shutdown()
+
+
 def test_bootstrap_is_non_interactive_and_time_bounded(monkeypatch):
     # The bootstrap runs under the per-scope acquire lock, so it must not hang:
     # `sudo -n` fails fast instead of blocking on a password prompt, and the exec
