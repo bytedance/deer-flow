@@ -73,11 +73,12 @@ This returns:
 - Row count per sheet/file
 - Sample data (first 5 rows)
 
-CSV columns that look like integers in the initial sample are checked for
-fractions in later rows. If fractions appear, the column stays as text when
-large integers and fractions together need more than DuckDB's 38 decimal
-digits or the chosen numeric type cannot read every value (for example,
-`0xff` mixed with `1.25`). Check the reported type before aggregating the column.
+CSV columns that look like integers in the initial sample are checked across
+all rows. Values outside `BIGINT` become `HUGEINT` when every value fits; later
+fractions use `DOUBLE` or `DECIMAL`, and the column stays as text when the
+chosen numeric type cannot read every value (for example, `0xff` mixed with
+`1.25` or an integer wider than `HUGEINT`). Check the reported type before
+aggregating the column.
 
 ### Step 3: Read the User's Data Documentation
 
