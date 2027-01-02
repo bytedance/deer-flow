@@ -187,31 +187,33 @@ async def _dataset_rows(
     filters: dict[str, str] | None = None,
     columns: list[str] | None = None,
     limit: int = 50,
-) -> str:
+) -> tuple[str, dict | None]:
     settings = await asyncio.to_thread(_load_settings)
     if isinstance(settings, str):
-        return settings
+        return settings, None
     if dataset not in settings.datasets:
         available = ", ".join(sorted(settings.datasets))
-        return f"Error: Unknown dataset '{dataset}'. Available datasets: {available}"
+        return f"Error: Unknown dataset '{dataset}'. Available datasets: {available}", None
     if filters and len(filters) > _MAX_FILTERS:
-        return f"Error: At most {_MAX_FILTERS} filters are supported"
+        return f"Error: At most {_MAX_FILTERS} filters are supported", None
 
     serve_url = str(settings.datasets[dataset])
     try:
         args = _RowsArgs(dataset=dataset, filters=filters, columns=columns, limit=limit)
         result = await _read_rows(settings, args)
     except (ValidationError, ValueError, TypeError, AttributeError) as exc:
-        return redact_secret(f"Error: {exc}", serve_url)
+        return redact_secret(f"Error: {exc}", serve_url), None
     except httpx.HTTPStatusError as exc:
-        return redact_secret(f"Error: Jsonify returned HTTP {exc.response.status_code}", serve_url)
+        status = exc.response.status_code
+        return redact_secret(f"Error: Jsonify returned HTTP {status}", serve_url), {"deerflow_http_response": {"status_code": status}}
     except httpx.HTTPError as exc:
-        return f"Error: Could not reach Jsonify: {type(exc).__name__}"
-    return json.dumps(result, ensure_ascii=False)
+        return f"Error: Could not reach Jsonify: {type(exc).__name__}", None
+    return json.dumps(result, ensure_ascii=False), None
 
 
 dataset_rows_tool = StructuredTool.from_function(
     coroutine=_dataset_rows,
+    response_format="content_and_artifact",
     name=_TOOL_NAME,
     description=(
         "Read rows from a maintained Jsonify dataset. Rows are the latest published output of a scheduled, "

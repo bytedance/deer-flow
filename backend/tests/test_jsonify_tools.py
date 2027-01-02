@@ -2,10 +2,15 @@
 
 import ipaddress
 import json
+from functools import partial
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from langchain_core.messages import ToolCall, ToolMessage
+
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message
 
 SERVE_URL = "https://factory.jsonify.com/api/serve/abc123"
 PAGE_ONE = {
@@ -141,20 +146,32 @@ async def test_private_address_blocked_before_request():
     client_cls.assert_not_called()
 
 
+async def _invoke_rows(respond) -> ToolMessage:
+    from deerflow.community.jsonify import tools
+
+    client = partial(httpx.AsyncClient, transport=httpx.MockTransport(respond))
+    call = ToolCall(type="tool_call", name="jsonify_dataset_rows", id="rows-1", args={"dataset": "pricing"})
+    with (
+        patch.object(tools, "get_app_config", return_value=_config({"datasets": {"pricing": SERVE_URL}})),
+        patch.object(tools, "httpx", SimpleNamespace(**(vars(httpx) | {"AsyncClient": client}))),
+    ):
+        direct = await tools.dataset_rows_tool.ainvoke(call["args"])
+        message = await tools.dataset_rows_tool.ainvoke(call)
+    assert isinstance(message, ToolMessage)
+    assert message.content == direct
+    return normalize_tool_message(message)
+
+
 @pytest.mark.anyio
 @pytest.mark.usefixtures("public_dns")
-async def test_http_error_is_redacted():
-    from deerflow.community.jsonify.tools import dataset_rows_tool
+@pytest.mark.parametrize(("status", "category"), [(401, "auth"), (404, "not_found"), (429, "rate_limited"), (503, "transient")])
+async def test_http_error_is_redacted_and_classified(status, category):
+    message = await _invoke_rows(lambda _: httpx.Response(status, text="private body", headers={"X-Debug": "private header"}))
 
-    client = _client_with([_response({"error": "nope"}, status=404)])
-    with (
-        patch("deerflow.community.jsonify.tools.get_app_config", return_value=_config({"datasets": {"pricing": SERVE_URL}})),
-        patch("deerflow.community.jsonify.tools.httpx.AsyncClient", return_value=client),
-    ):
-        result = await dataset_rows_tool.ainvoke({"dataset": "pricing"})
-
-    assert result == "Error: Jsonify returned HTTP 404"
-    assert SERVE_URL not in result
+    assert message.content == f"Error: Jsonify returned HTTP {status}"
+    meta = message.additional_kwargs[TOOL_META_KEY]
+    assert (meta["status"], meta["error_type"]) == ("error", category)
+    assert message.artifact == {"deerflow_http_response": {"status_code": status}}
 
 
 @pytest.mark.anyio
@@ -176,16 +193,11 @@ async def test_truncated_flag_when_more_rows_match():
 @pytest.mark.anyio
 @pytest.mark.usefixtures("public_dns")
 async def test_complete_read_is_not_truncated():
-    from deerflow.community.jsonify.tools import dataset_rows_tool
+    message = await _invoke_rows(lambda _: httpx.Response(200, json=PAGE_TWO))
 
-    client = _client_with([_response(PAGE_TWO)])
-    with (
-        patch("deerflow.community.jsonify.tools.get_app_config", return_value=_config({"datasets": {"pricing": SERVE_URL}})),
-        patch("deerflow.community.jsonify.tools.httpx.AsyncClient", return_value=client),
-    ):
-        result = json.loads(await dataset_rows_tool.ainvoke({"dataset": "pricing"}))
-
-    assert result["truncated"] is False
+    assert json.loads(message.content)["truncated"] is False
+    assert message.artifact is None
+    assert message.additional_kwargs[TOOL_META_KEY]["status"] == "success"
 
 
 @pytest.mark.anyio
@@ -261,16 +273,11 @@ def test_invalid_config_warning_omits_serve_url(caplog):
 @pytest.mark.anyio
 @pytest.mark.usefixtures("public_dns")
 async def test_transport_error_omits_url():
-    from deerflow.community.jsonify.tools import dataset_rows_tool
+    def respond(request):
+        raise httpx.ConnectError(f"failed to connect to {SERVE_URL}", request=request)
 
-    client = MagicMock()
-    client.get = AsyncMock(side_effect=httpx.ConnectError(f"failed to connect to {SERVE_URL}"))
-    client.__aenter__ = AsyncMock(return_value=client)
-    client.__aexit__ = AsyncMock(return_value=None)
-    with (
-        patch("deerflow.community.jsonify.tools.get_app_config", return_value=_config({"datasets": {"pricing": SERVE_URL}})),
-        patch("deerflow.community.jsonify.tools.httpx.AsyncClient", return_value=client),
-    ):
-        result = await dataset_rows_tool.ainvoke({"dataset": "pricing"})
+    message = await _invoke_rows(respond)
 
-    assert result == "Error: Could not reach Jsonify: ConnectError"
+    assert message.content == "Error: Could not reach Jsonify: ConnectError"
+    assert message.artifact is None
+    assert message.additional_kwargs[TOOL_META_KEY]["error_type"] == "unknown"
