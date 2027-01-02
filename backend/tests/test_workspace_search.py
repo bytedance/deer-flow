@@ -10,6 +10,7 @@ from langgraph.store.memory import InMemoryStore
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from support.scaling import LINEAR_LIMIT, growth
 
+from deerflow.persistence.thread_meta import THREAD_PINNED_METADATA_KEY
 from deerflow.persistence.thread_meta.memory import MemoryThreadMetaStore
 from deerflow.persistence.thread_meta.model import ThreadMetaRow
 from deerflow.persistence.thread_meta.sql import ThreadMetaRepository
@@ -27,6 +28,23 @@ async def threads(request, tmp_path):
         await connection.run_sync(ThreadMetaRow.metadata.create_all)
     yield ThreadMetaRepository(async_sessionmaker(engine, expire_on_commit=False))
     await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_busy_search_includes_running_before_pagination(threads):
+    for thread_id, status, pinned in [("a", "busy", False), ("b", "running", True), ("c", "idle", True)]:
+        await threads.create(thread_id, user_id="alice", metadata={THREAD_PINNED_METADATA_KEY: pinned})
+        await threads.update_status(thread_id, status, user_id="alice")
+    await threads.create("foreign", user_id="bob")
+    await threads.update_status("foreign", "running", user_id="bob")
+
+    first = await threads.search(status="busy", user_id="alice", limit=1)
+    second = await threads.search(status="busy", user_id="alice", limit=1, offset=1)
+    assert [(r["thread_id"], r["status"]) for r in first] == [("b", "running")]
+    assert [(r["thread_id"], r["status"]) for r in second] == [("a", "busy")]
+    assert await threads.search(status="busy", user_id="alice", offset=2) == []
+    assert await threads.search(status="running", user_id="alice") == first
+    assert [r["thread_id"] for r in await threads.search(status="idle", user_id="alice")] == ["c"]
 
 
 @pytest.mark.anyio

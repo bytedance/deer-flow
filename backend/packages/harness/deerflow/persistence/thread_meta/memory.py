@@ -13,7 +13,7 @@ from typing import Any
 from langgraph.store.base import BaseStore
 
 from deerflow.persistence.json_compat import json_value_matches
-from deerflow.persistence.thread_meta.base import PROJECT_FILTER_UNSET, THREAD_ARCHIVED_METADATA_KEY, THREAD_PINNED_METADATA_KEY, ThreadMetaStore, ThreadOwnershipConflictError, _ProjectFilterUnset
+from deerflow.persistence.thread_meta.base import BUSY_THREAD_STATUSES, PROJECT_FILTER_UNSET, THREAD_ARCHIVED_METADATA_KEY, THREAD_PINNED_METADATA_KEY, ThreadMetaStore, ThreadOwnershipConflictError, _ProjectFilterUnset
 from deerflow.runtime.keyed_lock import AsyncKeyedLockTable
 from deerflow.runtime.run_origin import is_coordination_worker_thread
 from deerflow.runtime.user_context import AUTO, _AutoSentinel, resolve_user_id
@@ -126,29 +126,29 @@ class MemoryThreadMetaStore(ThreadMetaStore):
         if not isinstance(project_id, _ProjectFilterUnset) and project_id is not None:
             # Memory mode has no projects backend: no thread can be a member.
             return []
-        filter_dict: dict[str, Any] = {}
-        if status:
-            filter_dict["status"] = status
-        if resolved_user_id is not None:
-            filter_dict["user_id"] = resolved_user_id
+        statuses = BUSY_THREAD_STATUSES if status == "busy" else (status,)
+        items = {}
+        for exact_status in statuses:
+            filter_dict: dict[str, Any] = {}
+            if exact_status:
+                filter_dict["status"] = exact_status
+            if resolved_user_id is not None:
+                filter_dict["user_id"] = resolved_user_id
 
-        items = []
-        search_offset = 0
-        while True:
-            page = await self._store.asearch(
-                THREADS_NS,
-                filter=filter_dict or None,
-                limit=SEARCH_PAGE_SIZE,
-                offset=search_offset,
-            )
-            if not page:
-                break
-            items.extend(page)
-            if len(page) < SEARCH_PAGE_SIZE:
-                break
-            search_offset += len(page)
+            search_offset = 0
+            while True:
+                page = await self._store.asearch(
+                    THREADS_NS,
+                    filter=filter_dict or None,
+                    limit=SEARCH_PAGE_SIZE,
+                    offset=search_offset,
+                )
+                items.update((item.key, item) for item in page)
+                if len(page) < SEARCH_PAGE_SIZE:
+                    break
+                search_offset += len(page)
 
-        records = [self._item_to_dict(item) for item in items]
+        records = [self._item_to_dict(item) for item in items.values()]
         if exclude_managed_workers:
             records = [record for record in records if not is_coordination_worker_thread(record["thread_id"], record.get("metadata"))]
         if metadata:
