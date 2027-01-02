@@ -1,8 +1,10 @@
 import asyncio
 import logging
+from functools import partial
 
 from langchain.tools import tool
 
+from deerflow.community.search_filters import domain_list, matches_domain_scope
 from deerflow.community.url_safety import validate_hosted_fetch_url
 from deerflow.config import get_app_config
 from deerflow.utils.readability import ReadabilityExtractor
@@ -49,7 +51,11 @@ def _coerce_seconds(value: object, option: str) -> int:
     return seconds
 
 
-def _get_infoquest_client() -> InfoQuestClient:
+class _DomainFilterError(ValueError):
+    """Only expose diagnostics from the shared domain validator."""
+
+
+def _get_infoquest_client(*, for_web_search: bool = False) -> InfoQuestClient:
     """Build the client from one config read.
 
     Config resolution stats and hashes the config files, so the async tools
@@ -60,6 +66,16 @@ def _get_infoquest_client() -> InfoQuestClient:
     search_time_range = _NO_TIME_FILTER
     if search_config is not None and "search_time_range" in search_config.model_extra:
         search_time_range = _coerce_seconds(search_config.model_extra.get("search_time_range"), "search_time_range")
+
+    search_url_filter = None
+    if for_web_search and search_config is not None:
+        try:
+            include = domain_list(search_config.model_extra, "include_domains")
+            exclude = domain_list(search_config.model_extra, "exclude_domains")
+        except ValueError as exc:
+            raise _DomainFilterError(str(exc)) from exc
+        if include or exclude:
+            search_url_filter = partial(matches_domain_scope, include=include, exclude=exclude)
 
     fetch_config = app_config.get_tool_config("web_fetch")
     fetch_time = _NO_TIME_FILTER
@@ -82,6 +98,7 @@ def _get_infoquest_client() -> InfoQuestClient:
 
     return InfoQuestClient(
         search_time_range=search_time_range,
+        search_url_filter=search_url_filter,
         fetch_timeout=fetch_timeout,
         fetch_navigation_timeout=navigation_timeout,
         fetch_time=fetch_time,
@@ -109,7 +126,11 @@ async def web_search_tool(query: str) -> tuple[str, dict[str, dict[str, int]] | 
         Search results or error text, with an optional HTTP status artifact.
     """
 
-    client = await asyncio.to_thread(_get_infoquest_client)
+    try:
+        client = await asyncio.to_thread(_get_infoquest_client, for_web_search=True)
+    except _DomainFilterError as exc:
+        logger.error("Invalid InfoQuest domain filters: %s", exc)
+        return f"Error: {exc}", None
     result = await client.web_search(query)
     if isinstance(result, InfoQuestHTTPFailure):
         return str(result), _http_status_artifact(result)
