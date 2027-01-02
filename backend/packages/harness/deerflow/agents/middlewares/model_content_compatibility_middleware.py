@@ -48,15 +48,18 @@ rewriting the *request view* at the model boundary:
   becomes a text note in the tool message. Only a model known to accept images
   gets the move: with an unknown capability the images stay in the tool
   message, because a text-only model rejects an image in a user message.
-- for non-Responses API models, OpenAI Responses ``input_image`` blocks carry
-  the same image URL scheme, hostname, and base64 payload validation as
-  standard ``image`` blocks and are rewritten to ``image_url`` blocks on user
-  messages (and tool messages for non-Chat-Completions providers), or to a
-  text note when stored only as a provider file ID or placed on an assistant
-  message (which Chat Completions and Anthropic reject for image inputs). For
-  native Gemini (``ChatGoogleGenerativeAI``), remote http(s) ``input_image``
-  URLs also downgrade to the resource placeholder so the adapter never runs a
-  synchronous ``requests.get`` on the event loop.
+- for OpenAI Responses requests, ``input_image`` blocks require a valid
+  fetchable ``image_url`` or non-blank ``file_id`` (stripping unusable
+  null/blank/invalid sibling source fields and downgrading sourceless blocks to
+  the resource placeholder). For non-Responses API models, ``input_image``
+  blocks carry the same image URL scheme, hostname, and base64 payload
+  validation as standard ``image`` blocks and are rewritten to ``image_url``
+  blocks on user messages (and tool messages for non-Chat-Completions
+  providers), or to a text note when stored only as a provider file ID or
+  placed on an assistant message (which Chat Completions and Anthropic reject
+  for image inputs). For native Gemini (``ChatGoogleGenerativeAI``), remote
+  http(s) ``input_image`` URLs also downgrade to the resource placeholder so
+  the adapter never runs a synchronous ``requests.get`` on the event loop.
 - OpenAI Responses ``input_file`` blocks keep valid http(s) ``file_url``,
   non-empty ``file_id``, and valid base64 ``file_data`` payloads on Responses
   API requests (dropping explicit ``None`` source keys and downgrading
@@ -369,28 +372,44 @@ def _sanitize_block(
         if supports_vision is False:
             return {"type": "text", "text": "[Image omitted: the selected model does not support image inputs]"}
         if block_type == "input_image":
-            image_url = block.get("image_url")
-            if isinstance(image_url, str) and image_url and not _is_fetchable_image_url(image_url):
-                return {"type": "text", "text": resource_placeholder_text(mime_type=_neutralize(_str_or_none(block.get("mime_type"))), url=_neutralize(model_visible_location(image_url)))}
-            if not responses_api:
-                if chat_completions and message_role == "tool":
-                    # Handled by ``_move_tool_images_to_user_message`` when
-                    # ``supports_vision is True``; left untouched for unknown
-                    # capability so text-only DeepSeek threads do not break.
-                    return block
-                if message_role == "assistant":
-                    return {"type": "text", "text": _UNSENDABLE_ASSISTANT_IMAGE_TEXT}
-                if isinstance(model, ChatGoogleGenerativeAI) and isinstance(image_url, str) and _is_http_url(image_url):
-                    # ``langchain_google_genai`` resolves remote ``image_url``
-                    # values with synchronous ``requests.get`` (no timeout) on
-                    # the calling thread, including inside ``_agenerate``.
-                    # Downgrade remote ``input_image`` URLs to a text reference
-                    # so historical snapshot images cannot block the event loop.
-                    return {"type": "text", "text": resource_placeholder_text(mime_type=_neutralize(_str_or_none(block.get("mime_type"))), url=_neutralize(model_visible_location(image_url)))}
-                image = _chat_completions_image(block)
-                if image is None:
-                    return {"type": "text", "text": _UNSENDABLE_IMAGE_TEXT}
-                return image
+            mime_type = _str_or_none(block.get("mime_type"))
+            raw_image_url = _str_or_none(block.get("image_url"))
+            non_blank_image_url = raw_image_url if raw_image_url and raw_image_url.strip() else None
+            raw_file_id = _str_or_none(block.get("file_id"))
+            file_id = raw_file_id.strip() if raw_file_id and raw_file_id.strip() else None
+            valid_image_url = bool(non_blank_image_url and _is_fetchable_image_url(non_blank_image_url))
+            if not valid_image_url and not file_id:
+                return {"type": "text", "text": resource_placeholder_text(mime_type=_neutralize(mime_type), url=_neutralize(model_visible_location(non_blank_image_url)))}
+            if responses_api:
+                drop_keys: set[str] = set()
+                if "image_url" in block and not valid_image_url:
+                    drop_keys.add("image_url")
+                if "file_id" in block and not file_id:
+                    drop_keys.add("file_id")
+                updates = {"file_id": file_id} if file_id and raw_file_id != file_id else {}
+                if drop_keys or updates:
+                    return {**{key: value for key, value in block.items() if key not in drop_keys}, **updates}
+                return block
+            if chat_completions and message_role == "tool":
+                # Handled by ``_move_tool_images_to_user_message`` when
+                # ``supports_vision is True``; left untouched for unknown
+                # capability so text-only DeepSeek threads do not break.
+                return block
+            if message_role == "assistant":
+                return {"type": "text", "text": _UNSENDABLE_ASSISTANT_IMAGE_TEXT}
+            if isinstance(model, ChatGoogleGenerativeAI) and valid_image_url and non_blank_image_url is not None and _is_http_url(non_blank_image_url):
+                # ``langchain_google_genai`` resolves remote ``image_url``
+                # values with synchronous ``requests.get`` (no timeout) on
+                # the calling thread, including inside ``_agenerate``.
+                # Downgrade remote ``input_image`` URLs to a text reference
+                # so historical snapshot images cannot block the event loop.
+                return {"type": "text", "text": resource_placeholder_text(mime_type=_neutralize(mime_type), url=_neutralize(model_visible_location(non_blank_image_url)))}
+            if not valid_image_url:
+                return {"type": "text", "text": _UNSENDABLE_IMAGE_TEXT}
+            image = _chat_completions_image(block)
+            if image is None:
+                return {"type": "text", "text": _UNSENDABLE_IMAGE_TEXT}
+            return image
     if block_type == "input_file":
         raw_filename = _str_or_none(block.get("filename"))
         trimmed_filename = raw_filename.strip() if raw_filename else ""
@@ -589,7 +608,7 @@ def _chat_completions_image(block: dict) -> dict | None:
     block_type = block.get("type")
     if block_type == "input_image":
         image_url = block.get("image_url")
-        if not (isinstance(image_url, str) and image_url):
+        if not (isinstance(image_url, str) and image_url and _is_fetchable_image_url(image_url)):
             return None
         if image_url.lower().startswith(("http://", "https://")):
             scheme, rest = image_url.split("://", 1)

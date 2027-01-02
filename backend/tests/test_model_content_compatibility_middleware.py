@@ -1983,6 +1983,103 @@ def test_responses_child_downgrades_incomplete_and_truncated_snapshot_input_file
     assert snapshot_message.content == original_content
 
 
+def test_responses_child_downgrades_incomplete_and_malformed_snapshot_input_images(openai_transport):
+    """Sourceless, blank-file-id, and non-string-URL ``input_image`` blocks
+    downgrade to placeholders on ``/v1/responses``, while blocks with a usable
+    source strip invalid sibling fields and preserve surrounding text and the
+    stored snapshot message."""
+    import httpx
+    from langchain.agents import create_agent
+    from langchain_openai import ChatOpenAI
+
+    from deerflow.subagents.context_snapshot import ParentContextSnapshot
+
+    parent_state = {
+        "messages": [
+            HumanMessage(
+                content=[
+                    {"type": "input_text", "text": "Before images"},
+                    {"type": "input_image", "detail": "high"},
+                    {"type": "input_image", "image_url": None, "file_id": "   "},
+                    {"type": "input_image", "image_url": {"url": "https://example.com/nested.png"}},
+                    {"type": "input_image", "image_url": None, "file_id": " file-img-1 ", "detail": "low"},
+                    {"type": "input_image", "image_url": "https://example.com/valid.png", "file_id": "   "},
+                    {"type": "input_text", "text": "After images"},
+                ]
+            )
+        ]
+    }
+    snapshot_message = ParentContextSnapshot.from_state(parent_state).to_message()
+    original_content = list(snapshot_message.content)
+    transport, payloads = openai_transport
+
+    with httpx.Client(transport=transport) as client:
+        model = ChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", http_client=client, max_retries=0, use_responses_api=True)
+        graph = create_agent(model, middleware=[ModelContentCompatibilityMiddleware(supports_vision=True)])
+        result = graph.invoke({"messages": [snapshot_message, HumanMessage(content="Review")]})
+
+    assert result["messages"][-1].text == "Responses answer"
+    content = payloads["/v1/responses"]["input"][0]["content"]
+    assert {"type": "input_image", "file_id": "file-img-1", "detail": "low"} in content
+    assert {"type": "input_image", "image_url": "https://example.com/valid.png"} in content
+    images = [part for part in content if part.get("type") == "input_image"]
+    assert len(images) == 2
+    texts = [part.get("text", "") for part in content if part.get("type") == "input_text"]
+    assert "Before images" in texts
+    assert "After images" in texts
+    assert texts.count("[Resource (unknown type)]") == 3
+    assert snapshot_message.content == original_content
+
+
+@pytest.mark.parametrize(
+    ("block", "expected_cc", "expected_responses"),
+    [
+        pytest.param(
+            {"type": "input_image", "detail": "high"},
+            {"type": "text", "text": "[Resource (unknown type)]"},
+            {"type": "text", "text": "[Resource (unknown type)]"},
+            id="sourceless",
+        ),
+        pytest.param(
+            {"type": "input_image", "image_url": None, "file_id": "   "},
+            {"type": "text", "text": "[Resource (unknown type)]"},
+            {"type": "text", "text": "[Resource (unknown type)]"},
+            id="null-url-blank-file-id",
+        ),
+        pytest.param(
+            {"type": "input_image", "image_url": {"url": "https://example.com/nested.png"}},
+            {"type": "text", "text": "[Resource (unknown type)]"},
+            {"type": "text", "text": "[Resource (unknown type)]"},
+            id="object-image-url",
+        ),
+        pytest.param(
+            {"type": "input_image", "image_url": "ui://bad", "file_id": " file-img-1 "},
+            _UNSENDABLE_IMAGE_NOTE,
+            {"type": "input_image", "file_id": "file-img-1"},
+            id="bad-url-with-valid-file-id",
+        ),
+        pytest.param(
+            {"type": "input_image", "image_url": "https://example.com/valid.png", "file_id": None},
+            {"type": "image_url", "image_url": {"url": "https://example.com/valid.png"}},
+            {"type": "input_image", "image_url": "https://example.com/valid.png"},
+            id="valid-url-with-null-file-id",
+        ),
+    ],
+)
+def test_input_image_source_validation_for_chat_completions_and_responses(block, expected_cc, expected_responses):
+    human = HumanMessage(content=[block], name="parent_context_snapshot")
+    middleware = ModelContentCompatibilityMiddleware(supports_vision=True)
+
+    cc_prepared = _run_sync(middleware, _model_request([human], model=_chat_model("chat-completions")))
+    assert cc_prepared.messages[0].content == [expected_cc]
+    assert _run_sync(middleware, cc_prepared) is cc_prepared
+
+    resp_prepared = _run_sync(middleware, _model_request([human], model=_chat_model("responses")))
+    assert resp_prepared.messages[0].content == [expected_responses]
+    assert _run_sync(middleware, resp_prepared) is resp_prepared
+    assert human.content == [block]
+
+
 def test_text_only_child_snapshot_preserves_escaped_image_caption_without_image_bytes(openai_transport):
     """A text-only child receiving a captioned image in a parent snapshot omits
     the image bytes while keeping the neutralized caption text."""
