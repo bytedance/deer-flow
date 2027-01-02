@@ -2404,7 +2404,7 @@ Use the standard Gateway thread/run endpoints (`POST /api/threads`, `POST /api/t
 
 ## Rate Limiting
 
-No rate limiting is implemented by default. For production deployments, configure rate limiting in Nginx. `limit_req_zone` is valid only in the `http {}` block, `limit_req_status 429;` goes in the shared `server {}` block so every limited location inherits 429 (nginx's default status is 503), and `limit_req` goes in each `location {}` that proxies `/api/` and should share the limit. On the bundled shared listener, which also serves the frontend under `location /`, keep `limit_req` inside the API locations: put directly in `server {}`, it would also limit the frontend's static chunks and let them consume the API burst allowance. Put `limit_req` in `server {}` only when the listener serves API requests alone.
+No rate limiting is implemented by default. For production deployments, configure rate limiting in Nginx. `limit_req_zone` is valid only in the `http {}` block, `limit_req_status 429;` goes in the shared `server {}` block so every limited location inherits 429 (nginx's default status is 503), and `limit_req` goes in each `location {}` that proxies `/api/` and should share the limit. On the bundled shared listener, which also serves the frontend under `location /`, keep `limit_req` inside the API locations: put directly in `server {}`, it would also limit the frontend's static chunks and let them consume the API burst allowance. Put `limit_req` in `server {}` only when the listener serves API requests alone. The example's `/api/langgraph/` location also keeps the bundled configs' `rewrite ^/api/langgraph/(.*) /api/$1 break;` before `proxy_pass`: Gateway registers the native `/api/*` routes, so without that rewrite `POST /api/langgraph/runs/stream` would reach Gateway unchanged and return 404 instead of being served as `POST /api/runs/stream`, breaking the streaming examples later in this document.
 
 ```nginx
 # http {}
@@ -2422,6 +2422,11 @@ server {
     # that should share the limit needs its own limit_req line.
     location /api/langgraph/ {
         limit_req zone=api burst=60 nodelay;
+        # Gateway registers the native /api/* routes, not /api/langgraph/*:
+        # the bundled configs rewrite this prefix so POST /api/langgraph/runs/stream
+        # reaches Gateway as POST /api/runs/stream. Keep this rewrite before
+        # proxy_pass when copying the location.
+        rewrite ^/api/langgraph/(.*) /api/$1 break;
         proxy_pass http://gateway;
     }
 
@@ -2447,7 +2452,7 @@ The example uses the upstream name of the bundled local config (`docker/nginx/ng
 
 These values are sized for the web UI: opening a workspace sends a burst of parallel `/api/*` requests, and a tighter limit such as `rate=10r/s` with `burst=20` rejects part of that first load (nginx's default status `503`, or `429` with `limit_req_status 429`), so the UI renders only partially until a reload. An API-only deployment can use lower values; tune both to the expected burst.
 
-The bundled configs also define separate API locations with longer prefixes or regexes, such as `/api/langgraph/`, `/api/models` and `~ ^/api/threads`, that match before `location /api/`. Add the same `limit_req` line to every API location that should share the limit. Keep `limit_req_status 429;` in the shared `server {}` block: placed only inside `location /api/`, it would not apply to those sibling locations, which would keep answering throttled requests with nginx's default 503.
+The bundled configs also define separate API locations with longer prefixes or regexes, such as `/api/langgraph/`, `/api/models` and `~ ^/api/threads`, that match before `location /api/`. Add the same `limit_req` line to every API location that should share the limit. When adding it to an existing location, keep that location's other directives: in particular, keep the LangGraph `rewrite` before `proxy_pass` in `location /api/langgraph/`, or `POST /api/langgraph/runs/stream` will not reach the Gateway's `/api/runs/stream` route. Keep `limit_req_status 429;` in the shared `server {}` block: placed only inside `location /api/`, it would not apply to those sibling locations, which would keep answering throttled requests with nginx's default 503.
 
 ---
 

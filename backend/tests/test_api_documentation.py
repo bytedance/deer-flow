@@ -13,9 +13,13 @@ and align it with the bundled nginx configs: the zone at ``http`` scope, an
 active ``limit_req`` in every shown API location and none shared from
 ``server {}`` (the bundled listener also serves the frontend under
 ``location /``, whose chunks would otherwise consume the API burst),
-``limit_req_status 429`` inherited by all of the API locations, and
+``limit_req_status 429`` inherited by all of the API locations,
 ``proxy_pass`` pointing at the same gateway upstream the bundled
-``location /api/`` uses.
+``location /api/`` uses, and the bundled ``location /api/langgraph/``
+rewrite that maps ``/api/langgraph/*`` to the Gateway's native ``/api/*``
+routes before ``proxy_pass``. Without that rewrite ``POST
+/api/langgraph/runs/stream`` reaches Gateway unchanged and 404s, so the
+streaming examples later in the document would stop working.
 """
 
 from __future__ import annotations
@@ -29,6 +33,8 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 API_DOC = REPO_ROOT / "backend" / "docs" / "API.md"
 LOCAL_NGINX_CONF = REPO_ROOT / "docker" / "nginx" / "nginx.local.conf"
+DOCKER_NGINX_CONF = REPO_ROOT / "docker" / "nginx" / "nginx.conf"
+HELM_NGINX_CONFIGMAP = REPO_ROOT / "deploy" / "helm" / "deer-flow" / "templates" / "configmap-nginx.yaml"
 
 # Smallest documented values verified against the web UI first load: a
 # workspace's start-up issues a burst of parallel /api/* requests, and the old
@@ -48,6 +54,13 @@ EXPECTED_RATE_LIMITED_LOCATIONS = (
 
 # nginx answers throttled requests with 503 unless limit_req_status says otherwise.
 LIMITED_REQUEST_STATUS = "429"
+
+# The bundled configs rewrite the public LangGraph prefix to Gateway's native
+# /api/* routes inside this location; Gateway registers /api/runs/stream, not
+# /api/langgraph/runs/stream.
+LANGGRAPH_LOCATION = "/api/langgraph/"
+LANGGRAPH_STREAM_PATH = "/api/langgraph/runs/stream"
+GATEWAY_RUNS_STREAM_PATH = "/api/runs/stream"
 
 
 @dataclass
@@ -318,6 +331,129 @@ def _check_proxy_targets(snippet: str) -> None:
         assert host == gateway, f"location {selector!r} proxies to {host!r}, but the bundled /api/ location proxies to the gateway upstream {gateway!r}"
 
 
+def _helm_nginx_conf_text() -> str:
+    """The ``nginx.conf`` scalar inside the Helm ConfigMap template.
+
+    The template carries Helm expressions only in its YAML header; the config
+    itself is a plain ``nginx.conf: |`` block indented by four spaces.
+    """
+    lines = HELM_NGINX_CONFIGMAP.read_text(encoding="utf-8").splitlines()
+    start = next((index for index, line in enumerate(lines) if line.strip() == "nginx.conf: |"), None)
+    assert start is not None, "Helm nginx ConfigMap has no nginx.conf block"
+    body: list[str] = []
+    for line in lines[start + 1 :]:
+        if line.strip() and not line.startswith("    "):
+            break
+        body.append(line[4:] if line.startswith("    ") else line)
+    assert body, "Helm nginx ConfigMap nginx.conf block is empty"
+    return "\n".join(body)
+
+
+def _bundled_langgraph_rewrite() -> str:
+    """The ``rewrite`` arguments that all three bundled nginx configs use in ``location /api/langgraph/``."""
+    configs = {
+        str(LOCAL_NGINX_CONF.relative_to(REPO_ROOT)): LOCAL_NGINX_CONF.read_text(encoding="utf-8"),
+        str(DOCKER_NGINX_CONF.relative_to(REPO_ROOT)): DOCKER_NGINX_CONF.read_text(encoding="utf-8"),
+        str(HELM_NGINX_CONFIGMAP.relative_to(REPO_ROOT)): _helm_nginx_conf_text(),
+    }
+    found: dict[str, str] = {}
+    for name, text in configs.items():
+        block = _location_blocks(_parse_nginx(text)).get(LANGGRAPH_LOCATION)
+        assert block is not None, f"{name} has no location {LANGGRAPH_LOCATION}"
+        rewrites = _directives(block, "rewrite")
+        assert len(rewrites) == 1, f"{name} location {LANGGRAPH_LOCATION} must have exactly one active rewrite, found {[directive.args for directive in rewrites]}"
+        found[name] = rewrites[0].args
+    distinct = set(found.values())
+    assert len(distinct) == 1, f"the bundled nginx configs disagree on the LangGraph rewrite: {found}"
+    return next(iter(distinct))
+
+
+def _apply_rewrite(args: str, path: str) -> str:
+    """The URI nginx forwards after a ``rewrite`` directive of the bundled config's shape.
+
+    Supports the subset the bundled config uses: an optional ``^`` anchor, a
+    literal path prefix followed by ``(.*)``, and a replacement using ``$1``.
+    """
+    parts = args.split()
+    assert len(parts) in {2, 3}, f"rewrite is not <pattern> <replacement> [flag]: {args!r}"
+    pattern, replacement = parts[0], parts[1]
+    match = re.fullmatch(r"\^?([^\s()^]+?)\(\.\*\)", pattern)
+    assert match, f"unsupported rewrite pattern in the bundled config: {pattern!r}"
+    prefix = match.group(1)
+    assert path.startswith(prefix), f"rewrite {pattern!r} does not match the sample path {path!r}"
+    assert "$1" in replacement, f"rewrite replacement does not use the capture group: {replacement!r}"
+    return replacement.replace("$1", path[len(prefix) :])
+
+
+def _check_langgraph_rewrite_matches_bundled(snippet: str) -> None:
+    """The example's ``location /api/langgraph/`` must keep the bundled LangGraph rewrite.
+
+    Gateway registers the native ``/api/*`` routes (``runs.router`` has
+    ``/api/runs/stream``), so the public ``/api/langgraph/*`` prefix only works
+    through nginx's rewrite. The bundled configs all rewrite
+    ``^/api/langgraph/(.*)`` to ``/api/$1`` with ``break`` inside this
+    location; the example must carry that active directive (not merely mention
+    it in prose or a comment) and it must map the streaming path the later
+    examples send through nginx to the native Gateway route.
+    """
+    bundled_rewrite = _bundled_langgraph_rewrite()
+    root = _parse_nginx(snippet)
+    locations = _location_blocks(root)
+    block = locations.get(LANGGRAPH_LOCATION)
+    assert block is not None, f"the example no longer shows location {LANGGRAPH_LOCATION}"
+    stray = {selector: [directive.args for directive in _directives(other, "rewrite")] for selector, other in locations.items() if selector != LANGGRAPH_LOCATION and _directives(other, "rewrite")}
+    assert not stray, f"the bundled configs only rewrite inside location {LANGGRAPH_LOCATION}; move these rewrites there: {stray}"
+    rewrites = _directives(block, "rewrite")
+    assert len(rewrites) == 1, f"location {LANGGRAPH_LOCATION} must keep exactly one active rewrite directive (the bundled LangGraph rewrite), found {[directive.args for directive in rewrites]}"
+    documented_rewrite = rewrites[0]
+    assert documented_rewrite.args == bundled_rewrite, f"location {LANGGRAPH_LOCATION} rewrites with {documented_rewrite.args!r}, but the bundled configs rewrite {bundled_rewrite!r}"
+    rewritten = _apply_rewrite(documented_rewrite.args, LANGGRAPH_STREAM_PATH)
+    assert rewritten == GATEWAY_RUNS_STREAM_PATH, f"rewrite {documented_rewrite.args!r} maps {LANGGRAPH_STREAM_PATH!r} to {rewritten!r}, expected {GATEWAY_RUNS_STREAM_PATH!r}"
+
+
+def _check_langgraph_rewrite_precedes_proxy_pass(snippet: str) -> None:
+    """The example must show the rewrite before ``proxy_pass``, as the bundled configs do.
+
+    nginx evaluates the rewrite module in the rewrite phase, before the
+    content phase that runs ``proxy_pass``, so both orders rewrite the
+    proxied URI at runtime; the bundled configs and the maintainer's request
+    place the rewrite directly above ``proxy_pass``, and copying a location
+    only works as documented if the rewrite stays with it.
+    """
+    root = _parse_nginx(snippet)
+    block = _location_blocks(root).get(LANGGRAPH_LOCATION)
+    assert block is not None, f"the example no longer shows location {LANGGRAPH_LOCATION}"
+    names = [directive.name for directive in block.directives]
+    assert "proxy_pass" in names, f"location {LANGGRAPH_LOCATION} has no active proxy_pass"
+    assert "rewrite" in names, f"location {LANGGRAPH_LOCATION} has no active rewrite directive"
+    assert names.index("rewrite") < names.index("proxy_pass"), f"location {LANGGRAPH_LOCATION} has proxy_pass before rewrite; show the bundled rewrite above proxy_pass"
+
+
+def _rate_limiting_prose() -> str:
+    """The Rate Limiting section with its fenced nginx example removed."""
+    text = API_DOC.read_text(encoding="utf-8")
+    section = re.search(r"^## Rate Limiting\s*$(.*?)^## ", text, re.MULTILINE | re.DOTALL)
+    assert section, "backend/docs/API.md has no Rate Limiting section"
+    return re.sub(r"```.*?```", "", section.group(1), flags=re.DOTALL)
+
+
+def test_rate_limit_example_keeps_the_bundled_langgraph_rewrite() -> None:
+    _check_langgraph_rewrite_matches_bundled(_rate_limiting_snippet())
+
+
+def test_rate_limit_example_shows_the_rewrite_before_proxy_pass() -> None:
+    _check_langgraph_rewrite_precedes_proxy_pass(_rate_limiting_snippet())
+
+
+def test_rate_limit_prose_explains_the_langgraph_rewrite() -> None:
+    """The prose, not just the snippet, must say why /api/langgraph/ keeps its rewrite."""
+    prose = _rate_limiting_prose()
+    bundled_rewrite = _bundled_langgraph_rewrite()
+    assert f"`rewrite {bundled_rewrite};`" in prose, "the Rate Limiting prose must name the LangGraph rewrite the /api/langgraph/ location keeps"
+    assert "`POST /api/langgraph/runs/stream`" in prose, "the Rate Limiting prose must name the public streaming path the rewrite serves"
+    assert f"`{GATEWAY_RUNS_STREAM_PATH}`" in prose, "the Rate Limiting prose must name the native Gateway route the rewrite targets"
+
+
 def test_rate_limit_example_is_sized_for_a_workspace_startup_burst() -> None:
     _check_sizing(_rate_limiting_snippet())
 
@@ -400,6 +536,64 @@ def _point_first_proxy_pass_at_frontend(snippet: str) -> str:
     mutated, count = re.subn(r"proxy_pass\s+http://[\w.-]+(?::\d+)?\s*;", "proxy_pass http://frontend;", snippet, count=1)
     assert count == 1, "no proxy_pass to redirect"
     return mutated
+
+
+def _remove_langgraph_rewrite(snippet: str) -> str:
+    """The reviewed bug: /api/langgraph/ without its rewrite (round-2 example)."""
+    mutated, count = re.subn(r"(?m)^[ \t]*rewrite\s+\^/api/langgraph/\(\.\*\)\s+\S+\s+\S+;\s*\n", "", snippet, count=1)
+    assert count == 1, "no active LangGraph rewrite to remove"
+    return mutated
+
+
+def _comment_out_langgraph_rewrite(snippet: str) -> str:
+    mutated, count = re.subn(r"(?m)^([ \t]*)(rewrite\s+\^/api/langgraph/[^\n]*)$", r"\1# \2", snippet, count=1)
+    assert count == 1, "no active LangGraph rewrite to comment out"
+    return mutated
+
+
+def _move_langgraph_rewrite_below_proxy_pass(snippet: str) -> str:
+    match = re.search(r"(?m)^([ \t]*)(rewrite\s+\^/api/langgraph/[^\n]*)\n([ \t]*)(proxy_pass [^\n]*)\n", snippet)
+    assert match, "no LangGraph rewrite directly above proxy_pass to swap"
+    return snippet[: match.start()] + f"{match.group(3)}{match.group(4)}\n{match.group(1)}{match.group(2)}\n" + snippet[match.end() :]
+
+
+def _rewrite_langgraph_to_plain_api(snippet: str) -> str:
+    """A rewrite that looks plausible but does not map the prefix to /api/$1."""
+    mutated, count = re.subn(r"rewrite\s+\^/api/langgraph/\(\.\*\)\s+\S+\s+break;", "rewrite ^/api/langgraph/(.*) /api/langgraph/$1 break;", snippet, count=1)
+    assert count == 1, "no LangGraph rewrite to alter"
+    return mutated
+
+
+def _rewrite_langgraph_without_break(snippet: str) -> str:
+    mutated, count = re.subn(r"rewrite\s+\^/api/langgraph/\(\.\*\)\s+(\S+)\s+break;", r"rewrite ^/api/langgraph/(.*) \1 last;", snippet, count=1)
+    assert count == 1, "no LangGraph rewrite to alter"
+    return mutated
+
+
+def _duplicate_rewrite_in_catchall(snippet: str) -> str:
+    """Keep the LangGraph rewrite but also paste a copy into the /api/ catch-all."""
+    match = re.search(r"(?m)^[ \t]*(rewrite\s+\^/api/langgraph/[^\n]*)\n", snippet)
+    assert match, "no active LangGraph rewrite to copy"
+    return snippet.replace("location /api/ {\n", f"location /api/ {{\n        {match.group(1)}\n", 1)
+
+
+_LANGGRAPH_MUTATIONS = [
+    pytest.param(_remove_langgraph_rewrite, _check_langgraph_rewrite_matches_bundled, r"must keep exactly one active rewrite directive", id="langgraph-rewrite-removed"),
+    pytest.param(_comment_out_langgraph_rewrite, _check_langgraph_rewrite_matches_bundled, r"must keep exactly one active rewrite directive", id="langgraph-rewrite-commented"),
+    pytest.param(_rewrite_langgraph_to_plain_api, _check_langgraph_rewrite_matches_bundled, r"but the bundled configs rewrite", id="langgraph-rewrite-wrong-target-1"),
+    pytest.param(_rewrite_langgraph_without_break, _check_langgraph_rewrite_matches_bundled, r"but the bundled configs rewrite", id="langgraph-rewrite-wrong-flag"),
+    pytest.param(_duplicate_rewrite_in_catchall, _check_langgraph_rewrite_matches_bundled, r"only rewrite inside location /api/langgraph/", id="langgraph-rewrite-copied-into-catchall"),
+    pytest.param(_move_langgraph_rewrite_below_proxy_pass, _check_langgraph_rewrite_precedes_proxy_pass, r"has proxy_pass before rewrite", id="langgraph-rewrite-after-proxy-pass"),
+    pytest.param(_remove_langgraph_rewrite, _check_langgraph_rewrite_precedes_proxy_pass, r"has no active rewrite directive", id="langgraph-rewrite-removed-before-proxy-check"),
+]
+
+
+@pytest.mark.parametrize(("mutate", "check", "expected_failure"), _LANGGRAPH_MUTATIONS)
+def test_langgraph_rewrite_checks_reject_mutated_examples(mutate, check, expected_failure: str) -> None:
+    snippet = _rate_limiting_snippet()
+    check(snippet)  # the real example satisfies the check
+    with pytest.raises(AssertionError, match=expected_failure):
+        check(mutate(snippet))
 
 
 _COMMENT_LIMIT_REQ_MUTATIONS = [
