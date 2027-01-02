@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import io
+import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -298,3 +301,149 @@ def test_validate_skill_accepts_compatibility_the_runtime_accepts(tmp_path: Path
     content = f"---\nname: demo-skill\ndescription: Handles compatibility.\ncompatibility: {compatibility}\n---\n\n# Demo\n"
 
     assert validator.validate_skill(_write_skill(tmp_path, content)) == (True, "Skill is valid!")
+
+
+def _write_bom_json(path: Path, value: object) -> Path:
+    path.write_bytes(b"\xef\xbb\xbf" + json.dumps(value).encode("utf-8"))
+    return path
+
+
+def _write_valid_skill(tmp_path: Path, *, skill_name: str) -> Path:
+    return _write_skill(
+        tmp_path,
+        f"---\nname: {skill_name}\ndescription: Handles BOM-prefixed JSON inputs.\n---\n\n# Demo\n",
+    )
+
+
+def test_run_eval_cli_accepts_bom_prefixed_eval_set(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.syspath_prepend(str(SKILL_CREATOR_ROOT))
+    run_eval = _load_script("run_eval")
+    skill_dir = _write_valid_skill(tmp_path, skill_name="eval-bom-skill")
+    eval_items = [{"query": "find a nearby cafe", "should_trigger": True}]
+    eval_set = _write_bom_json(tmp_path / "eval_set.json", eval_items)
+    captured: dict[str, object] = {}
+
+    def fake_run_eval(**kwargs):
+        captured.update(kwargs)
+        return {
+            "skill_name": kwargs["skill_name"],
+            "description": kwargs["description"],
+            "results": [],
+            "summary": {"total": 0, "passed": 0, "failed": 0},
+        }
+
+    monkeypatch.setattr(run_eval, "run_eval", fake_run_eval)
+    monkeypatch.setattr(sys, "argv", ["run_eval.py", "--eval-set", str(eval_set), "--skill-path", str(skill_dir)])
+
+    run_eval.main()
+
+    assert captured["eval_set"] == eval_items
+    assert json.loads(capsys.readouterr().out)["summary"]["total"] == 0
+
+
+def test_run_loop_cli_accepts_bom_prefixed_eval_set(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.syspath_prepend(str(SKILL_CREATOR_ROOT))
+    run_loop = _load_script("run_loop")
+    skill_dir = _write_valid_skill(tmp_path, skill_name="loop-bom-skill")
+    eval_items = [{"query": "find a nearby cafe", "should_trigger": True}]
+    eval_set = _write_bom_json(tmp_path / "eval_set.json", eval_items)
+    captured: dict[str, object] = {}
+
+    def fake_run_loop(**kwargs):
+        captured.update(kwargs)
+        return {
+            "exit_reason": "all_passed (iteration 1)",
+            "original_description": "Handles BOM-prefixed JSON inputs.",
+            "best_description": "Handles BOM-prefixed JSON inputs.",
+            "best_score": "0/0",
+            "iterations_run": 1,
+            "holdout": kwargs["holdout"],
+            "train_size": 0,
+            "test_size": 0,
+            "history": [],
+        }
+
+    monkeypatch.setattr(run_loop, "run_loop", fake_run_loop)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_loop.py",
+            "--eval-set",
+            str(eval_set),
+            "--skill-path",
+            str(skill_dir),
+            "--model",
+            "offline-test",
+            "--report",
+            "none",
+        ],
+    )
+
+    run_loop.main()
+
+    assert captured["eval_set"] == eval_items
+    assert json.loads(capsys.readouterr().out)["exit_reason"].startswith("all_passed")
+
+
+def test_improve_description_cli_accepts_bom_prefixed_inputs(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.syspath_prepend(str(SKILL_CREATOR_ROOT))
+    improve_description = _load_script("improve_description")
+    skill_dir = _write_valid_skill(tmp_path, skill_name="improve-bom-skill")
+    eval_results_payload = {
+        "description": "old description",
+        "summary": {"passed": 0, "failed": 0, "total": 0},
+        "results": [],
+    }
+    history_payload = [{"description": "earlier attempt", "passed": 1, "failed": 0, "total": 1, "results": []}]
+    eval_results_path = _write_bom_json(tmp_path / "eval_results.json", eval_results_payload)
+    history_path = _write_bom_json(tmp_path / "history.json", history_payload)
+    captured: dict[str, object] = {}
+
+    def fake_improve_description(**kwargs):
+        captured.update(kwargs)
+        return "Improved description"
+
+    monkeypatch.setattr(improve_description, "improve_description", fake_improve_description)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "improve_description.py",
+            "--eval-results",
+            str(eval_results_path),
+            "--history",
+            str(history_path),
+            "--skill-path",
+            str(skill_dir),
+            "--model",
+            "offline-test",
+        ],
+    )
+
+    improve_description.main()
+
+    assert captured["eval_results"] == eval_results_payload
+    assert captured["history"] == history_payload
+    output = json.loads(capsys.readouterr().out)
+    assert output["description"] == "Improved description"
+    assert len(output["history"]) == 2
+
+
+def test_generate_report_cli_accepts_bom_prefixed_input(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.syspath_prepend(str(SKILL_CREATOR_ROOT))
+    generate_report = _load_script("generate_report")
+    bom_input = _write_bom_json(tmp_path / "loop_output.json", {"history": []})
+    monkeypatch.setattr(generate_report, "generate_html", lambda data, auto_refresh=False, skill_name="": "<html>report</html>")
+
+    monkeypatch.setattr(sys, "argv", ["generate_report.py", str(bom_input)])
+    generate_report.main()
+    assert capsys.readouterr().out.strip() == "<html>report</html>"
+
+    # Use a non-UTF-8 text wrapper around the real bytes, like a Windows
+    # console stream: the CLI must read bytes and decode UTF-8 explicitly.
+    stdin_payload = b"\xef\xbb\xbf" + json.dumps({"history": []}).encode("utf-8")
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(stdin_payload), encoding="cp1252"))
+    monkeypatch.setattr(sys, "argv", ["generate_report.py", "-"])
+    generate_report.main()
+    assert capsys.readouterr().out.strip() == "<html>report</html>"

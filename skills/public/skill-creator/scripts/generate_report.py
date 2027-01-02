@@ -309,9 +309,9 @@ def main():
     args = parser.parse_args()
 
     if args.input == "-":
-        data = json.load(sys.stdin)
+        data = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
     else:
-        data = json.loads(Path(args.input).read_text(encoding="utf-8"))
+        data = json.loads(Path(args.input).read_text(encoding="utf-8-sig"))
 
     html_output = generate_html(data, skill_name=args.skill_name)
 
