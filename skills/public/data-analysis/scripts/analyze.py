@@ -456,12 +456,20 @@ def _csv_integer_casts(
                 dtype = f"DECIMAL(38,{scale})"
             else:
                 dtype = "VARCHAR"
-            # DOUBLE rejects some integer literals (0xff), and a short token
-            # such as 1e18 can need more integer digits than a DECIMAL has.
-            if dtype != "VARCHAR" and con.execute(
+        # DOUBLE rejects some integer literals (0xff), and a short token such
+        # as 1e18 can need more integer digits than a DECIMAL has. Integer
+        # columns outside BIGINT can still be represented by HUGEINT; keep
+        # values that neither integer type can read as text.
+        if dtype != "VARCHAR" and con.execute(
+            f"SELECT 1 FROM {staging} WHERE {column} IS NOT NULL "
+            f"AND TRY_CAST({column} AS {dtype}) IS NULL LIMIT 1"
+        ).fetchone():
+            if dtype == "BIGINT" and not con.execute(
                 f"SELECT 1 FROM {staging} WHERE {column} IS NOT NULL "
-                f"AND TRY_CAST({column} AS {dtype}) IS NULL LIMIT 1"
+                f"AND TRY_CAST({column} AS HUGEINT) IS NULL LIMIT 1"
             ).fetchone():
+                dtype = "HUGEINT"
+            else:
                 dtype = "VARCHAR"
         casts.append(f"CAST({column} AS {dtype}) AS {column}")
     return ", ".join(casts)

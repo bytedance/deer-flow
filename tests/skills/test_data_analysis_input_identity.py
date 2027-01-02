@@ -157,6 +157,30 @@ def test_late_csv_fractions_survive_import_and_cache_reuse(analysis, tmp_path):
     assert analysis["compute_files_hash"](files) != legacy_key
 
 
+@pytest.mark.parametrize(
+    ("late_value", "expected_type"),
+    [
+        ("18446744073709551615", "HUGEINT"),
+        ("9" * 39, "VARCHAR"),
+    ],
+)
+def test_late_csv_integer_overflow_is_preserved_losslessly(
+    analysis, tmp_path, late_value, expected_type
+):
+    path = tmp_path / "identifiers.csv"
+    path.write_bytes(b"id\n" + b"1\n" * 21000 + f"{late_value}\n".encode())
+    with duckdb.connect() as con:
+        analysis["_load_csv"](con, str(path), {})
+        row_count = con.execute("SELECT count(*) FROM identifiers").fetchone()[0]
+        value, value_type = con.execute(
+            "SELECT id, typeof(id) FROM identifiers "
+            "ORDER BY length(CAST(id AS VARCHAR)) DESC LIMIT 1"
+        ).fetchone()
+    assert row_count == 21001
+    assert value_type == expected_type
+    assert str(value) == late_value
+
+
 def test_late_csv_decimals_keep_large_integers_and_other_types(analysis, tmp_path):
     directory = tmp_path / "year=2025"
     directory.mkdir()
