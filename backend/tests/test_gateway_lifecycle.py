@@ -844,6 +844,36 @@ async def test_shutdown_flushes_memory_disabled_by_config_reload(write_memory_co
     assert backend.drain_snapshot() == memory.MemoryDrainSnapshot()
 
 
+@pytest.mark.parametrize("busy", [False, True])
+async def test_shutdown_drains_isolated_memory_disabled_by_config_reload(busy, write_memory_config, monkeypatch):
+    """A manager cached for another extension snapshot follows the same shutdown rules."""
+    from app.gateway.app import _shutdown_memory_backend
+    from deerflow.config.app_config import get_app_config
+    from deerflow.extensions import ExtensionRegistry
+
+    write_memory_config(enabled=True, shutdown_flush_timeout_seconds=1)
+    assert get_app_config().memory.enabled
+    snapshot = ExtensionRegistry().build()
+    backend = memory.get_memory_manager(extensions=snapshot)
+    assert memory.peek_memory_manager() is None
+    release = threading.Event()
+    if not busy:
+        release.set()
+    update = Mock(side_effect=lambda **_kwargs: release.wait(20))
+    close = Mock(wraps=backend._storage.close)
+    monkeypatch.setattr(backend._updater, "update_memory", update)
+    monkeypatch.setattr(backend._storage, "close", close)
+    backend._queue.add(thread_id="thread", messages=["remember"])
+    write_memory_config(enabled=False, shutdown_flush_timeout_seconds=1)
+    try:
+        await _shutdown_memory_backend(retrieval_warm_finished=True, lifecycle=GatewayLifecycle(RunManager()))
+        update.assert_called_once()
+        assert close.call_count == (0 if busy else 1)
+    finally:
+        release.set()
+        assert backend.shutdown_flush(5)
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 async def test_shutdown_does_not_build_an_absent_memory_backend(enabled, write_memory_config, caplog):
     from app.gateway.app import _shutdown_memory_backend
