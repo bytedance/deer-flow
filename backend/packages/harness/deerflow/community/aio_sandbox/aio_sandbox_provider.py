@@ -2173,6 +2173,16 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         except (OSError, ValueError):
             return raw_host.rstrip("/") or "/"
 
+    def _shares_thread_data_volume(self) -> bool:
+        """Whether sibling sandboxes for a thread mount the same `/mnt/user-data` volume.
+
+        Unlike ``uses_thread_data_mounts`` (which controls whether the Gateway
+        can see thread files directly on disk), both ``LocalContainerBackend``
+        and ``RemoteSandboxBackend`` mount per-thread ``/mnt/user-data`` storage
+        into each pod for the same ``(user_id, thread_id)``.
+        """
+        return isinstance(self._backend, (LocalContainerBackend, RemoteSandboxBackend)) or self.uses_thread_data_mounts
+
     def _shared_writable_mounts(
         self,
         *,
@@ -2189,7 +2199,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                     f"{VIRTUAL_PATH_PREFIX}/uploads",
                     f"{VIRTUAL_PATH_PREFIX}/outputs",
                 }
-                if self.uses_thread_data_mounts
+                if self._shares_thread_data_volume()
                 else set()
             )
             for mount in mounts:
@@ -2232,10 +2242,11 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
     def _attach_shared_data_scope(self, sandbox: AioSandbox, thread_id: str | None, user_id: str) -> None:
         if not (isinstance(AioSandbox, type) and isinstance(sandbox, AioSandbox)):
             return
-        scope = f"thread:{len(user_id)}:{user_id}:{sandbox_data_thread_id(thread_id)}" if thread_id and self.uses_thread_data_mounts else None
+        effective_user_id = self._effective_acquire_user_id(user_id)
+        scope = f"thread:{len(effective_user_id)}:{effective_user_id}:{sandbox_data_thread_id(thread_id)}" if thread_id and self._shares_thread_data_volume() else None
         sandbox.set_shared_data_scope(
             scope,
-            shared_mounts=self._shared_writable_mounts(user_id=user_id, lark_cli_broker=sandbox.lark_cli_broker),
+            shared_mounts=self._shared_writable_mounts(user_id=effective_user_id, lark_cli_broker=sandbox.lark_cli_broker),
         )
 
     def _reclaim_warm_pool_sandbox(

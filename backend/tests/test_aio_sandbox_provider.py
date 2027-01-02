@@ -796,7 +796,7 @@ def test_subagent_skill_scope_shares_aio_file_operation_lock_for_thread_data(tmp
     from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
     from deerflow.sandbox.file_operation_lock import get_file_operation_lock
 
-    def _build_provider(*, thread_data_mounts: bool, mounts=(), remote_backend: bool = False):
+    def _build_provider(*, thread_data_mounts: bool | None, mounts=(), remote_backend: bool = False):
         from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
 
         p = _make_provider(tmp_path)
@@ -895,10 +895,12 @@ def test_subagent_skill_scope_shares_aio_file_operation_lock_for_thread_data(tmp
     assert get_file_operation_lock(sandbox_a, "/mnt/readonly/data.txt") is not get_file_operation_lock(sandbox_b, "/mnt/readonly/data.txt")
     assert get_file_operation_lock(sandbox_a, "/tmp/scratch.txt") is not get_file_operation_lock(sandbox_b, "/tmp/scratch.txt")
 
-    # Without shared thread data mounts on a remote backend, distinct containers must not contend
-    # on thread-data or local config mounts, while Pattern A (broker off) remote sandboxes still
-    # share per-user writable Lark CLI mounts.
-    remote_provider = _build_provider(thread_data_mounts=False, mounts=configured_mounts, remote_backend=True)
+    # On a remote provisioner backend with default thread_data_mounts=None
+    # (uses_thread_data_mounts=False), sibling pods for the same thread still
+    # mount the shared per-thread /mnt/user-data volume and Pattern A Lark CLI
+    # mounts, while local config.mounts and Pattern B broker mounts stay isolated.
+    remote_provider = _build_provider(thread_data_mounts=None, mounts=configured_mounts, remote_backend=True)
+    assert remote_provider.uses_thread_data_mounts is False
     rid_a = remote_provider._register_created_sandbox(
         thread_id,
         "aio-remote-1",
@@ -911,7 +913,7 @@ def test_subagent_skill_scope_shares_aio_file_operation_lock_for_thread_data(tmp
         SandboxInfo(sandbox_id="aio-remote-2", sandbox_url="http://127.0.0.1:8092", lark_cli_broker=False),
         user_id="alice",
     )
-    rid_broker = remote_provider._register_created_sandbox(
+    rid_other = remote_provider._register_created_sandbox(
         "thread-broker",
         "aio-remote-broker",
         SandboxInfo(sandbox_id="aio-remote-broker", sandbox_url="http://127.0.0.1:8093", lark_cli_broker=True),
@@ -919,15 +921,38 @@ def test_subagent_skill_scope_shares_aio_file_operation_lock_for_thread_data(tmp
     )
     remote_a = remote_provider.get(rid_a)
     remote_b = remote_provider.get(rid_b)
-    remote_broker = remote_provider.get(rid_broker)
+    remote_broker = remote_provider.get(rid_other)
     assert remote_a is not None
     assert remote_b is not None
     assert remote_broker is not None
-    assert get_file_operation_lock(remote_a, "/mnt/user-data/workspace/shared.txt") is not get_file_operation_lock(remote_b, "/mnt/user-data/workspace/shared.txt")
+    remote_thread_lock = get_file_operation_lock(remote_a, "/mnt/user-data/workspace/shared.txt")
+    assert remote_thread_lock is get_file_operation_lock(remote_b, "//mnt/user-data/workspace/./shared.txt")
+    assert remote_thread_lock is not get_file_operation_lock(remote_broker, "/mnt/user-data/workspace/shared.txt")
     assert get_file_operation_lock(remote_a, "/mnt/project/app.py") is not get_file_operation_lock(remote_b, "/mnt/project/app.py")
     remote_lark_lock = get_file_operation_lock(remote_a, "/mnt/integrations/lark-cli/data/tokens.json")
     assert remote_lark_lock is get_file_operation_lock(remote_b, "/mnt/integrations/lark-cli/data/tokens.json")
     assert remote_lark_lock is not get_file_operation_lock(remote_broker, "/mnt/integrations/lark-cli/data/tokens.json")
+
+    # Non-local/non-remote custom backends with thread_data_mounts=False stay isolated.
+    isolated_provider = _build_provider(thread_data_mounts=False, mounts=())
+    isolated_provider._backend = SimpleNamespace()
+    iso_a_id = isolated_provider._register_created_sandbox(
+        thread_id,
+        "aio-iso-1",
+        SandboxInfo(sandbox_id="aio-iso-1", sandbox_url="http://127.0.0.1:8094"),
+        user_id="alice",
+    )
+    iso_b_id = isolated_provider._register_created_sandbox(
+        scope_b,
+        "aio-iso-2",
+        SandboxInfo(sandbox_id="aio-iso-2", sandbox_url="http://127.0.0.1:8095"),
+        user_id="alice",
+    )
+    iso_a = isolated_provider.get(iso_a_id)
+    iso_b = isolated_provider.get(iso_b_id)
+    assert iso_a is not None
+    assert iso_b is not None
+    assert get_file_operation_lock(iso_a, "/mnt/user-data/workspace/shared.txt") is not get_file_operation_lock(iso_b, "/mnt/user-data/workspace/shared.txt")
 
 
 def test_policy_scoped_sandbox_identity_changes_with_skills_container_root(
