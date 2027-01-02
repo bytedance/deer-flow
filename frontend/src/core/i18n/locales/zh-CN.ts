@@ -861,6 +861,7 @@ export const zhCN: Translations = {
     runInputUnsupported: "请等当前任务结束后再发送引用和斜杠命令。",
     runInputUnavailable:
       "尚未确认消息是否送达，请检查任务状态后重试，输入内容已保留。",
+    stopUnconfirmed: "任务可能仍在运行，请再次点击停止。",
     stopRun: "停止当前任务",
     runInputQueued: "排队中",
     runInputSteering: "等待加入当前任务",
