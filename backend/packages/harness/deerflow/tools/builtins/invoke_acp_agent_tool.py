@@ -9,8 +9,11 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from langchain_core.runnables import RunnableConfig
-from langchain_core.tools import BaseTool, InjectedToolArg, StructuredTool
+from langchain_core.tools import BaseTool, InjectedToolArg
 from pydantic import BaseModel, Field
+
+from deerflow.tools.context import ToolExecutionContext
+from deerflow.tools.langgraph_adapter import context_tool_from_function, current_graph_context
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +55,7 @@ async def _select_session_model(conn, session, model: str) -> None:
         raise _ModelSelectionError("The agent did not confirm the configured model")
 
 
-def _get_work_dir(thread_id: str | None) -> str:
+def _get_work_dir(thread_id: str | None, runtime: ToolExecutionContext | None = None) -> str:
     """Get the per-thread ACP workspace directory.
 
     Use the same owner and business thread as the sandbox. Standalone graphs
@@ -66,17 +69,12 @@ def _get_work_dir(thread_id: str | None) -> str:
     Returns:
         An absolute physical filesystem path to use as the working directory.
     """
-    from langgraph.runtime import get_runtime
-
     from deerflow.config.paths import get_paths
     from deerflow.runtime.user_context import get_effective_user_id, resolve_runtime_user_id
 
     paths = get_paths()
-    try:
-        runtime = get_runtime()
-    except (RuntimeError, KeyError):
-        # A graphless host may have no runnable config or a partial one without "configurable".
-        runtime = None
+    if runtime is None:
+        runtime = current_graph_context()
     context = getattr(runtime, "context", None)
     if isinstance(context, Mapping) and context.get("thread_id") is not None:
         thread_id = context["thread_id"]
@@ -306,13 +304,15 @@ def build_invoke_acp_agent_tool(agents: dict) -> BaseTool:
     # Capture agents in closure so the function can reference it
     _agents = dict(agents)
 
-    async def _invoke(agent: str, prompt: str, config: Annotated[RunnableConfig, InjectedToolArg] = None) -> str:
+    async def _invoke(agent: str, prompt: str, config: Annotated[RunnableConfig, InjectedToolArg] = None, *, runtime: ToolExecutionContext | None = None) -> str:
         if agent not in _agents:
             available = ", ".join(_agents.keys())
             return f"Error: Unknown agent '{agent}'. Available: {available}"
 
         agent_config = _agents[agent]
         logger.info("Invoking ACP agent %s (prompt length: %d)", agent, len(prompt))
+        if runtime is not None:
+            config = runtime.config
         thread_id: str | None = ((config or {}).get("configurable") or {}).get("thread_id")
 
         try:
@@ -359,7 +359,7 @@ def build_invoke_acp_agent_tool(agents: dict) -> BaseTool:
         # the SDK merges agent_env over its inherited environment at spawn time.
         args = agent_config.args or []
         try:
-            physical_cwd = await asyncio.to_thread(_get_work_dir, thread_id)
+            physical_cwd = await asyncio.to_thread(_get_work_dir, thread_id, runtime)
         except ValueError:
             return "Error: Invalid ACP workspace identity or thread."
 
@@ -436,7 +436,7 @@ def build_invoke_acp_agent_tool(agents: dict) -> BaseTool:
                 stderr_drain.cancel()
                 await asyncio.gather(stderr_drain, return_exceptions=True)
 
-    return StructuredTool.from_function(
+    return context_tool_from_function(
         name="invoke_acp_agent",
         description=description,
         coroutine=_invoke,

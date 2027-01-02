@@ -9,7 +9,8 @@ from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
 from deerflow.config.pii_redaction_config import PiiRedactionConfig
 from deerflow.config.tool_output_config import ToolOutputConfig
 from deerflow.tools.artifact_registry import ARTIFACT_LIST_RESULT_KEY, ArtifactListingType, list_artifact_page
-from deerflow.tools.types import Runtime
+from deerflow.tools.context import ToolExecutionContext
+from deerflow.tools.langgraph_adapter import context_tool_from_function
 
 _TOOL_NAME = "list_tool_artifacts"
 
@@ -24,14 +25,14 @@ def make_list_tool_artifacts_tool(pii_redaction_config: PiiRedactionConfig | Non
     redact = partial(redact_text, config=pii_redaction_config)
     max_chars = tool_output.inline_char_limit(_TOOL_NAME) if isinstance(tool_output, ToolOutputConfig) and tool_output.enabled and _TOOL_NAME not in tool_output.exempt_tools else None
 
-    def invoke(runtime: Runtime, type: ArtifactListingType | None = None, cursor: str | None = None) -> tuple[str, dict]:
+    def invoke(runtime: ToolExecutionContext, type: ArtifactListingType | None = None, cursor: str | None = None) -> tuple[str, dict]:
         content = list_artifact_page(runtime.state.get("tool_artifacts"), artifact_type=type, cursor=cursor, redact=redact, max_chars=max_chars)
         return content, {ARTIFACT_LIST_RESULT_KEY: True}
 
-    async def ainvoke(runtime: Runtime, type: ArtifactListingType | None = None, cursor: str | None = None) -> tuple[str, dict]:
+    async def ainvoke(runtime: ToolExecutionContext, type: ArtifactListingType | None = None, cursor: str | None = None) -> tuple[str, dict]:
         return invoke(runtime, type, cursor)
 
-    return StructuredTool.from_function(
+    return context_tool_from_function(
         func=invoke,
         coroutine=ainvoke,
         name=_TOOL_NAME,

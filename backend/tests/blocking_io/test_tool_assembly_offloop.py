@@ -120,7 +120,6 @@ async def test_task_tool_assembles_off_loop(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(task_tool_module, "get_available_subagent_names", lambda **_kwargs: ["general-purpose"])
     monkeypatch.setattr(task_tool_module, "get_background_task_result", lambda _task_id: _completed_result())
-    monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: lambda _event: None)
 
     async def _no_sleep(_: float) -> None:
         return None
@@ -205,7 +204,6 @@ async def test_task_tool_inherit_app_config_resolves_off_loop(monkeypatch, tmp_p
 
     monkeypatch.setattr("deerflow.tools.get_available_tools", _record_tools)
     monkeypatch.setattr(task_tool_module, "get_background_task_result", lambda _task_id: _completed_result())
-    monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: lambda _event: None)
 
     async def _no_sleep(_: float) -> None:
         return None

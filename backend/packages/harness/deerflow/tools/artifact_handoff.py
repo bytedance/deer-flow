@@ -9,15 +9,13 @@ import re
 import stat
 import uuid
 from pathlib import Path, PurePosixPath
-from typing import Annotated
 
-from langchain.tools import InjectedToolCallId, tool
 from langchain_core.messages import ToolMessage
-from langgraph.types import Command
 
 from deerflow.config.paths import get_paths
 from deerflow.runtime.user_context import resolve_runtime_user_id
-from deerflow.tools.types import Runtime
+from deerflow.tools.context import ToolExecutionContext, ToolStateUpdate
+from deerflow.tools.langgraph_adapter import context_tool
 from deerflow.utils.thread_id import validate_thread_id
 
 MAX_BYTES = 2 * 1024 * 1024
@@ -85,7 +83,7 @@ def _read_host_output_snapshot(user_id: str, origin_thread_id: str, virtual_path
         os.close(directory)
 
 
-def _publish_host_output(user_id: str, runtime: Runtime, origin_thread_id: str, virtual_path: str, expected_sha256: str) -> dict[str, str]:
+def _publish_host_output(user_id: str, runtime: ToolExecutionContext, origin_thread_id: str, virtual_path: str, expected_sha256: str) -> dict[str, str]:
     if re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None:
         raise ValueError("Expected a lowercase SHA-256 digest")
     content = _read_host_output_snapshot(user_id, origin_thread_id, virtual_path)
@@ -147,14 +145,13 @@ def _publish_host_output(user_id: str, runtime: Runtime, origin_thread_id: str, 
         os.close(directory)
 
 
-@tool("present_shared_artifact", parse_docstring=True)
+@context_tool("present_shared_artifact", parse_docstring=True)
 def present_shared_artifact(
-    runtime: Runtime,
+    runtime: ToolExecutionContext,
     origin_thread_id: str,
     path: str,
     sha256: str,
-    tool_call_id: Annotated[str, InjectedToolCallId],
-) -> Command:
+) -> ToolStateUpdate:
     """Publish an artifact from another conversation after verifying its exact source bytes.
 
     Args:
@@ -165,6 +162,6 @@ def present_shared_artifact(
     try:
         result = _publish_host_output(resolve_runtime_user_id(runtime), runtime, origin_thread_id, path, sha256)
         message = f"Successfully presented shared artifact; origin_thread_id={origin_thread_id}; sha256={result['sha256']}"
-        return Command(update={"artifacts": [result["path"]], "messages": [ToolMessage(message, tool_call_id=tool_call_id)]})
+        return ToolStateUpdate(update={"artifacts": [result["path"]], "messages": [ToolMessage(message, tool_call_id=runtime.tool_call_id)]})
     except Exception as exc:
-        return Command(update={"messages": [ToolMessage(f"Error: {exc}", tool_call_id=tool_call_id)]})
+        return ToolStateUpdate(update={"messages": [ToolMessage(f"Error: {exc}", tool_call_id=runtime.tool_call_id)]})

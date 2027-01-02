@@ -4,15 +4,14 @@ from __future__ import annotations
 
 from typing import Annotated, Any
 
-from langchain.tools import tool
-
 from deerflow.agents.middlewares.input_sanitization_middleware import neutralize_untrusted_tags
 from deerflow.mcp.tasks.models import TaskStatus
 from deerflow.mcp.tasks.runtime import get_mcp_task_submitter
 from deerflow.mcp_scope import runtime_thread_incarnation
 from deerflow.runtime.user_context import resolve_runtime_owner
 from deerflow.tools.builtins.list_uploaded_files_tool import _resolve_thread_id
-from deerflow.tools.types import Runtime
+from deerflow.tools.context import ToolExecutionContext
+from deerflow.tools.langgraph_adapter import context_tool
 
 
 def _public_task(record: dict[str, Any]) -> dict[str, Any]:
@@ -28,7 +27,7 @@ def _public_task(record: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _list_background_tasks_impl(
-    runtime: Runtime,
+    runtime: ToolExecutionContext,
     *,
     active_only: bool = False,
     limit: int = 20,
@@ -49,9 +48,9 @@ async def _list_background_tasks_impl(
     return {"tasks": tasks, "count": len(tasks)}
 
 
-@tool
+@context_tool()
 async def list_background_tasks(
-    runtime: Runtime,
+    runtime: ToolExecutionContext,
     active_only: Annotated[bool, "Return only tasks that are still active."] = False,
     status: Annotated[TaskStatus | None, "Optional task status. Intersects with active_only and filters before the limit of 20 recent matching tasks."] = None,
 ) -> dict[str, Any]:
@@ -59,9 +58,9 @@ async def list_background_tasks(
     return await _list_background_tasks_impl(runtime, active_only=active_only, status=status)
 
 
-@tool
+@context_tool()
 async def cancel_background_task(
-    runtime: Runtime,
+    runtime: ToolExecutionContext,
     task: Annotated[
         str | None,
         "Optional exact task name or DeerFlow task ID. Omit it only when one active task exists.",

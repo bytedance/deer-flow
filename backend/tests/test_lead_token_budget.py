@@ -26,6 +26,8 @@ from deerflow.config.summarization_config import SummarizationConfig
 from deerflow.config.token_budget_config import TokenBudgetConfig
 from deerflow.config.token_usage_config import TokenUsageConfig
 from deerflow.tools.builtins.task_tool import _task_result_command
+from deerflow.tools.context import ToolExecutionContext
+from deerflow.tools.langgraph_adapter import context_tool
 
 _ACCOUNTING_MIDDLEWARE_TYPES = (TokenBudgetMiddleware, TokenUsageMiddleware, CompletedSubagentUsageMiddleware)
 
@@ -64,11 +66,11 @@ async def test_lead_budget_counts_last_subagent_batch_across_same_run_continuati
     accounting = [middleware for middleware in assembled if isinstance(middleware, (DurableContextMiddleware, *_ACCOUNTING_MIDDLEWARE_TYPES))]
     budget = next(middleware for middleware in accounting if isinstance(middleware, TokenBudgetMiddleware))
 
-    @tool("task")
-    def completed_task(tool_call_id: Annotated[str, InjectedToolCallId]):
+    @context_tool("task")
+    def completed_task(runtime: ToolExecutionContext):
         """Return controlled terminal usage through the production serializer."""
         return _task_result_command(
-            tool_call_id=tool_call_id,
+            tool_call_id=runtime.tool_call_id,
             status="completed",
             result="Completed synthetic task.",
             usage={"input_tokens": child_tokens, "output_tokens": 0, "total_tokens": child_tokens},

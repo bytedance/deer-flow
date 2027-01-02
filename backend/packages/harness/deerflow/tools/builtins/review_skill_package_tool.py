@@ -7,8 +7,6 @@ from pathlib import Path
 from typing import Literal
 
 from langchain_core.messages import ToolMessage
-from langchain_core.tools import tool
-from langgraph.types import Command
 
 from deerflow.config.paths import get_paths, make_safe_user_id
 from deerflow.runtime.user_context import resolve_runtime_user_id
@@ -17,7 +15,8 @@ from deerflow.skills.review.models import stable_json_dumps
 from deerflow.skills.review.readers import ArchivePackageReader, InstalledSkillReader, LocalDirectoryReader, build_inline_snapshot
 from deerflow.skills.review.renderer import build_static_report, render_report_markdown
 from deerflow.skills.storage import get_or_new_skill_storage, get_or_new_user_skill_storage
-from deerflow.tools.types import Runtime
+from deerflow.tools.context import ToolExecutionContext, ToolStateUpdate
+from deerflow.tools.langgraph_adapter import context_tool
 
 logger = logging.getLogger(__name__)
 
@@ -27,15 +26,15 @@ IncludeContent = Literal["none", "facts-only", "semantic-review"]
 _MAX_SEMANTIC_ARTIFACT_CHARS = 80_000
 
 
-@tool(parse_docstring=True)
+@context_tool(parse_docstring=True)
 def review_skill_package(
     target: str,
-    runtime: Runtime,
+    runtime: ToolExecutionContext,
     profile: Profile = "deerflow",
     include_content: IncludeContent = "semantic-review",
     scope: list[str] | None = None,
     inline_content: str | None = None,
-) -> Command:
+) -> ToolStateUpdate:
     """Inspect a skill package without activating, installing, executing, or editing it.
 
     Use this tool only for skill review workflows. The target package is
@@ -73,7 +72,7 @@ def review_skill_package(
             "scope": scope,
         }
         content_payload = _tool_message_content_payload(payload)
-        return Command(
+        return ToolStateUpdate(
             update={
                 "messages": [
                     ToolMessage(
@@ -87,7 +86,7 @@ def review_skill_package(
             }
         )
     except Exception as exc:
-        return Command(
+        return ToolStateUpdate(
             update={
                 "messages": [
                     ToolMessage(
@@ -101,7 +100,7 @@ def review_skill_package(
         )
 
 
-def _snapshot_for_target(target: str, *, runtime: Runtime, inline_content: str | None) -> dict:
+def _snapshot_for_target(target: str, *, runtime: ToolExecutionContext, inline_content: str | None) -> dict:
     if target.startswith("inline://"):
         if inline_content is None:
             raise ValueError("inline_content is required for inline:// targets")

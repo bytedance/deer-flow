@@ -3,9 +3,7 @@
 import json
 
 from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
-from langchain.tools import tool
 from langchain_core.messages import AIMessage, ToolMessage
-from langgraph.types import Command
 
 from deerflow.agents.middlewares.input_sanitization_middleware import neutralize_untrusted_tags
 from deerflow.agents.middlewares.turn_budget_middleware import inheritable_recursion_limit
@@ -23,10 +21,11 @@ from deerflow.mcp_scope import runtime_thread_incarnation
 from deerflow.persistence.coordination.sql import TaskNotFound
 from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.tools.builtins.background_tasks_tool import cancel_background_task as cancel_external_task
-from deerflow.tools.types import Runtime
+from deerflow.tools.context import ToolExecutionContext, ToolStateUpdate
+from deerflow.tools.langgraph_adapter import context_tool
 
 
-def _bound(runtime: Runtime):
+def _bound(runtime: ToolExecutionContext):
     service = get_coordination_task_runtime()
     context = runtime.context or {}
     thread_id = context.get("thread_id") or (runtime.config.get("configurable") or {}).get("thread_id")
@@ -36,7 +35,7 @@ def _bound(runtime: Runtime):
     return service, runs.for_plugin("native-coordination"), resolve_runtime_user_id(runtime), thread_id
 
 
-def _assistant_message_id(runtime: Runtime, tool_name: str) -> str:
+def _assistant_message_id(runtime: ToolExecutionContext, tool_name: str) -> str:
     state = getattr(runtime, "state", None)
     messages = state.get("messages") if isinstance(state, dict) else getattr(state, "messages", None)
     dispatch = next((message for message in reversed(messages or ()) if isinstance(message, AIMessage)), None)
@@ -63,8 +62,8 @@ def _summary(view):
     }
 
 
-@tool
-async def start_background_task(title: str, prompt: str, runtime: Runtime, assistant_id: str = "lead_agent") -> Command:
+@context_tool()
+async def start_background_task(title: str, prompt: str, runtime: ToolExecutionContext, assistant_id: str = "lead_agent") -> ToolStateUpdate:
     """Start a persistent worker with a short title and a self-contained prompt. The worker continues independently."""
     service, runs, owner, thread = _bound(runtime)
     title, prompt = " ".join(title.split())[:MAX_WORKER_TITLE_LENGTH], prompt.strip()
@@ -96,7 +95,7 @@ async def start_background_task(title: str, prompt: str, runtime: Runtime, assis
         )
     )
     result = _summary(view)
-    return Command(
+    return ToolStateUpdate(
         update={
             "messages": [
                 ToolMessage(
@@ -115,8 +114,8 @@ async def start_background_task(title: str, prompt: str, runtime: Runtime, assis
     )
 
 
-@tool
-async def send_task_followup(task_id: str, message: str, runtime: Runtime, reply_to_execution_id: str | None = None) -> str:
+@context_tool()
+async def send_task_followup(task_id: str, message: str, runtime: ToolExecutionContext, reply_to_execution_id: str | None = None) -> str:
     """Queue a revision or answer a worker's text clarification.
 
     For an answer, copy reply_to_execution_id from the question's pending_input.
@@ -138,8 +137,8 @@ async def send_task_followup(task_id: str, message: str, runtime: Runtime, reply
     return _json({**_summary(await service.background_view(owner, thread, task_id)), "sequence": receipt["sequence"]})
 
 
-@tool
-async def get_background_task(task_id: str, runtime: Runtime) -> str:
+@context_tool()
+async def get_background_task(task_id: str, runtime: ToolExecutionContext) -> str:
     """Check a persistent worker in this conversation when the user asks for its status or results."""
     service, _runs, owner, thread = _bound(runtime)
     view = await service.background_view(owner, thread, task_id)
@@ -156,8 +155,8 @@ async def get_background_task(task_id: str, runtime: Runtime) -> str:
     return _json(result)
 
 
-@tool
-async def cancel_background_task(runtime: Runtime, task_id: str | None = None, task: str | None = None) -> str:
+@context_tool()
+async def cancel_background_task(runtime: ToolExecutionContext, task_id: str | None = None, task: str | None = None) -> str:
     """Cancel a persistent worker by task_id. For a task listed by list_background_tasks, pass its ID or name as task."""
     if task_id is not None:
         service, runs, owner, thread = _bound(runtime)

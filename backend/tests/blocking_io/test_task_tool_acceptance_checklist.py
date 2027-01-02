@@ -115,7 +115,6 @@ def _patch_task_tool_boundary(monkeypatch, tmp_path: Path) -> None:
         ),
     )
     monkeypatch.setattr(task_tool_module, "get_background_task_result", lambda _id: _completed_result())
-    monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: lambda _event: None)
     # Pre-existing blocking call (managed-subagents registry resolves the
     # config base dir via os.getcwd on the loop) unrelated to this anchor —
     # scoped out so the test stays pinned to the checklist offload.
