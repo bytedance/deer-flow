@@ -217,10 +217,11 @@ def _consume_future_exception(future: asyncio.Future[Any]) -> None:
 
 
 def redact_browser_url(url: str) -> str:
-    """Drop query/fragment so a blocked-URL log line can't leak tokens/PII."""
+    """Drop userinfo, query and fragment so a blocked-URL log line can't leak tokens/PII."""
     try:
         parsed = urlparse(url)
-        return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+        netloc = parsed.netloc.rsplit("@", 1)[-1]
+        return f"{parsed.scheme}://{netloc}{parsed.path}"
     except Exception:
         return "<unparsable-url>"
 

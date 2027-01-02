@@ -27,6 +27,7 @@ from deerflow.community.browser_automation.session import (
     PageSnapshot,
     SnapshotElement,
     browser_multi_worker_error,
+    redact_browser_url,
 )
 
 
@@ -86,6 +87,40 @@ class TestSnapshotRendering:
     def test_empty_snapshot_says_no_elements(self):
         snap = PageSnapshot(url="https://x.test/", title="X", elements=[])
         assert "No interactive elements detected." in snap.render()
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        pytest.param(
+            "https://alice:s3cret@intranet.example.com/a?token=x#frag",
+            "https://intranet.example.com/a",
+            id="userinfo-query-and-fragment-dropped",
+        ),
+        pytest.param(
+            "ws://user:token@host:9222/devtools/browser/abc?x=1",
+            "ws://host:9222/devtools/browser/abc",
+            id="cdp-websocket-url",
+        ),
+        pytest.param(
+            "http://user:pass@[::1]:8080/x",
+            "http://[::1]:8080/x",
+            id="ipv6-host-keeps-brackets-and-port",
+        ),
+        pytest.param(
+            "https://example.com/a?q=1",
+            "https://example.com/a",
+            id="no-credentials",
+        ),
+        pytest.param(
+            "https://example.com/a@b?q=1",
+            "https://example.com/a@b",
+            id="at-sign-in-path-is-kept",
+        ),
+    ],
+)
+def test_redact_browser_url_drops_userinfo(url, expected):
+    assert redact_browser_url(url) == expected
 
 
 @pytest.mark.asyncio
