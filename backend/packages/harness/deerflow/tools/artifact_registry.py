@@ -15,7 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any, Literal
 from urllib.parse import unquote, urlsplit
@@ -23,7 +23,15 @@ from urllib.parse import unquote, urlsplit
 from langchain_core.messages import ToolMessage
 from markdown_it.helpers import parseLinkDestination
 
+from deerflow.agents.middlewares.tool_receipt import TOOL_RECEIPT_KEY, is_valid_receipt
+from deerflow.agents.middlewares.tool_result_meta import (
+    _SUBAGENT_FAILURE_STATUSES,
+    TOOL_META_KEY,
+    _http_error_category,
+)
 from deerflow.agents.thread_state import ArtifactEntry
+from deerflow.subagents.status_contract import SUBAGENT_RESULT_BRIEF_KEY, SUBAGENT_STATUS_KEY
+from deerflow.utils.bash_exit import BASH_TOOL_NAMES, bash_exit_status
 
 _HANDLE_PREFIX = "art_"
 _HANDLE_LENGTH = 8
@@ -502,6 +510,74 @@ class _EntrySink:
         return entry
 
 
+def _receipt_matches_result(receipt: object, result: ToolMessage) -> bool:
+    """Return whether *receipt* is structurally valid and belongs to *result*."""
+    if not is_valid_receipt(receipt):
+        return False
+    call_id = result.tool_call_id
+    if not isinstance(call_id, str) or not call_id or receipt["tool_call_id"] != call_id:
+        return False
+    tool_name = result.name
+    if tool_name is not None:
+        if not isinstance(tool_name, str):
+            return False
+        if tool_name and receipt["tool_name"] != tool_name:
+            return False
+    return True
+
+
+def _is_subagent_failure(kwargs: Mapping[str, Any]) -> bool:
+    """Return whether persisted subagent metadata marks a failed delegation."""
+    subagent_status = kwargs.get(SUBAGENT_STATUS_KEY)
+    if not isinstance(subagent_status, str):
+        return False
+    if subagent_status in _SUBAGENT_FAILURE_STATUSES:
+        return True
+    if subagent_status == "max_turns_reached":
+        result_brief = kwargs.get(SUBAGENT_RESULT_BRIEF_KEY)
+        return not (isinstance(result_brief, str) and result_brief.strip())
+    return False
+
+
+def _is_error_tool_result(result: ToolMessage) -> bool:
+    """Return whether *result* carries structured error status or failure metadata.
+
+    ``ToolErrorHandlingMiddleware`` normalizes non-exception failures (``Error:``
+    returns, JSON ``{"error": ...}`` payloads, non-zero ``bash`` exits, HTTP
+    4xx/5xx responses, and non-completed ``task`` subagent runs) into
+    ``additional_kwargs["deerflow_tool_meta"]`` while leaving
+    ``ToolMessage.status`` at ``"success"``. Validate persisted metadata shapes
+    defensively so untrusted checkpoints cannot raise during capture.
+    """
+    if result.status == "error":
+        return True
+    kwargs = result.additional_kwargs if isinstance(result.additional_kwargs, Mapping) else {}
+    tool_meta = kwargs.get(TOOL_META_KEY)
+    if isinstance(tool_meta, Mapping):
+        meta_status = tool_meta.get("status")
+        if meta_status == "error":
+            return True
+        if meta_status == "partial_success":
+            return False
+        if meta_status == "success" and tool_meta.get("source") != "content_analysis":
+            return False
+    receipt = kwargs.get(TOOL_RECEIPT_KEY)
+    if _receipt_matches_result(receipt, result) and receipt["status"] == "error":
+        return True
+    if _is_subagent_failure(kwargs):
+        return True
+    artifact = result.artifact if isinstance(result.artifact, Mapping) else None
+    if artifact is not None:
+        response = artifact.get("deerflow_http_response")
+        if isinstance(response, Mapping) and _http_error_category(response.get("status_code")) is not None:
+            return True
+    if isinstance(result.name, str) and result.name in BASH_TOOL_NAMES and isinstance(result.content, str):
+        bash_status = bash_exit_status(result.content)
+        if bash_status is not None and bash_status[0] == "error":
+            return True
+    return False
+
+
 def extract_artifacts_from_result(
     result: ToolMessage,
     *,
@@ -540,7 +616,7 @@ def extract_artifacts_from_result(
     already found enriches that earlier entry with its type and MIME metadata
     in place, keeping its handle and position.
     """
-    if result.status == "error":
+    if _is_error_tool_result(result):
         return []
 
     now = _utc_now_iso()
