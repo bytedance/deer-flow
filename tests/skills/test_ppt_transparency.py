@@ -74,6 +74,49 @@ def test_ppt_keeps_opaque_images_as_jpeg(tmp_path, mode):
         assert embedded.size == (64, 64)
 
 
+@pytest.mark.parametrize(
+    ("mode", "suffix"), [("I;16", ".png"), ("I;16", ".tif"), ("I;16B", ".tif")]
+)
+def test_ppt_scales_16_bit_grayscale_to_8_bit(tmp_path, mode, suffix):
+    source = tmp_path / f"slide{suffix}"
+    with Image.new(mode, (64, 64), 32768) as image:
+        image.save(source)
+    with Image.open(source) as original:
+        assert original.mode == mode
+    plan = tmp_path / "plan.json"
+    plan.write_text("{}", encoding="utf-8")
+    output = tmp_path / "slides.pptx"
+
+    runpy.run_path(str(SCRIPT))["generate_ppt"](str(plan), [str(source)], str(output))
+
+    picture = Presentation(output).slides[0].shapes[0]
+    with Image.open(BytesIO(picture.image.blob)) as embedded:
+        assert embedded.format == "JPEG"
+        assert embedded.convert("L").getextrema() == (128, 128)
+
+
+def test_ppt_keeps_the_transparency_key_of_16_bit_grayscale(tmp_path):
+    source = tmp_path / "slide.png"
+    with Image.new("I;16", (64, 64), 5000) as image:
+        # 32769 scales to the same 8-bit gray as the key and must stay opaque.
+        image.paste(Image.new("I;16", (16, 64), 32768), (32, 0))
+        image.paste(Image.new("I;16", (16, 64), 32769), (48, 0))
+        image.save(source, transparency=32768)
+    plan = tmp_path / "plan.json"
+    plan.write_text("{}", encoding="utf-8")
+    output = tmp_path / "slides.pptx"
+
+    runpy.run_path(str(SCRIPT))["generate_ppt"](str(plan), [str(source)], str(output))
+
+    picture = Presentation(output).slides[0].shapes[0]
+    with Image.open(BytesIO(picture.image.blob)) as embedded:
+        assert embedded.format == "PNG"
+        rgba = embedded.convert("RGBA")
+        assert rgba.getpixel((16, 32)) == (19, 19, 19, 255)
+        assert rgba.getpixel((40, 32)) == (128, 128, 128, 0)
+        assert rgba.getpixel((56, 32)) == (128, 128, 128, 255)
+
+
 # The CLI must report composition failures through its exit status: callers
 # present the output file when the command succeeds.
 
