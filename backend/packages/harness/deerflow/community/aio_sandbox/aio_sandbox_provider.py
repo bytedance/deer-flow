@@ -2173,51 +2173,59 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         except (OSError, ValueError):
             return raw_host.rstrip("/") or "/"
 
-    def _shared_writable_mounts(self, *, user_id: str | None = None) -> tuple[tuple[str, str], ...]:
-        if isinstance(self._backend, RemoteSandboxBackend):
-            return ()
-        mounts = self._config.get("mounts") or ()
-        built_in_thread_children = (
-            {
-                f"{VIRTUAL_PATH_PREFIX}/workspace",
-                f"{VIRTUAL_PATH_PREFIX}/uploads",
-                f"{VIRTUAL_PATH_PREFIX}/outputs",
-            }
-            if self.uses_thread_data_mounts
-            else set()
-        )
+    def _shared_writable_mounts(
+        self,
+        *,
+        user_id: str | None = None,
+        lark_cli_broker: bool | None = None,
+    ) -> tuple[tuple[str, str], ...]:
+        is_remote = isinstance(self._backend, RemoteSandboxBackend)
         shared_by_container: dict[str, str] = {}
-        for mount in mounts:
-            if isinstance(mount, dict):
-                read_only = bool(mount.get("read_only", False))
-                host_path = mount.get("host_path")
-                container_path = mount.get("container_path")
-            else:
-                read_only = bool(getattr(mount, "read_only", False))
-                host_path = getattr(mount, "host_path", None)
-                container_path = getattr(mount, "container_path", None)
-            if read_only or not host_path or not container_path:
-                continue
-            normalized_container = normalize_sandbox_path(str(container_path)).rstrip("/") or "/"
-            if normalized_container in built_in_thread_children:
-                continue
-            shared_by_container[normalized_container] = self._normalize_host_lock_path(str(host_path))
-
-        # Include provider-generated writable per-user mounts (e.g. Lark CLI
-        # data/locks) without creating directories on disk during lock wiring.
-        try:
-            paths = get_paths()
-            effective_user_id = self._effective_acquire_user_id(user_id)
-            config_dir = paths.host_user_integration_config_dir(effective_user_id, LARK_CLI_INTEGRATION_ID)
-            generated_writable_mounts = (
-                (join_host_path(config_dir, "locks"), LARK_CLI_SANDBOX_LOCKS_DIR),
-                (paths.host_user_integration_data_dir(effective_user_id, LARK_CLI_INTEGRATION_ID), LARK_CLI_SANDBOX_DATA_DIR),
+        if not is_remote:
+            mounts = self._config.get("mounts") or ()
+            built_in_thread_children = (
+                {
+                    f"{VIRTUAL_PATH_PREFIX}/workspace",
+                    f"{VIRTUAL_PATH_PREFIX}/uploads",
+                    f"{VIRTUAL_PATH_PREFIX}/outputs",
+                }
+                if self.uses_thread_data_mounts
+                else set()
             )
-            for host_path, container_path in generated_writable_mounts:
+            for mount in mounts:
+                if isinstance(mount, dict):
+                    read_only = bool(mount.get("read_only", False))
+                    host_path = mount.get("host_path")
+                    container_path = mount.get("container_path")
+                else:
+                    read_only = bool(getattr(mount, "read_only", False))
+                    host_path = getattr(mount, "host_path", None)
+                    container_path = getattr(mount, "container_path", None)
+                if read_only or not host_path or not container_path:
+                    continue
                 normalized_container = normalize_sandbox_path(str(container_path)).rstrip("/") or "/"
+                if normalized_container in built_in_thread_children:
+                    continue
                 shared_by_container[normalized_container] = self._normalize_host_lock_path(str(host_path))
-        except Exception:
-            pass
+
+        # Include provider-generated writable per-user mounts (Lark CLI data/locks)
+        # without creating directories on disk during lock wiring. Remote
+        # provisioner-backed sandboxes mount these into the sandbox in Pattern A
+        # (broker mode off) and into the sidecar in Pattern B (lark_cli_broker=True).
+        if not (is_remote and lark_cli_broker is True):
+            try:
+                paths = get_paths()
+                effective_user_id = self._effective_acquire_user_id(user_id)
+                config_dir = paths.host_user_integration_config_dir(effective_user_id, LARK_CLI_INTEGRATION_ID)
+                generated_writable_mounts = (
+                    (join_host_path(config_dir, "locks"), LARK_CLI_SANDBOX_LOCKS_DIR),
+                    (paths.host_user_integration_data_dir(effective_user_id, LARK_CLI_INTEGRATION_ID), LARK_CLI_SANDBOX_DATA_DIR),
+                )
+                for host_path, container_path in generated_writable_mounts:
+                    normalized_container = normalize_sandbox_path(str(container_path)).rstrip("/") or "/"
+                    shared_by_container[normalized_container] = self._normalize_host_lock_path(str(host_path))
+            except Exception:
+                pass
 
         return tuple(shared_by_container.items())
 
@@ -2225,7 +2233,10 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         if not (isinstance(AioSandbox, type) and isinstance(sandbox, AioSandbox)):
             return
         scope = f"thread:{len(user_id)}:{user_id}:{sandbox_data_thread_id(thread_id)}" if thread_id and self.uses_thread_data_mounts else None
-        sandbox.set_shared_data_scope(scope, shared_mounts=self._shared_writable_mounts(user_id=user_id))
+        sandbox.set_shared_data_scope(
+            scope,
+            shared_mounts=self._shared_writable_mounts(user_id=user_id, lark_cli_broker=sandbox.lark_cli_broker),
+        )
 
     def _reclaim_warm_pool_sandbox(
         self,

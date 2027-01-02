@@ -895,26 +895,39 @@ def test_subagent_skill_scope_shares_aio_file_operation_lock_for_thread_data(tmp
     assert get_file_operation_lock(sandbox_a, "/mnt/readonly/data.txt") is not get_file_operation_lock(sandbox_b, "/mnt/readonly/data.txt")
     assert get_file_operation_lock(sandbox_a, "/tmp/scratch.txt") is not get_file_operation_lock(sandbox_b, "/tmp/scratch.txt")
 
-    # Without shared thread data mounts on a remote backend, distinct containers must not contend.
+    # Without shared thread data mounts on a remote backend, distinct containers must not contend
+    # on thread-data or local config mounts, while Pattern A (broker off) remote sandboxes still
+    # share per-user writable Lark CLI mounts.
     remote_provider = _build_provider(thread_data_mounts=False, mounts=configured_mounts, remote_backend=True)
     rid_a = remote_provider._register_created_sandbox(
         thread_id,
         "aio-remote-1",
-        SandboxInfo(sandbox_id="aio-remote-1", sandbox_url="http://127.0.0.1:8091"),
+        SandboxInfo(sandbox_id="aio-remote-1", sandbox_url="http://127.0.0.1:8091", lark_cli_broker=False),
         user_id="alice",
     )
     rid_b = remote_provider._register_created_sandbox(
         scope_b,
         "aio-remote-2",
-        SandboxInfo(sandbox_id="aio-remote-2", sandbox_url="http://127.0.0.1:8092"),
+        SandboxInfo(sandbox_id="aio-remote-2", sandbox_url="http://127.0.0.1:8092", lark_cli_broker=False),
+        user_id="alice",
+    )
+    rid_broker = remote_provider._register_created_sandbox(
+        "thread-broker",
+        "aio-remote-broker",
+        SandboxInfo(sandbox_id="aio-remote-broker", sandbox_url="http://127.0.0.1:8093", lark_cli_broker=True),
         user_id="alice",
     )
     remote_a = remote_provider.get(rid_a)
     remote_b = remote_provider.get(rid_b)
+    remote_broker = remote_provider.get(rid_broker)
     assert remote_a is not None
     assert remote_b is not None
+    assert remote_broker is not None
     assert get_file_operation_lock(remote_a, "/mnt/user-data/workspace/shared.txt") is not get_file_operation_lock(remote_b, "/mnt/user-data/workspace/shared.txt")
     assert get_file_operation_lock(remote_a, "/mnt/project/app.py") is not get_file_operation_lock(remote_b, "/mnt/project/app.py")
+    remote_lark_lock = get_file_operation_lock(remote_a, "/mnt/integrations/lark-cli/data/tokens.json")
+    assert remote_lark_lock is get_file_operation_lock(remote_b, "/mnt/integrations/lark-cli/data/tokens.json")
+    assert remote_lark_lock is not get_file_operation_lock(remote_broker, "/mnt/integrations/lark-cli/data/tokens.json")
 
 
 def test_policy_scoped_sandbox_identity_changes_with_skills_container_root(
