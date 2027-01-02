@@ -71,7 +71,9 @@ source "$@"
 """
 
 _REAL_UPGRADE_PRELUDE = """
-export PATH="$TEST_UV_BIN:$PATH"
+# Let Bash resolve drive letters before adding the shim to its colon-separated PATH.
+uv_bin=$(cd "$TEST_UV_BIN" && pwd) || exit 1
+export PATH="$uv_bin:$PATH"
 git() { return 1; }
 lsof() { return 1; }
 pgrep() { return 1; }
@@ -280,7 +282,7 @@ def test_serve_deferred_upgrade_recomputes_extras_and_resyncs(tmp_path: Path) ->
     import yaml
 
     bash = require_script_bash()
-    checkout = tmp_path / "checkout"
+    checkout = tmp_path / "中文 checkout"
     scripts = checkout / "scripts"
     scripts.mkdir(parents=True)
     (checkout / "backend").mkdir()
@@ -297,6 +299,7 @@ def test_serve_deferred_upgrade_recomputes_extras_and_resyncs(tmp_path: Path) ->
         encoding="utf-8",
         newline="\n",
     )
+    original_config = (checkout / "config.yaml").read_bytes()
 
     uv_bin = tmp_path / "bin"
     uv_bin.mkdir()
@@ -353,6 +356,8 @@ exit 1
         TEST_SYNC_LOG=sync_log.as_posix(),
         TEST_EVENT_LOG=event_log.as_posix(),
         TEST_SYNC_SENTINEL=sync_sentinel.as_posix(),
+        # Exercise the Python-to-Bash path handoff even on UTF-8 hosts.
+        PYTHONIOENCODING="ascii",
         DEER_FLOW_ENV_FILE=empty_env.as_posix(),
         DEER_FLOW_HOME=(tmp_path / "runtime").as_posix(),
         DEER_FLOW_PROJECT_ROOT=checkout.as_posix(),
@@ -378,6 +383,7 @@ exit 1
     assert event_log.read_text(encoding="utf-8").splitlines() == ["start:Gateway"]
     expected_version = yaml.safe_load((checkout / "config.example.yaml").read_text(encoding="utf-8"))["config_version"]
     upgraded = yaml.safe_load((checkout / "config.yaml").read_text(encoding="utf-8"))
+    assert (checkout / "config.yaml.bak").read_bytes() == original_config
     assert upgraded["config_version"] == expected_version
     assert upgraded["database"]["backend"] == "postgres"
 
@@ -387,7 +393,7 @@ def test_serve_same_version_flow_style_config_syncs_extras_on_first_pass(tmp_pat
     import yaml
 
     bash = require_script_bash()
-    checkout = tmp_path / "checkout"
+    checkout = tmp_path / "中文 checkout"
     scripts = checkout / "scripts"
     scripts.mkdir(parents=True)
     (checkout / "backend").mkdir()

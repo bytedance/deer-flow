@@ -113,7 +113,7 @@ def test_deploy_reads_uv_extras_from_selected_env_file(tmp_path):
         cwd=worktree,
         env=env,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         check=False,
         timeout=30,
     )
@@ -151,7 +151,7 @@ def test_compose_uses_selected_env_for_gateway_and_provisioner(tmp_path, use_sel
         [docker, "compose", "--env-file", str(selected if use_selector else worktree / ".env"), "-f", str(worktree / "docker/docker-compose.yaml"), "config", "--format", "json"],
         cwd=worktree,
         env=env,
-        text=True,
+        encoding="utf-8",
         capture_output=True,
         check=False,
         timeout=30,
@@ -291,7 +291,7 @@ def _run_rendering_deploy(tmp_path: Path, worktree: Path, *, command: str = "sta
     )
     env.update(shell_env or {})
     entry = [str(worktree / "scripts" / "docker.sh"), "logs", "--prod"] if command == "logs" else [str(worktree / "scripts" / "deploy.sh"), command]
-    result = subprocess.run([BASH, *entry], cwd=cwd or worktree, env=env, text=True, capture_output=True, check=False, timeout=180)
+    result = subprocess.run([BASH, *entry], cwd=cwd or worktree, env=env, encoding="utf-8", capture_output=True, check=False, timeout=180)
     return result, rendered, action_args, calls
 
 
@@ -320,6 +320,20 @@ def _mounted_locations(project: dict) -> dict[str, str]:
 
 def _same_path(left: str | Path, right: str | Path) -> bool:
     return Path(left).resolve() == Path(right).resolve()
+
+
+def _native_docker_arg(value: str) -> str:
+    """Translate paths captured by the Bash stub before native Docker sees them."""
+    if os.name != "nt" or not value.startswith("/"):
+        return value
+    result = subprocess.run(
+        [BASH, "-c", 'cygpath -m "$1"', "bash", value],
+        capture_output=True,
+        encoding="utf-8",
+        check=True,
+        timeout=10,
+    )
+    return result.stdout.rstrip("\n")
 
 
 def _assert_stack_uses(project: dict, up_args: list[str], locations: dict[str, Path], worktree: Path) -> None:
@@ -358,7 +372,7 @@ def _render_directly(env_file: Path, worktree: Path) -> dict:
     env = {key: value for key, value in os.environ.items() if key not in PATH_KEYS}
     env.update(BETTER_AUTH_SECRET="direct", DEER_FLOW_INTERNAL_AUTH_TOKEN="direct")
     command = [_real_docker(), "compose", "--env-file", str(env_file), "-f", str(worktree / "docker" / "docker-compose.yaml"), "config", "--format", "json"]
-    return json.loads(subprocess.run(command, cwd=worktree, env=env, text=True, capture_output=True, check=True, timeout=60).stdout)
+    return json.loads(subprocess.run(command, cwd=worktree, env=env, encoding="utf-8", capture_output=True, check=True, timeout=60).stdout)
 
 
 @pytest.mark.parametrize(
@@ -367,7 +381,7 @@ def _render_directly(env_file: Path, worktree: Path) -> dict:
         ("default", "plain", "operator"),
         ("selected", "plain", "operator"),
         ("default", "compose-forms", "operator"),
-        ("default", "plain", "operator dir & <long> name that runs well past eighty columns of rendered yaml"),
+        ("default", "plain", f"operator 部署 dir & {'(long)' if os.name == 'nt' else '<long>'} name that runs well past eighty columns of rendered yaml"),
         ("default", "single-quoted", "operator $HOME $$ dir"),
         pytest.param("default", "escaped", "operator\ttab dir", marks=pytest.mark.skipif(os.name == "nt", reason="Windows file names cannot hold a tab")),
     ],
@@ -508,7 +522,8 @@ def test_deploy_down_uses_selected_paths_without_preparing_missing_mounts(tmp_pa
     )
 
     assert args[-1] == "down"
-    assert _same_path(args[args.index("--env-file") + 1], profile)
+    selected = args[args.index("--env-file") + 1]
+    assert _same_path(_native_docker_arg(selected), profile)
     for key, mounted in _mounted_locations(project).items():
         assert _same_path(mounted, worktree / relative_paths[key])
     assert not (worktree / "runtime-state").exists()
@@ -589,7 +604,7 @@ def test_bundled_postgres_initializes_a_database_scoped_login(tmp_path):
     command = [docker, "compose", "-p", f"deerflow-test-{uuid4().hex}", "-f", str(base), "-f", str(directory / "docker-compose.postgres.yaml")]
 
     def compose(*args):
-        return subprocess.run([*command, *args], env=env, cwd=directory, capture_output=True, text=True, check=True, timeout=90).stdout.strip()
+        return subprocess.run([*command, *args], env=env, cwd=directory, capture_output=True, encoding="utf-8", check=True, timeout=90).stdout.strip()
 
     image = compose("config", "--images", "postgres")
     if subprocess.run([docker, "image", "inspect", image], capture_output=True, timeout=15).returncode:
