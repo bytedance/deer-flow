@@ -331,6 +331,14 @@ def _remote_url_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
+def _is_json_text(text: str) -> bool:
+    try:
+        json.loads(text)
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
 def _detect_refs_in_text(text: str) -> list[dict[str, str]]:
     """Conservatively detect file paths and remote file URLs in free text."""
     refs: list[dict[str, str]] = []
@@ -339,6 +347,7 @@ def _detect_refs_in_text(text: str) -> list[dict[str, str]]:
     remaining_urls = iter(url_spans)
     url_start, url_end = next(remaining_urls, (len(text), len(text)))
     labels = _sandbox_link_labels(text)
+    is_json: bool | None = None
     cursor = 0
     line_end = 0
     while (start := text.find(_SANDBOX_PATH_PREFIX, cursor)) != -1:
@@ -363,6 +372,15 @@ def _detect_refs_in_text(text: str) -> list[dict[str, str]]:
             assert span_end is not None
             raw = text[start:span_end]
             cursor = span_end
+            if r"\u" in raw:
+                # Check the enclosing result once so literal backslashes in prose survive.
+                if is_json is None:
+                    is_json = _is_json_text(text)
+                if is_json:
+                    try:
+                        raw = json.loads(f'"{raw}"')
+                    except ValueError:
+                        continue
         elif (destination := _sandbox_link_destination(text, start, line_end)) is not None:
             raw, cursor = destination
         elif (label_end := labels.get(start)) is not None and label_end <= line_end:
