@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from contextlib import closing
 
 import httpx
 import pytest
@@ -601,6 +602,12 @@ class TestMem0ManagerGetContext:
 
 
 class TestMem0ManagerSearch:
+    def test_search_skips_non_positive_top_k(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda *_: pytest.fail("Unexpected mem0 request"))
+        with closing(Mem0Manager(backend_config={})) as mgr:
+            assert mgr.search("sports", top_k=0, user_id="u1") == []
+            assert mgr.search("sports", top_k=-1, user_id="u1") == []
+
     def test_maps_results_to_backend_neutral_shape(self) -> None:
         mgr, fake = _manager()
         fake.search_results = [

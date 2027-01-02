@@ -304,6 +304,8 @@ class HonchoMemoryManager(MemoryManager):
         fact CRUD is unsupported, so no other write path can set it either. A
         ``category`` query therefore returns empty results in this backend
         until the write path gains category support."""
+        if top_k <= 0:
+            return []
         workspace = self._workspace(user_id)
         if workspace is None:
             return []

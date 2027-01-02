@@ -323,7 +323,8 @@ class OpenVikingMemoryManager(MemoryManager):
         agent_name: str | None = None,
         category: str | None = None,
     ) -> list[dict[str, Any]]:
-        if not query.strip() or not self._begin_operation():
+        top_k = int(top_k)
+        if not query.strip() or top_k <= 0 or not self._begin_operation():
             return []
         entry: _ScopedClientEntry | None = None
         try:
@@ -337,7 +338,7 @@ class OpenVikingMemoryManager(MemoryManager):
             retriever = copy.copy(entry.retriever)
             retriever.search_mode = "find"
             retriever.session_id = None
-            retriever.limit = max(1, min(int(top_k), 100))
+            retriever.limit = min(top_k, 100)
             if category:
                 retriever.filter = {
                     "op": "must",

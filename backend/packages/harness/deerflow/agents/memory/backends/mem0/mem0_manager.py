@@ -317,6 +317,8 @@ class Mem0Manager(MemoryManager):
         agent_name: str | None = None,
         category: str | None = None,
     ) -> list[dict[str, Any]]:
+        if top_k <= 0:
+            return []
         filters = _build_filters(user_id=user_id, agent_name=agent_name)
         if filters is None:
             return []

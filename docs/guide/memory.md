@@ -17,6 +17,9 @@ Model-native reasoning text may still use another language.
 Scheduled runs and MCP task notification runs do not inherit this preference;
 their replies and memory updates continue to infer language from run messages.
 
+When `top_k` is zero or negative, `MemoryManager.search()` and `asearch()` return
+an empty list. The built-in remote backends skip the search request.
+
 Mem0 search and management reads apply `failure_policy.read` to invalid record
 scores, categories, and metadata. `fail_open` returns an empty result;
 `fail_closed` reports a read error. A malformed later record never returns a
