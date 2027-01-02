@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections import Counter
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -302,7 +301,6 @@ class TestAuthorizationGuardrailWiring:
         from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
         from deerflow.config import paths as paths_module
-        from deerflow.guardrails.provider import GuardrailDecision, GuardrailReason
 
         monkeypatch.setattr(paths_module, "get_paths", lambda: paths_module.Paths(base_dir=tmp_path))
 
@@ -313,52 +311,19 @@ class TestAuthorizationGuardrailWiring:
         lock = threading.Lock()
         per_tool_order: dict[str, list[str]] = {name: [] for name in ("rbac_blocked", "guardrail_blocked", "safe_tool")}
 
-        class _SelectiveAuthzProvider:
-            name = "selective_authz"
+        def _record_evaluate(provider, label: str) -> None:
+            original_evaluate = provider.evaluate
 
-            def __init__(self):
-                self.seen: list[str] = []
-
-            def authorize(self, request):
+            def _wrapped(request):
                 with lock:
-                    self.seen.append(request.target)
-                    per_tool_order[request.target].append("authz")
-                if request.target == "rbac_blocked":
-                    return AuthzDecision(allow=False, reasons=[AuthzReason(code="authz.denied", message="rbac denied")])
-                return AuthzDecision(allow=True)
+                    per_tool_order[request.tool_name].append(label)
+                return original_evaluate(request)
 
-            async def aauthorize(self, request):
-                return self.authorize(request)
-
-            def filter_resources(self, principal, resource_type, candidates):
-                return list(candidates)
-
-        class _SelectiveGuardrail:
-            name = "selective_guardrail"
-            version = "1.0"
-
-            def __init__(self):
-                self.seen: list[str] = []
-
-            def evaluate(self, request):
-                with lock:
-                    self.seen.append(request.tool_name)
-                    per_tool_order[request.tool_name].append("guardrail")
-                if request.tool_name == "guardrail_blocked":
-                    return GuardrailDecision(allow=False, reasons=[GuardrailReason(code="guardrail.denied", message="policy denied")])
-                return GuardrailDecision(allow=True)
-
-            async def aevaluate(self, request):
-                return self.evaluate(request)
-
-        authz = _SelectiveAuthzProvider()
-        guardrail = _SelectiveGuardrail()
-        executed: list[str] = []
+            monkeypatch.setattr(provider, "evaluate", _wrapped)
 
         def _make_recording_tool(name: str) -> StructuredTool:
             def _run() -> str:
                 with lock:
-                    executed.append(name)
                     per_tool_order[name].append("tool")
                 return f"ok:{name}"
 
@@ -367,19 +332,27 @@ class TestAuthorizationGuardrailWiring:
         config = _app_config(
             authorization=AuthorizationConfig(
                 enabled=True,
-                provider=AuthorizationProviderConfig(use="unused:Provider"),
+                provider=AuthorizationProviderConfig(
+                    use="deerflow.authz.rbac:RbacAuthorizationProvider",
+                    config={"roles": {"user": {"tools": {"allow": "*", "deny": ["rbac_blocked"]}}}},
+                ),
             ),
             guardrails=GuardrailsConfig(
                 enabled=True,
                 provider=GuardrailProviderConfig(
                     use="deerflow.guardrails.builtin:AllowlistProvider",
-                    config={"allowed_tools": ["rbac_blocked", "guardrail_blocked", "safe_tool"]},
+                    config={"denied_tools": ["guardrail_blocked"]},
                 ),
             ),
         )
-        middlewares = build_lead_runtime_middlewares(app_config=config, authorization_provider=authz)
+        middlewares = build_lead_runtime_middlewares(app_config=config)
         guardrails = [middleware for middleware in middlewares if isinstance(middleware, GuardrailMiddleware)]
-        guardrails[1].provider = guardrail
+        assert len(guardrails) == 2
+        assert isinstance(guardrails[0].provider, GuardrailAuthorizationAdapter)
+        assert isinstance(guardrails[0].provider._provider, RbacAuthorizationProvider)
+        assert type(guardrails[1].provider).__name__ == "AllowlistProvider"
+        _record_evaluate(guardrails[0].provider, "authz")
+        _record_evaluate(guardrails[1].provider, "guardrail")
 
         model = _ToolBindingFakeModel(
             responses=[
@@ -406,11 +379,8 @@ class TestAuthorizationGuardrailWiring:
         tool_messages = {msg.tool_call_id: msg for msg in result["messages"] if isinstance(msg, ToolMessage)}
 
         assert tool_messages["call-rbac"].status == "error" and "authz.denied" in tool_messages["call-rbac"].content
-        assert tool_messages["call-guardrail"].status == "error" and "guardrail.denied" in tool_messages["call-guardrail"].content
+        assert tool_messages["call-guardrail"].status == "error" and "oap.tool_not_allowed" in tool_messages["call-guardrail"].content
         assert tool_messages["call-safe"].content == "ok:safe_tool"
-        assert executed == ["safe_tool"]
-        assert Counter(authz.seen) == Counter(["rbac_blocked", "guardrail_blocked", "safe_tool"])
-        assert Counter(guardrail.seen) == Counter(["guardrail_blocked", "safe_tool"])
         assert per_tool_order == {
             "rbac_blocked": ["authz"],
             "guardrail_blocked": ["authz", "guardrail"],
