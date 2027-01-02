@@ -1898,6 +1898,34 @@ async def test_unverifiable_signature_is_never_adopted(reconciler, monkeypatch, 
 
 
 @pytest.mark.asyncio
+async def test_peer_reset_while_explicit_config_is_missing_retires_deployment(reconciler, monkeypatch, tmp_path):
+    cfg = tmp_path / "extensions_config.json"
+    pool = MCPSessionPool()
+    session_pool_module._pool = pool
+    servers = {"A": _stdio("cmd-A1")}
+    marker = _write_remote_marker(cfg, "before-discovery")
+    published = await _initialize(monkeypatch, cfg, servers, _session_log())
+    _seed_stdio_entry(pool, servers, "A")
+
+    cfg.unlink()
+    assert cache_module._current_config_state() == (None, None)
+    assert cache_module.refresh_mcp_cache_if_active() is False
+    assert cache_module.get_cached_mcp_tools() is published
+    assert session_pool_module.get_session_pool() is pool
+
+    marker.unlink()
+    assert cache_module.refresh_mcp_cache_if_active() is False
+    assert cache_module.get_cached_mcp_tools() is published
+
+    _write_remote_marker(cfg, "peer-reset-while-missing")
+    assert cache_module.refresh_mcp_cache_if_active() is True
+    assert session_pool_module.get_session_pool() is not pool
+    assert cache_module._server_tool_cache == {}
+    assert cache_module._mcp_tools_cache is None
+    assert cache_module.refresh_mcp_cache_if_active() is False
+
+
+@pytest.mark.asyncio
 async def test_config_deleted_after_load_keeps_last_known_good_tools(reconciler, monkeypatch, tmp_path):
     """The fail-soft contract for a deleted config survives reconciliation."""
     cfg = tmp_path / "extensions_config.json"

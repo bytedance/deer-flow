@@ -614,14 +614,14 @@ def _plan_mcp_reconciliation_locked() -> _McpReconciliation | None:
 
     current_path, current_signature = _current_config_state()
 
-    # A reset marker is independent of configuration bytes.  It exists so an
-    # administrator can refresh a remote server's changed ``tools/list`` in
-    # every Gateway worker without fabricating a config edit.  Missing current
-    # config keeps the existing last-known-good behavior below: there is no
-    # reliable shared directory to consult in that state.
-    if current_path is not None:
-        current_reset_signature = _current_cache_reset_marker_signature(current_path)
-        if current_reset_signature != _cache_reset_marker_signature:
+    # A peer can publish a reset while the config is temporarily missing.
+    # The last published catalog still belongs to its original directory.
+    # A missing mount can also hide the marker; absence alone is not a reset
+    # while we are serving the last-known-good config.
+    marker_path = current_path if current_path is not None else _config_path
+    if marker_path is not None:
+        current_reset_signature = _current_cache_reset_marker_signature(marker_path)
+        if current_reset_signature != _cache_reset_marker_signature and (current_path is not None or current_reset_signature is not None):
             logger.info("Shared MCP cache reset generation changed; cache is stale")
             return _McpReconciliation(_RECONCILE_FULL)
 
