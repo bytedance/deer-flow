@@ -317,6 +317,58 @@ async def test_manual_retry_adds_to_the_failed_attempts_token_usage(tmp_path) ->
 
 
 @pytest.mark.asyncio
+async def test_manual_retry_keeps_legacy_usage_dated_before_attempt_records(tmp_path) -> None:
+    repo = await _repo(tmp_path)
+    await _create(repo, count=1, max_live=1, max_running=1, max_attempts=1)
+    old = datetime.now(UTC) - timedelta(days=3)
+    failed = (await repo.claim_items(now=old, lease_owner="worker-1", lease_seconds=60, limit=1))[0]
+    await _finalize(
+        repo,
+        failed["id"],
+        "worker-1",
+        succeeded=False,
+        token_usage={"input_tokens": 600, "output_tokens": 100, "total_tokens": 700},
+        at=old,
+    )
+
+    # Simulate usage stored before per-attempt details existed.
+    async with repo._sf() as session:
+        row = await session.get(SubagentBatchItemRow, failed["id"])
+        assert row is not None and row.token_usage is not None
+        usage = dict(row.token_usage)
+        usage.pop("attempts", None)
+        row.token_usage = usage
+        await session.commit()
+
+    def legacy(entries):
+        return [(entry["at"], entry["total_tokens"], entry["model_name"]) for entry in entries]
+
+    assert legacy(await repo.list_item_token_usage(user_id="user-1")) == [(old, 700, "model-a")]
+    assert await repo.retry_item("batch-1", failed["id"], user_id="user-1") is not None
+    # The pending retry must not move the historical tokens to today.
+    assert legacy(await repo.list_item_token_usage(user_id="user-1")) == [(old, 700, "model-a")]
+
+    now = datetime.now(UTC)
+    again = (await repo.claim_items(now=now, lease_owner="worker-2", lease_seconds=60, limit=1))[0]
+    assert await repo.finalize_item(
+        again["id"],
+        lease_owner="worker-2",
+        succeeded=True,
+        result="done",
+        result_preview="done",
+        result_truncated=False,
+        error=None,
+        stop_reason=None,
+        token_usage={"total_tokens": 300},
+        model_name="model-b",
+        completed_at=now,
+    )
+    assert sorted(legacy(await repo.list_item_token_usage(user_id="user-1"))) == sorted(
+        [(old, 700, "model-a"), (now, 300, "model-b")]
+    )
+
+
+@pytest.mark.asyncio
 async def test_item_token_usage_lists_items_with_usage_by_owner_thread_and_time(tmp_path) -> None:
     repo = await _repo(tmp_path)
     await _create(repo, count=2, max_live=2, max_running=2)
