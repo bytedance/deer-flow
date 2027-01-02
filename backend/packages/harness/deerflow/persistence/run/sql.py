@@ -237,6 +237,7 @@ class RunRepository(RunStore):
         evidence_agent_id: str | None = None,
         idempotency_request: dict[str, Any] | None = None,
         recovery: RunRecovery | None = None,
+        rolled_back: bool = False,
     ):
         """Insert or update a run row.
 
@@ -283,6 +284,8 @@ class RunRepository(RunStore):
                 await session.rollback()
                 return existing
             if row is None:
+                if rolled_back and status == "error":
+                    values.update(cancel_action="rollback", cancel_requested_at=now)
                 if recovery is not None and recovery.updated_at is not None:
                     values["updated_at"] = datetime.fromisoformat(recovery.updated_at)
                 row = RunRow(run_id=run_id, created_at=created, evidence_seal_state="pending", run_incarnation=uuid4().hex, producer_epoch=uuid4().hex, producer_state="open", **values)
@@ -524,8 +527,11 @@ class RunRepository(RunStore):
             result = await session.execute(stmt)
             return {row.run_id: self._row_to_dict(row) for row in result.scalars()}
 
-    async def update_status(self, run_id, status, *, error=None, stop_reason=None, goal_verdict=None, final_output=None, pause_metadata=None, owner_worker_id=None) -> bool:
+    async def update_status(self, run_id, status, *, error=None, stop_reason=None, goal_verdict=None, final_output=None, pause_metadata=None, owner_worker_id=None, rolled_back=False) -> bool:
         values: dict[str, Any] = {"status": status, "updated_at": datetime.now(UTC)}
+        if rolled_back and status == "error":
+            values["cancel_action"] = func.coalesce(RunRow.cancel_action, "rollback")
+            values["cancel_requested_at"] = func.coalesce(RunRow.cancel_requested_at, values["updated_at"])
         if error is not None:
             values["error"] = error
         if stop_reason is not None:
@@ -761,6 +767,8 @@ class RunRepository(RunStore):
         goal_verdict: dict[str, Any] | None = None,
         final_output: dict[str, Any] | None = None,
         pause_metadata: dict[str, Any] | None = None,
+        stop_reason: str | None = None,
+        rolled_back: bool = False,
     ) -> bool:
         """Update status + token usage + convenience fields on run completion.
 
@@ -788,6 +796,11 @@ class RunRepository(RunStore):
             # after the status commit. Check the old status in the same UPDATE.
             now = datetime.now(UTC)
             values["updated_at"] = case((RunRow.status == status, RunRow.updated_at), else_=now) if status in SETTLED_TOKEN_RUN_STATUSES else now
+            if stop_reason is not None:
+                values["stop_reason"] = case((RunRow.status != status, stop_reason), else_=RunRow.stop_reason)
+            if rolled_back and status == "error":
+                values["cancel_action"] = case((RunRow.status != status, func.coalesce(RunRow.cancel_action, "rollback")), else_=RunRow.cancel_action)
+                values["cancel_requested_at"] = case((RunRow.status != status, func.coalesce(RunRow.cancel_requested_at, now)), else_=RunRow.cancel_requested_at)
             if error is not None:
                 values["error"] = error
             if goal_verdict is not None:
