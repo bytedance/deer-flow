@@ -6110,3 +6110,77 @@ def test_aio_sandbox_file_operation_lock_key_canonicalizes_symlink_aliases(tmp_p
 
     # Symlink loops terminate gracefully and fall back to the normalized virtual path.
     assert lead.file_operation_lock_key("/mnt/user-data/workspace/loop-a") == ("thread:2:u1:t1", "/mnt/user-data/workspace/loop-a")
+
+
+def test_aio_sandbox_unifies_builtin_thread_mount_and_configured_local_bind_lock_keys(tmp_path, monkeypatch):
+    """Local AIO built-in thread mounts and configured binds to the same host dir share one lock; remote keeps thread fallback."""
+    from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
+    from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
+    from deerflow.sandbox.file_operation_lock import get_file_operation_lock
+
+    thread_id = "thread-unified"
+    user_id = "alice"
+    provider = _make_provider(tmp_path)
+    provider._config["thread_data_mounts"] = True
+    workspace_host_dir = next(host_dir for host_dir, container_path, _ro in provider._get_thread_mounts(thread_id, user_id=user_id) if container_path == "/mnt/user-data/workspace")
+    provider._config["mounts"] = [
+        SimpleNamespace(host_path=workspace_host_dir, container_path="/mnt/project", read_only=False),
+    ]
+    provider._lock = threading.Lock()
+    provider._sandbox_infos = {}
+    provider._warm_pool = {}
+    provider._thread_sandboxes = {}
+    provider._last_activity = {}
+    provider._acquire_inflight = {}
+    monkeypatch.setattr(provider, "_check_sandbox_reuse_policy", lambda info, uid: None)
+    monkeypatch.setattr(provider, "_publish_ownership", lambda sandbox_id: 1)
+
+    sb_a_id = provider._register_created_sandbox(
+        thread_id,
+        "aio-local-a",
+        SandboxInfo(sandbox_id="aio-local-a", sandbox_url="http://127.0.0.1:8101"),
+        user_id=user_id,
+    )
+    sb_b_id = provider._register_created_sandbox(
+        SkillSandboxScope(thread_id, {"specialist"}),
+        "aio-local-b",
+        SandboxInfo(sandbox_id="aio-local-b", sandbox_url="http://127.0.0.1:8102"),
+        user_id=user_id,
+    )
+    sb_a = provider.get(sb_a_id)
+    sb_b = provider.get(sb_b_id)
+    assert sb_a is not None and sb_b is not None
+
+    ws_key = sb_a.file_operation_lock_key("/mnt/user-data/workspace/a.txt")
+    bind_key = sb_b.file_operation_lock_key("/mnt/project/a.txt")
+    assert ws_key[0] == "aio-mount"
+    assert ws_key == bind_key
+    ws_lock = get_file_operation_lock(sb_a, "/mnt/user-data/workspace/a.txt")
+    bind_lock = get_file_operation_lock(sb_b, "/mnt/project/a.txt")
+    assert ws_lock is bind_lock
+    with ws_lock:
+        assert not bind_lock.acquire(blocking=False)
+
+    # Remote backends cannot see host paths and keep the thread-scoped fallback.
+    remote_provider = _make_provider(tmp_path)
+    remote_provider._config["thread_data_mounts"] = None
+    remote_provider._config["mounts"] = provider._config["mounts"]
+    remote_provider._backend = RemoteSandboxBackend.__new__(RemoteSandboxBackend)
+    remote_provider._lock = threading.Lock()
+    remote_provider._sandbox_infos = {}
+    remote_provider._warm_pool = {}
+    remote_provider._thread_sandboxes = {}
+    remote_provider._last_activity = {}
+    remote_provider._acquire_inflight = {}
+    monkeypatch.setattr(remote_provider, "_check_sandbox_reuse_policy", lambda info, uid: None)
+    monkeypatch.setattr(remote_provider, "_publish_ownership", lambda sandbox_id: 1)
+
+    remote_id = remote_provider._register_created_sandbox(
+        thread_id,
+        "aio-remote-u",
+        SandboxInfo(sandbox_id="aio-remote-u", sandbox_url="http://127.0.0.1:8103"),
+        user_id=user_id,
+    )
+    remote_sb = remote_provider.get(remote_id)
+    assert remote_sb is not None
+    assert remote_sb.file_operation_lock_key("/mnt/user-data/workspace/a.txt")[0].startswith("thread:")

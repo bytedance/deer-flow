@@ -18,7 +18,6 @@ import errno
 import hashlib
 import logging
 import math
-import os
 import re
 import signal
 import threading
@@ -53,6 +52,7 @@ from deerflow.integrations.lark_cli import (
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.sandbox.acquire_serialization import AcquireSerializer
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError, SandboxRecoveryDeferredError, SandboxRuntimeError
+from deerflow.sandbox.file_operation_lock import canonicalize_local_lock_path
 from deerflow.sandbox.identity import derive_sandbox_scope_token
 from deerflow.sandbox.lease import discard_sandbox_lease_manager, get_sandbox_lease_manager, run_sync_lifecycle_operation
 from deerflow.sandbox.ownership import (
@@ -2169,7 +2169,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         if re.match(r"^[A-Za-z]:[\\/]", raw_host) or raw_host.startswith("\\\\") or "\\" in raw_host:
             return str(PureWindowsPath(raw_host)).lower()
         try:
-            return os.path.normcase(os.path.realpath(raw_host))
+            return canonicalize_local_lock_path(raw_host)
         except (OSError, ValueError):
             return raw_host.rstrip("/") or "/"
 
@@ -2186,11 +2186,13 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
     def _shared_writable_mounts(
         self,
         *,
+        thread_id: str | None = None,
         user_id: str | None = None,
         lark_cli_broker: bool | None = None,
     ) -> tuple[tuple[str, str], ...]:
         is_remote = isinstance(self._backend, RemoteSandboxBackend)
         shared_by_container: dict[str, str] = {}
+        effective_user_id = self._effective_acquire_user_id(user_id)
         if not is_remote:
             mounts = self._config.get("mounts") or ()
             built_in_thread_children = (
@@ -2218,6 +2220,26 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                     continue
                 shared_by_container[normalized_container] = self._normalize_host_lock_path(str(host_path))
 
+            # For local containers where the backing host directories of built-in
+            # thread-data mounts are known, register them in the same host-path
+            # mount map so a configured writable bind pointing to the same host
+            # directory (e.g. /mnt/project -> host workspace dir) unifies on the
+            # same ("aio-mount", host_path) lock key. Remote backends keep the
+            # thread-scoped fallback since host directories are not local.
+            if thread_id and self.uses_thread_data_mounts:
+                try:
+                    paths = get_paths()
+                    data_thread_id = sandbox_data_thread_id(thread_id)
+                    built_in_host_mounts = (
+                        (f"{VIRTUAL_PATH_PREFIX}/workspace", paths.host_sandbox_work_dir(data_thread_id, user_id=effective_user_id)),
+                        (f"{VIRTUAL_PATH_PREFIX}/uploads", paths.host_sandbox_uploads_dir(data_thread_id, user_id=effective_user_id)),
+                        (f"{VIRTUAL_PATH_PREFIX}/outputs", paths.host_sandbox_outputs_dir(data_thread_id, user_id=effective_user_id)),
+                    )
+                    for container_root, host_dir in built_in_host_mounts:
+                        shared_by_container[container_root] = self._normalize_host_lock_path(str(host_dir))
+                except Exception:
+                    pass
+
         # Include provider-generated writable per-user mounts (Lark CLI data/locks)
         # without creating directories on disk during lock wiring. Remote
         # provisioner-backed sandboxes mount these into the sandbox in Pattern A
@@ -2225,7 +2247,6 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         if not (is_remote and lark_cli_broker is True):
             try:
                 paths = get_paths()
-                effective_user_id = self._effective_acquire_user_id(user_id)
                 config_dir = paths.host_user_integration_config_dir(effective_user_id, LARK_CLI_INTEGRATION_ID)
                 generated_writable_mounts = (
                     (join_host_path(config_dir, "locks"), LARK_CLI_SANDBOX_LOCKS_DIR),
@@ -2275,7 +2296,11 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             return
         effective_user_id = self._effective_acquire_user_id(user_id)
         scope = f"thread:{len(effective_user_id)}:{effective_user_id}:{sandbox_data_thread_id(thread_id)}" if thread_id and self._shares_thread_data_volume() else None
-        shared_mounts = self._shared_writable_mounts(user_id=effective_user_id, lark_cli_broker=sandbox.lark_cli_broker)
+        shared_mounts = self._shared_writable_mounts(
+            thread_id=thread_id,
+            user_id=effective_user_id,
+            lark_cli_broker=sandbox.lark_cli_broker,
+        )
         sandbox.set_shared_data_scope(
             scope,
             shared_mounts=shared_mounts,

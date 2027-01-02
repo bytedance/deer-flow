@@ -23,6 +23,7 @@ from deerflow.config.paths import VIRTUAL_PATH_PREFIX
 from deerflow.sandbox.command_scope import COMMAND_OWNER_ENV, current_command_scope
 from deerflow.sandbox.download import DEFAULT_DOWNLOAD_LIMIT, download_limit
 from deerflow.sandbox.env_policy import build_sandbox_env
+from deerflow.sandbox.file_operation_lock import canonicalize_local_lock_path
 from deerflow.sandbox.local.list_dir import list_dir
 from deerflow.sandbox.path_patterns import PATH_START_BOUNDARY, replace_output_path_matches
 from deerflow.sandbox.sandbox import CommandOutput, Sandbox, _validate_extra_env
@@ -721,11 +722,13 @@ class LocalSandbox(Sandbox):
         sandboxes with different ``SkillSandboxScope`` IDs, or threads sharing
         a custom mount) mutate the same host filesystem, so keying by the
         canonical resolved path serializes concurrent edits across sandbox IDs
-        and equivalent virtual/host path spellings.
+        and equivalent virtual/host path spellings (including case aliases on
+        case-insensitive volumes while keeping distinct files separate on
+        case-sensitive volumes).
         """
         try:
             resolved = self._resolve_path(path)
-            canonical = os.path.normcase(os.path.realpath(resolved))
+            canonical = canonicalize_local_lock_path(resolved)
         except (OSError, ValueError):
             return super().file_operation_lock_key(path)
         return ("local-path", canonical)

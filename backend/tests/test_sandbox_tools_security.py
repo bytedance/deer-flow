@@ -2415,6 +2415,66 @@ def test_local_sandbox_file_operation_lock_keys_share_backing_file_and_isolate_t
     assert lock_mount_t1 is lock_mount_t2
 
 
+def test_local_sandbox_file_operation_lock_respects_filesystem_case_sensitivity(tmp_path) -> None:
+    """Local file locks unify case aliases on case-insensitive volumes and separate distinct files on case-sensitive ones."""
+    from deerflow.sandbox.file_operation_lock import get_file_operation_lock
+    from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    lower_file = ws / "shared.txt"
+    upper_file = ws / "SHARED.TXT"
+    lower_file.write_text("alpha=0\nbeta=0\n", encoding="utf-8")
+
+    try:
+        is_case_insensitive = os.path.samefile(lower_file, upper_file)
+    except OSError:
+        is_case_insensitive = False
+
+    sb_a = LocalSandbox(
+        "local:alice:skill.alpha",
+        path_mappings=[PathMapping(container_path="/mnt/user-data/workspace", local_path=str(ws))],
+    )
+    sb_b = LocalSandbox(
+        "local:alice:skill.beta",
+        path_mappings=[PathMapping(container_path="/mnt/user-data/workspace", local_path=str(ws))],
+    )
+
+    lock_lower = get_file_operation_lock(sb_a, "/mnt/user-data/workspace/shared.txt")
+    lock_upper = get_file_operation_lock(sb_b, "/mnt/user-data/workspace/SHARED.TXT")
+    lock_new_lower = get_file_operation_lock(sb_a, "/mnt/user-data/workspace/new.txt")
+    lock_new_upper = get_file_operation_lock(sb_b, "/mnt/user-data/workspace/NEW.TXT")
+
+    if is_case_insensitive:
+        assert lock_lower is lock_upper
+        assert lock_new_lower is lock_new_upper
+    else:
+        upper_file.write_text("distinct\n", encoding="utf-8")
+        assert not os.path.samefile(lower_file, upper_file)
+        assert lock_lower is not lock_upper
+        assert lock_new_lower is not lock_new_upper
+
+
+def test_local_sandbox_file_operation_lock_case_sensitivity_branches(tmp_path, monkeypatch) -> None:
+    """Exercise both case-insensitive and case-sensitive canonicalization branches regardless of host FS."""
+    from deerflow.sandbox import file_operation_lock as lock_mod
+    from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "shared.txt").write_text("data", encoding="utf-8")
+    sb = LocalSandbox(
+        "local:alice:skill.alpha",
+        path_mappings=[PathMapping(container_path="/mnt/user-data/workspace", local_path=str(ws))],
+    )
+
+    monkeypatch.setattr(lock_mod.os.path, "samefile", lambda _a, _b: True)
+    assert sb.file_operation_lock_key("/mnt/user-data/workspace/shared.txt") == sb.file_operation_lock_key("/mnt/user-data/workspace/SHARED.TXT")
+
+    monkeypatch.setattr(lock_mod.os.path, "samefile", lambda _a, _b: False)
+    assert sb.file_operation_lock_key("/mnt/user-data/workspace/shared.txt") != sb.file_operation_lock_key("/mnt/user-data/workspace/SHARED.TXT")
+
+
 @pytest.mark.parametrize(
     "path",
     [
