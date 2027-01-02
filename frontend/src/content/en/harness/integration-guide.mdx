@@ -164,7 +164,7 @@ Set `DEER_FLOW_CONFIG_PATH` before constructing the client and keep it set for s
 
 ## MCP server integration
 
-DeerFlow can expose its agent as an MCP server, allowing other MCP-compatible systems to call it as a tool. Refer to the DeerFlow repository for MCP server integration examples.
+DeerFlow does not currently ship a runnable MCP server that exposes its agent as a tool. The MCP server code in `backend/packages/harness/deerflow/capabilities/business.py` serves DingTalk, WeCom and HubSpot tools; it is not an agent server. To connect DeerFlow to external MCP servers as a client, see [MCP integration](/docs/harness/mcp).
 
 <Cards num={2}>
   <Cards.Card title="Customization" href="/docs/harness/customization" />

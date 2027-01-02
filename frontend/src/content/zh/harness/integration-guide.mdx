@@ -147,6 +147,10 @@ client = DeerFlowClient()
 
 在创建客户端前设置 `DEER_FLOW_CONFIG_PATH`，并在后续调用期间保留该设置，因为客户端运行时会再次解析配置路径。
 
+## MCP 服务器集成
+
+DeerFlow 目前没有内置可将 Agent 作为 MCP 工具对外提供的可运行 MCP 服务器。`backend/packages/harness/deerflow/capabilities/business.py` 中的 MCP 服务器仅提供钉钉、企业微信和 HubSpot 工具，并不是 Agent 服务器。如需让 DeerFlow 作为客户端连接外部 MCP 服务器，请参阅 [MCP 集成](/docs/harness/mcp)。
+
 <Cards num={2}>
   <Cards.Card title="自定义与扩展" href="/docs/harness/customization" />
   <Cards.Card title="配置" href="/docs/harness/configuration" />
