@@ -82,6 +82,7 @@ _BLOCKED_TAG_NAMES: frozenset[str] = frozenset(
         "clarification_system",
         "critical_reminders",
         "response_style",
+        "source_fidelity",
         "citations",
         "current_uploads",
         "subagent_system",
