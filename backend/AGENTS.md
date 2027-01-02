@@ -35,6 +35,7 @@ make test-blocking-io   # strict blocking-I/O suite
 make test-bundled-extensions  # behavior suites of bundled examples (not in make test)
 make lint
 make format
+make benchmark          # deterministic offline runtime/config microbenchmarks
 make test-live          # calls real APIs; needs DEER_FLOW_RUN_LIVE_TESTS=1
 ```
 
