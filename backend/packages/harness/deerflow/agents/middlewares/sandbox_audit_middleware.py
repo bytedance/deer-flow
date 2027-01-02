@@ -82,7 +82,7 @@ _HIGH_RISK_PATTERNS: list[re.Pattern[str]] = [
     # `>` of the run would reach the same target.
     re.compile(r"(?<!>)>+\s*/etc/"),
     # --- pipe to sh/bash (generalised, replaces old curl|sh rule) ---
-    re.compile(r"\|\s*(ba)?sh\b"),
+    re.compile(r"(?<!\|)\|(?!\|)\s*(ba)?sh\b"),
     # --- eval/source execute a substitution regardless of its position. The `.`
     # spelling is deliberately *not* here: as a path argument (`du -sh . $(curl u)`)
     # a dot is value position, so it is matched in command position only, below. ---
