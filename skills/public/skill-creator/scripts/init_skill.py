@@ -11,6 +11,7 @@ Examples:
     init_skill.py custom-skill --path /custom/location
 """
 
+import io
 import re
 import sys
 from pathlib import Path
@@ -321,4 +322,12 @@ def main():
 
 
 if __name__ == "__main__":
+    # Windows pipes may default to a legacy encoding that cannot encode progress symbols.
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="backslashreplace")
+            except (io.UnsupportedOperation, NotImplementedError, TypeError):
+                pass
     main()
