@@ -205,6 +205,7 @@ class AioSandbox(Sandbox):
             self._client = AioSandboxClient(**client_kwargs, httpx_client=direct_client)
         self._home_dir = home_dir
         self._lock = threading.Lock()
+        self._ephemeral_find_lock = threading.Lock()
         self._client_use_condition = threading.Condition(threading.Lock())
         self._active_client_ops = 0
         self._scope_registry_lock = threading.Lock()
@@ -1674,42 +1675,50 @@ class AioSandbox(Sandbox):
             finally:
                 self._lock.release()
 
-        # The default shell is busy; run in a fresh ephemeral session so we
-        # neither wait behind the lead command nor overlap its shell session.
+        # The default shell is busy; run in at most one ephemeral session at a
+        # time so concurrent directory queries stay within the single spare
+        # session slot reserved by MAX_SHELL_SESSIONS = max_running_subagents + 1.
         fallback_to_default = False
         try:
-            with self._use_client() as client:
-                ephemeral_session_id: str | None = None
-                try:
+            with self._ephemeral_find_lock:
+                # Re-check in case the lead command finished while we waited.
+                if self._lock.acquire(blocking=False):
                     try:
-                        ephemeral_session_id = self._create_shell_session(client)
-                    except ApiError as exc:
-                        if exc.status_code in (404, 405, 501):
-                            fallback_to_default = True
-                        else:
-                            raise
-                    if not fallback_to_default:
-                        exec_kwargs = dict(kwargs)
-                        exec_kwargs["id"] = ephemeral_session_id
-                        result = client.shell.exec_command(**exec_kwargs)
-                        return _validate_data(result, fence_default=False, client=client, session_id=ephemeral_session_id)
-                except httpx.TransportError as exc:
-                    logger.error(f"Failed to {op_name} in sandbox: {exc}")
-                    reason = "request timed out" if isinstance(exc, httpx.TimeoutException) else "transport failed"
-                    raise OSError(f"{error_prefix}: {reason}; {result_noun} is unknown") from exc
-                except (OSError, TimeoutError):
-                    raise
-                except Exception as e:
-                    logger.error(f"Failed to {op_name} in sandbox: {e}")
-                    raise OSError(f"{error_prefix} in sandbox: {e}") from e
-                finally:
-                    if ephemeral_session_id is not None:
-                        self._cleanup_session_best_effort(
-                            client,
-                            ephemeral_session_id,
-                            context=f"{op_name} ephemeral session",
-                            request_options=self._bounded_cleanup_request_options(),
-                        )
+                        return _run_on_default_shell()
+                    finally:
+                        self._lock.release()
+                with self._use_client() as client:
+                    ephemeral_session_id: str | None = None
+                    try:
+                        try:
+                            ephemeral_session_id = self._create_shell_session(client)
+                        except ApiError as exc:
+                            if exc.status_code in (404, 405, 429, 501):
+                                fallback_to_default = True
+                            else:
+                                raise
+                        if not fallback_to_default:
+                            exec_kwargs = dict(kwargs)
+                            exec_kwargs["id"] = ephemeral_session_id
+                            result = client.shell.exec_command(**exec_kwargs)
+                            return _validate_data(result, fence_default=False, client=client, session_id=ephemeral_session_id)
+                    except httpx.TransportError as exc:
+                        logger.error(f"Failed to {op_name} in sandbox: {exc}")
+                        reason = "request timed out" if isinstance(exc, httpx.TimeoutException) else "transport failed"
+                        raise OSError(f"{error_prefix}: {reason}; {result_noun} is unknown") from exc
+                    except (OSError, TimeoutError):
+                        raise
+                    except Exception as e:
+                        logger.error(f"Failed to {op_name} in sandbox: {e}")
+                        raise OSError(f"{error_prefix} in sandbox: {e}") from e
+                    finally:
+                        if ephemeral_session_id is not None:
+                            self._cleanup_session_best_effort(
+                                client,
+                                ephemeral_session_id,
+                                context=f"{op_name} ephemeral session",
+                                request_options=self._bounded_cleanup_request_options(),
+                            )
         except RuntimeError as exc:
             raise OSError(f"{error_prefix} in sandbox: {exc}") from exc
 

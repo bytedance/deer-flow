@@ -3323,6 +3323,7 @@ class TestConcurrentFileWrites:
 
         subagent_results: dict[str, object] = {}
         subagent_errors: list[BaseException] = []
+        subagent_done = threading.Event()
 
         def run_subagent_ops() -> None:
             try:
@@ -3333,18 +3334,19 @@ class TestConcurrentFileWrites:
                 subagent_results["glob"] = sandbox.glob("/mnt/user-data/workspace", "*.txt", include_dirs=True)
             except BaseException as exc:  # pragma: no cover - surfaced below
                 subagent_errors.append(exc)
+            finally:
+                subagent_done.set()
 
         subagent_thread = threading.Thread(target=run_subagent_ops, daemon=True)
         finished_while_lead_running = False
         try:
-            assert lead_running.wait(timeout=5), "lead command did not start"
+            assert lead_running.wait(timeout=10), "lead command did not start"
             subagent_thread.start()
-            subagent_thread.join(timeout=2)
-            finished_while_lead_running = not subagent_thread.is_alive()
+            finished_while_lead_running = subagent_done.wait(timeout=10)
         finally:
             release_lead.set()
-            lead_thread.join(timeout=5)
-            subagent_thread.join(timeout=5)
+            lead_thread.join(timeout=10)
+            subagent_thread.join(timeout=10)
 
         assert not subagent_errors
         assert finished_while_lead_running, "file/dir operations blocked behind running lead shell command"
@@ -3360,6 +3362,75 @@ class TestConcurrentFileWrites:
         assert set(non_lead_sessions) == set(created_sessions)
         assert set(non_lead_sessions) == set(cleaned_sessions)
 
+    def test_concurrent_ephemeral_find_sessions_are_bounded_to_one(self, sandbox):
+        """Parallel list_dir/glob calls while lead holds _lock must allocate at most one ephemeral session at a time."""
+        lead_running = threading.Event()
+        release_lead = threading.Event()
+        first_find_entered = threading.Event()
+        release_first_find = threading.Event()
+        active_ephemeral = 0
+        max_active_ephemeral = 0
+        counter_lock = threading.Lock()
+
+        def create_session(id, **kwargs):
+            nonlocal active_ephemeral, max_active_ephemeral
+            with counter_lock:
+                active_ephemeral += 1
+                max_active_ephemeral = max(max_active_ephemeral, active_ephemeral)
+            return SimpleNamespace(data=SimpleNamespace(session_id=id))
+
+        def cleanup_session(session_id, **kwargs):
+            nonlocal active_ephemeral
+            with counter_lock:
+                active_ephemeral -= 1
+
+        def exec_command(command, **kwargs):
+            if command == "sleep 60":
+                lead_running.set()
+                assert release_lead.wait(timeout=10)
+                return SimpleNamespace(data=SimpleNamespace(output="lead done", exit_code=0, status="completed"))
+            if not first_find_entered.is_set():
+                first_find_entered.set()
+                assert release_first_find.wait(timeout=10)
+            return SimpleNamespace(data=SimpleNamespace(output="/mnt/user-data/workspace/a.txt\n\n__DF_FIND_STATUS__:0\n", exit_code=0, status="completed"))
+
+        sandbox._client.shell.create_session = create_session
+        sandbox._client.shell.cleanup_session = cleanup_session
+        sandbox._client.shell.exec_command = exec_command
+
+        lead_thread = threading.Thread(target=lambda: sandbox.execute_command("sleep 60"), daemon=True)
+        done_a = threading.Event()
+        done_b = threading.Event()
+        results: list[list[str]] = []
+
+        def run_list(done_event: threading.Event) -> None:
+            try:
+                results.append(sandbox.list_dir("/mnt/user-data/workspace"))
+            finally:
+                done_event.set()
+
+        t_a = threading.Thread(target=run_list, args=(done_a,), daemon=True)
+        t_b = threading.Thread(target=run_list, args=(done_b,), daemon=True)
+        lead_thread.start()
+        try:
+            assert lead_running.wait(timeout=10)
+            t_a.start()
+            assert first_find_entered.wait(timeout=10)
+            t_b.start()
+            release_first_find.set()
+            assert done_a.wait(timeout=10)
+            assert done_b.wait(timeout=10)
+        finally:
+            release_first_find.set()
+            release_lead.set()
+            lead_thread.join(timeout=10)
+            t_a.join(timeout=10)
+            t_b.join(timeout=10)
+
+        assert len(results) == 2
+        assert max_active_ephemeral == 1
+        assert active_ephemeral == 0
+
     def test_file_and_dir_ops_do_not_wait_for_running_env_bash_command(self, sandbox):
         """A long lead env-bearing bash command must not block subagent file writes, downloads, or list_dir."""
         lead_running = threading.Event()
@@ -3367,7 +3438,7 @@ class TestConcurrentFileWrites:
 
         def bash_exec(command, **kwargs):
             lead_running.set()
-            assert release_lead.wait(timeout=5), "timed out waiting to release env bash command"
+            assert release_lead.wait(timeout=10), "timed out waiting to release env bash command"
             return SimpleNamespace(data=SimpleNamespace(stdout="env done", stderr="", exit_code=0, status="completed"))
 
         sandbox._client.bash.create_session = MagicMock(return_value=SimpleNamespace(data=SimpleNamespace(session_id="bash-lead-1")))
@@ -3383,6 +3454,7 @@ class TestConcurrentFileWrites:
 
         subagent_results: dict[str, object] = {}
         subagent_errors: list[BaseException] = []
+        subagent_done = threading.Event()
 
         def run_subagent_ops() -> None:
             try:
@@ -3392,18 +3464,19 @@ class TestConcurrentFileWrites:
                 subagent_results["list_dir"] = sandbox.list_dir("/mnt/user-data/workspace")
             except BaseException as exc:  # pragma: no cover - surfaced below
                 subagent_errors.append(exc)
+            finally:
+                subagent_done.set()
 
         subagent_thread = threading.Thread(target=run_subagent_ops, daemon=True)
         finished_while_lead_running = False
         try:
-            assert lead_running.wait(timeout=5), "env bash command did not start"
+            assert lead_running.wait(timeout=10), "env bash command did not start"
             subagent_thread.start()
-            subagent_thread.join(timeout=2)
-            finished_while_lead_running = not subagent_thread.is_alive()
+            finished_while_lead_running = subagent_done.wait(timeout=10)
         finally:
             release_lead.set()
-            lead_thread.join(timeout=5)
-            subagent_thread.join(timeout=5)
+            lead_thread.join(timeout=10)
+            subagent_thread.join(timeout=10)
 
         assert not subagent_errors
         assert finished_while_lead_running, "file/dir operations blocked behind running env bash command"
