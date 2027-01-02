@@ -204,7 +204,8 @@ async def test_manifest_worker_and_manual_retry_use_frozen_records_after_reopen(
     from app.gateway.routers import subagent_batches as router
 
     source = local_batch_sandbox.sandbox_user_data_dir("thread-1", user_id="user-1") / directory / "papers.jsonl"
-    records = [{"paper_id": "B-二", "method": "interview"}, {"paper_id": "a", "method": "survey"}]
+    retry_key = 'B-二\r\nContinuation\u2028Quoted "ID"'
+    records = [{"paper_id": retry_key, "method": "interview"}, {"paper_id": "a", "method": "survey"}]
     source.write_bytes("\n".join(json.dumps(record, ensure_ascii=False) for record in records).encode())
     instruction = "Extract the research method."
     batch_id = await submit(env, manifest=tools_module.BatchTaskManifest(source=f"/mnt/user-data/{directory}/papers.jsonl", key_field="paper_id", instruction=instruction))
@@ -215,16 +216,17 @@ async def test_manifest_worker_and_manual_retry_use_frozen_records_after_reopen(
     env.repo = SubagentBatchRepository(get_session_factory())
     env.service = batch_service.SubagentBatchService(repository=env.repo, config=SubagentBatchesConfig(max_attempts=1), runtime_config=SubagentRuntimeConfig(), app_config=SimpleNamespace())
     delivered = {}
+    delivered_prompts = []
     reports = {}
 
     def model(prompt, task_id):
         instruction_text, record_text = prompt.split("\n\nInput record (JSON):\n")
         assert instruction in instruction_text
         record = json.loads(record_text)
-        assert instruction_text.startswith(f"Durable batch item key: {record['paper_id']}\n")
+        delivered_prompts.append((record["paper_id"], prompt))
         seen = delivered.setdefault(record["paper_id"], [])
         seen.append(record)
-        fail = record["paper_id"] == "B-二" and len(seen) == 1
+        fail = record["paper_id"] == retry_key and len(seen) == 1
         reports[task_id] = SimpleNamespace(
             status=Status.FAILED if fail else Status.COMPLETED,
             result=None if fail else json.dumps({"method": record["method"]}),
@@ -256,7 +258,11 @@ async def test_manifest_worker_and_manual_retry_use_frozen_records_after_reopen(
         expected = [(position, record["paper_id"], {"method": record["method"]}) for position, record in enumerate(records)]
         for rows in (reader_rows, export_rows):
             assert [(row["position"], row["item_key"], json.loads(row["result"])) for row in rows] == expected
-        assert delivered == {"B-二": [records[0], records[0]], "a": [records[1]]}
+        assert delivered == {retry_key: [records[0], records[0]], "a": [records[1]]}
+        for key, prompt in delivered_prompts:
+            header, *lines = prompt.splitlines()
+            assert header == f"Durable batch item key: {json.dumps(key)}"
+            assert lines.count("Input record (JSON):") == 1
     finally:
         await env.service.stop()
 

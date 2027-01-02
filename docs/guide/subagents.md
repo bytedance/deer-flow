@@ -623,7 +623,9 @@ New manifest submissions require an enabled `LocalSandboxProvider` and
 current policy. Embedded SDK hosts, including callers of
 `assemble_lead_agent(app_config=...)` and `get_available_tools(app_config=...)`,
 use their supplied configuration for authorization and first-time local sandbox
-initialization, so an explicit SDK configuration works without a process
+initialization. For a new manifest submission, a known SDK sandbox provider
+must be local even if another host in the same process has initialized a local
+provider. An explicit local SDK configuration works without a process
 `config.yaml`. Use a regular file on
 the current thread's `/mnt/user-data/uploads/` or `/mnt/user-data/workspace/`
 mount. A nested mount, such as a skill projection, is outside these sources.
@@ -640,7 +642,9 @@ order determines the zero-based `position`. IDs are strings of 1–128 character
 without NUL characters. Blank lines, invalid JSON, duplicate object keys, missing
 or duplicate IDs, and any limit violation reject the entire file before any
 items are queued. Each subagent receives the shared instruction and its own
-record as task input. Workers and manual retries use the frozen task content.
+record as task input. The task header represents the item key as a single-line
+JSON string. Stored results and exports retain the exact key. Workers and manual
+retries use the frozen task content.
 Replaying the same dispatch returns its stored receipt even if the file changes
 or disappears, sandbox access is revoked, or the deployment lowers its item limit.
 A changed manifest descriptor or other submission parameters for the same dispatch cause a conflict.

@@ -774,6 +774,42 @@ async def test_sdk_manifest_initializes_local_provider_from_host_snapshot(batch_
     assert [item["item_key"] for item in items] == ["cold-start"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_service", ["sqlite"], indirect=True)
+async def test_sdk_manifest_rejects_fresh_nonlocal_submission_with_cached_local_provider(batch_service, local_batch_sandbox, monkeypatch, tmp_path):
+    service, repository = batch_service
+    source = local_batch_sandbox.sandbox_uploads_dir("thread-1", user_id="user-1") / "papers.jsonl"
+    source.write_bytes(b'{"paper_id":"original"}')
+    features = RuntimeFeatures(subagent=True, loop_detection=False)
+    run_config = {"configurable": {"thread_id": "thread-1"}}
+
+    async def submit(sandbox_use, run_id, *responses):
+        host_config = AppConfig(sandbox={"use": sandbox_use}, skills={"path": str(tmp_path / "skills")})
+        runtime = SubagentRuntime(SubagentRuntimeConfig(), batch_submitter=service, app_config=host_config)
+        model = _ScriptedModel(messages=iter([*responses, AIMessage(content="Done")]))
+        graph = create_deerflow_agent(model, features=features, subagent_runtime=runtime)
+        state = await graph.ainvoke({"messages": [HumanMessage("Submit the manifest")]}, run_config, context={"user_id": "user-1", "run_id": run_id})
+        assert ("manifest" in model.batch_tool_schema["parameters"]["properties"]) is (sandbox_use == "local")
+        return [message for message in state["messages"] if isinstance(message, ToolMessage)]
+
+    args = {"manifest": _MANIFEST}
+    [first] = await submit("local", "run-1", _template_dispatch(args))
+    assert first.status == "success", first.content
+    batch_id = first.additional_kwargs["subagent_batch_id"]
+
+    source.write_bytes(b'{"paper_id":"updated"}')
+    lookup = Mock(wraps=sandbox_provider._get_sandbox_provider_internal)
+    monkeypatch.setattr(sandbox_provider, "_get_sandbox_provider_internal", lookup)
+    replay, fresh = await submit("aio", "run-2", _template_dispatch(args), _template_dispatch(args, message_id="ai-new"))
+
+    assert replay.status == "success" and replay.additional_kwargs["subagent_batch_id"] == batch_id, replay.content
+    assert fresh.status == "error" and "LocalSandboxProvider" in fresh.content, fresh.content
+    lookup.assert_not_called()
+    assert [batch["id"] for batch in await repository.list_by_thread("thread-1", user_id="user-1")] == [batch_id]
+    items = await repository.list_items(batch_id, user_id="user-1")
+    assert [item["item_key"] for item in items] == ["original"]
+
+
 @pytest.mark.parametrize(("sandbox_use", "supports_manifest", "advertised"), [("local", True, True), ("aio", True, False), ("local", False, False)])
 @pytest.mark.parametrize("is_bootstrap", [False, True], ids=["lead", "bootstrap"])
 def test_lead_advertises_manifest_only_when_supported(monkeypatch, sandbox_use, supports_manifest, advertised, is_bootstrap):

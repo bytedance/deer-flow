@@ -1174,7 +1174,8 @@ class SubagentBatchService:
                 acceptance_criteria=item.get("acceptance_criteria"),
                 **executor_kwargs,
             )
-            prompt = f"Durable batch item key: {item['item_key']}\nThis item may be retried after a worker crash. Keep side effects idempotent and use the item key as the idempotency identity.\n\n{item['prompt']}"
+            item_key = json.dumps(item["item_key"])
+            prompt = f"Durable batch item key: {item_key}\nThis item may be retried after a worker crash. Keep side effects idempotent and use the item key as the idempotency identity.\n\n{item['prompt']}"
             execution_id = executor.execute_async(prompt, task_id=item_id)
             self._execution_ids[item_id] = execution_id
             marked_running = False

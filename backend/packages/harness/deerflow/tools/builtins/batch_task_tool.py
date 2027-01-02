@@ -263,13 +263,18 @@ def bind_batch_tools(
     return tuple(_bind_batch_tool(tool, provider, app_config, sandbox_enabled, sandbox_app_config) for tool in (submission_tool, batch_status, cancel_batch, read_batch_result))
 
 
-def _known_nonlocal_sandbox(app_config: Any | None) -> bool:
+def _configured_nonlocal_sandbox(app_config: AppConfig | None) -> bool:
     from deerflow.sandbox.catalog import resolve_sandbox_descriptor
+
+    descriptor = resolve_sandbox_descriptor(app_config.sandbox.use) if app_config is not None else None
+    return descriptor is not None and descriptor.id != "local"
+
+
+def _known_nonlocal_sandbox(app_config: Any | None) -> bool:
     from deerflow.sandbox.sandbox_provider import get_active_sandbox_binding
 
     config = app_config if isinstance(app_config, AppConfig) else peek_loaded_app_config()
-    descriptor = resolve_sandbox_descriptor(config.sandbox.use) if isinstance(config, AppConfig) else None
-    if descriptor is not None and descriptor.id != "local":
+    if _configured_nonlocal_sandbox(config):
         return True
     binding = get_active_sandbox_binding()
     return binding is not None and binding.provider_id not in (None, "local")
@@ -337,6 +342,9 @@ async def _read_manifest(
 ) -> bytes:
     if not _batch_sandbox_enabled.get():
         raise BatchManifestError("The host must enable sandbox access to submit a batch manifest.")
+    # A cached local provider may belong to another SDK host in this process.
+    if _configured_nonlocal_sandbox(sandbox_app_config):
+        raise BatchManifestError("Batch manifests require LocalSandboxProvider.")
 
     from deerflow.config.paths import get_paths
     from deerflow.sandbox.exceptions import SandboxAuthorizationError
