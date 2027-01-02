@@ -710,6 +710,19 @@ def action_query(
                     "statement result before fetching on DuckDB 1.x. "
                     "Use map_entries(<column>) or CAST the MAP keys to VARCHAR."
                 )
+            if (
+                output_file
+                and os.path.splitext(output_file)[1].lower() == ".json"
+                and len(set(columns)) == len(columns)
+                and any(_has_timestamp_ns_value(t) for t in column_types)
+            ):
+                # Non-SELECT DuckDB 1.x results do not expose a relation that can
+                # be projected before Python conversion truncates nanoseconds.
+                raise ValueError(
+                    "JSON export cannot preserve TIMESTAMP_NS precision for this "
+                    "statement result before fetching on DuckDB 1.x. "
+                    "CAST the timestamp to VARCHAR or epoch_ns in SQL."
+                )
             rows = result.fetchall()
     except ValueError:
         raise
@@ -914,6 +927,75 @@ def _infinite_map_key_type(column_type: object) -> str | None:
     return None
 
 
+_TIMESTAMP_NS_TYPE_ID = "timestamp_ns"
+
+
+def _has_timestamp_ns_value(column_type: object) -> bool:
+    """Whether a value position (not a guarded MAP key) needs SQL conversion."""
+    type_id = getattr(column_type, "id", None)
+    if type_id == _TIMESTAMP_NS_TYPE_ID:
+        return True
+    children = _type_children(column_type)
+    if type_id in ("list", "array", "struct", "tuple"):
+        return any(_has_timestamp_ns_value(child) for _, child in children)
+    if type_id == "map" and len(children) == 2:
+        # MAP keys are handled by the explicit Python-merge guard. Converting
+        # only values keeps the existing rejection and its remediation message.
+        return _has_timestamp_ns_value(children[1][1])
+    return False
+
+
+def _timestamp_ns_text_expression(expression: str, column_type: object) -> str:
+    """Render TIMESTAMP_NS leaves as ISO text before Python truncates them.
+
+    DuckDB's Python client returns naive timestamps as ``datetime`` values,
+    which only carry microsecond precision. Casting in the query projection
+    preserves the remaining nanosecond digits while retaining the JSON export's
+    existing ISO-8601 string contract.
+    """
+    type_id = getattr(column_type, "id", None)
+    if type_id == _TIMESTAMP_NS_TYPE_ID:
+        return f"replace(CAST({expression} AS VARCHAR), ' ', 'T')"
+
+    children = _type_children(column_type)
+    if type_id in ("list", "array") and children:
+        transform = "array_transform" if type_id == "array" else "list_transform"
+        item = "__ns_item"
+        child_expression = _timestamp_ns_text_expression(item, children[0][1])
+        return f"{transform}({expression}, lambda {item}: {child_expression})"
+
+    if type_id in ("struct", "tuple") and children:
+        fields = []
+        for index, (name, child_type) in enumerate(children, start=1):
+            field_expression = (
+                f"struct_extract({expression}, {_quote_sql_string(name)})"
+                if name
+                else f"struct_extract({expression}, {index})"
+            )
+            converted = _timestamp_ns_text_expression(field_expression, child_type)
+            fields.append((name, converted))
+        if type_id == "struct" and all(name for name, _ in fields):
+            assignments = ", ".join(
+                f"{_quote_identifier(name)} := {converted}" for name, converted in fields
+            )
+            return f"struct_pack({assignments})"
+        return "row(" + ", ".join(converted for _, converted in fields) + ")"
+
+    if type_id == "map" and len(children) == 2:
+        entry = "__ns_map_entry"
+        key_expression = f"struct_extract({entry}, 'key')"
+        value_expression = _timestamp_ns_text_expression(
+            f"struct_extract({entry}, 'value')", children[1][1]
+        )
+        return (
+            "map_from_entries("
+            f"list_transform(map_entries({expression}), lambda {entry}: "
+            f"struct_pack(key := {key_expression}, value := {value_expression}))"
+        )
+
+    return expression
+
+
 def _quote_sql_string(value: object) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
@@ -1017,13 +1099,16 @@ def _fetch_rows_with_infinite_map_check(
     named and unnamed struct fields by position, and active UNION members.
     """
     risky: dict[int, tuple[str, object, str]] = {}
+    timestamp_positions: set[int] = set()
     for position, (col, column_type) in enumerate(zip(columns, column_types), start=1):
         if _lossy_map_key_type(column_type) is not None:
             continue
         key_type = _infinite_map_key_type(column_type)
         if key_type:
             risky[position] = (col, column_type, key_type)
-    if not risky:
+        if _has_timestamp_ns_value(column_type):
+            timestamp_positions.add(position)
+    if not risky and not timestamp_positions:
         return relation.fetchall()
 
     probe = _InfiniteMapKeyProbeSQL()
@@ -1052,6 +1137,8 @@ def _fetch_rows_with_infinite_map_check(
                 f"CASE WHEN coalesce({predicate}, false) "
                 f"THEN error({_quote_sql_string(message)}) ELSE {expression} END"
             )
+        if position in timestamp_positions:
+            expression = _timestamp_ns_text_expression(expression, column_type)
         projections.append(f"{expression} AS {_quote_identifier(col)}")
     return relation.project(", ".join(projections)).fetchall()
 

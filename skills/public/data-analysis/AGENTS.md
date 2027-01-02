@@ -63,6 +63,14 @@ preserving nulls. Change the XLS cache key when this materialization changes.
   keys with the same UTC time can merge before row checks. The check reads
   the result column types and fails before the output file is opened; the error
   suggests `map_entries(<column>)` or a CAST of the keys.
+- **JSON export preserves ordinary TIMESTAMP_NS leaves as ISO text.** DuckDB's
+  Python datetime conversion truncates nanoseconds, so JSON export projects
+  timestamp-nanosecond values (including nested list/struct/MAP-value leaves)
+  with `CAST(... AS VARCHAR)` before `fetchall()`. MAP keys are intentionally
+  not rewritten: the lossy-key guard must still fire and recommend
+  `map_entries()`, whose result is a nested list of structs and therefore gets
+  the value-leaf conversion. DuckDB 1.x non-SELECT DML `RETURNING` results have
+  no relation projection and fail closed with a SQL cast/`epoch_ns` hint.
 - **JSON export rejects infinite DATE and TIMESTAMP MAP keys.** DuckDB maps
   `infinity` and `-infinity` dates/timestamps to the same Python boundary values
   as finite `9999-12-31`/`0001-01-01` keys, so fetchall() can merge them. The
