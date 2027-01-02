@@ -3106,6 +3106,9 @@ def test_e2b_config_accepts_documented_reconciliation_fields(monkeypatch, caplog
 
 
 def test_e2b_config_warns_about_unknown_fields(monkeypatch, caplog):
+    from deerflow.sandbox.sandbox_provider import reset_sandbox_provider
+
+    reset_sandbox_provider()
     mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
     config = SandboxConfig(
         use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
@@ -3121,11 +3124,256 @@ def test_e2b_config_warns_about_unknown_fields(monkeypatch, caplog):
             skills=SimpleNamespace(container_path="/mnt/skills"),
         ),
     )
+    try:
+        with caplog.at_level("WARNING"):
+            provider._load_config()
+        assert "overflo_policy" in caplog.text
+    finally:
+        reset_sandbox_provider()
 
-    with caplog.at_level("WARNING"):
-        provider._load_config()
 
-    assert "overflo_policy" in caplog.text
+def test_e2b_config_warns_about_unknown_fields_once_when_bound(monkeypatch, caplog):
+    from deerflow.sandbox.sandbox_provider import bind_sandbox_config, reset_sandbox_provider
+
+    reset_sandbox_provider()
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+        overflo_policy="reject",
+    )
+    provider = mod.E2BSandboxProvider.__new__(mod.E2BSandboxProvider)
+    monkeypatch.setattr(
+        mod,
+        "get_app_config",
+        lambda: SimpleNamespace(
+            sandbox=config,
+            skills=SimpleNamespace(container_path="/mnt/skills"),
+        ),
+    )
+    try:
+        with caplog.at_level("WARNING"):
+            bind_sandbox_config(config)
+        assert sum("overflo_policy" in record.getMessage() for record in caplog.records) == 1
+        assert "E2BSandboxProvider: unknown sandbox config fields" not in caplog.text
+
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            provider._load_config()
+        assert "E2BSandboxProvider: unknown sandbox config fields" not in caplog.text
+    finally:
+        reset_sandbox_provider()
+
+
+def test_e2b_bound_cold_start_suppresses_warning_for_construction_snapshot(monkeypatch, caplog):
+    import deerflow.sandbox.sandbox_provider as sandbox_provider
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.app_config import get_app_config as load_app_config
+
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+        overflo_policy="reject",
+    )
+    app_config = AppConfig(sandbox=config)
+    monkeypatch.setattr(mod, "get_app_config", lambda: load_app_config())
+    monkeypatch.setattr(sandbox_provider, "get_app_config", lambda: app_config)
+    resolved: list[object] = []
+
+    class _LoadConfigProvider:
+        def __init__(self):
+            resolved.append(mod.get_app_config().sandbox)
+            provider = mod.E2BSandboxProvider.__new__(mod.E2BSandboxProvider)
+            provider._load_config()
+
+        def reset(self):
+            pass
+
+    monkeypatch.setattr(sandbox_provider, "resolve_class", lambda *_args: _LoadConfigProvider)
+    sandbox_provider.reset_sandbox_provider()
+    try:
+        with caplog.at_level("WARNING"):
+            sandbox_provider.bind_sandbox_config(config)
+        assert sum("overflo_policy" in record.getMessage() for record in caplog.records) == 1
+
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            sandbox_provider.get_sandbox_provider()
+        assert len(resolved) == 1
+        assert resolved[0] is not config
+        assert "E2BSandboxProvider: unknown sandbox config fields" not in caplog.text
+    finally:
+        sandbox_provider.reset_sandbox_provider()
+
+
+def test_e2b_pending_cold_start_marker_survives_unrelated_active_binding(monkeypatch, caplog):
+    import deerflow.sandbox.sandbox_provider as sandbox_provider
+    from deerflow.sandbox.sandbox_provider import bind_sandbox_config, reset_sandbox_provider
+
+    reset_sandbox_provider()
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+        overflo_policy="reject",
+    )
+    provider = mod.E2BSandboxProvider.__new__(mod.E2BSandboxProvider)
+    monkeypatch.setattr(
+        mod,
+        "get_app_config",
+        lambda: SimpleNamespace(
+            sandbox=config,
+            skills=SimpleNamespace(container_path="/mnt/skills"),
+        ),
+    )
+    try:
+        bind_sandbox_config(SandboxConfig(use="local"))
+        target_spec = sandbox_provider.resolve_and_validate_sandbox_config(config)
+        validation_token = sandbox_provider._cold_start_validated_binding.set((target_spec, config))
+        try:
+            with caplog.at_level("WARNING"):
+                provider._load_config()
+            assert "E2BSandboxProvider: unknown sandbox config fields" not in caplog.text
+        finally:
+            sandbox_provider._cold_start_validated_binding.reset(validation_token)
+    finally:
+        reset_sandbox_provider()
+
+
+def test_e2b_config_warns_for_different_same_provider_config_than_bound(monkeypatch, caplog):
+    from deerflow.sandbox.sandbox_provider import bind_sandbox_config, reset_sandbox_provider
+
+    reset_sandbox_provider()
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    validated_config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+    )
+    typo_config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+        overflo_policy="reject",
+    )
+    provider = mod.E2BSandboxProvider.__new__(mod.E2BSandboxProvider)
+    monkeypatch.setattr(
+        mod,
+        "get_app_config",
+        lambda: SimpleNamespace(
+            sandbox=typo_config,
+            skills=SimpleNamespace(container_path="/mnt/skills"),
+        ),
+    )
+    try:
+        bind_sandbox_config(validated_config)
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            provider._load_config()
+        assert "E2BSandboxProvider: unknown sandbox config fields" in caplog.text
+        assert "overflo_policy" in caplog.text
+    finally:
+        reset_sandbox_provider()
+
+
+def test_e2b_config_warns_when_another_provider_is_bound(monkeypatch, caplog):
+    from deerflow.sandbox.sandbox_provider import bind_sandbox_config, reset_sandbox_provider
+
+    reset_sandbox_provider()
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+        overflo_policy="reject",
+    )
+    provider = mod.E2BSandboxProvider.__new__(mod.E2BSandboxProvider)
+    monkeypatch.setattr(
+        mod,
+        "get_app_config",
+        lambda: SimpleNamespace(
+            sandbox=config,
+            skills=SimpleNamespace(container_path="/mnt/skills"),
+        ),
+    )
+    try:
+        bind_sandbox_config(SandboxConfig(use="local"))
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            provider._load_config()
+        assert "E2BSandboxProvider: unknown sandbox config fields" in caplog.text
+        assert "overflo_policy" in caplog.text
+    finally:
+        reset_sandbox_provider()
+
+
+def test_e2b_unbound_cold_start_warns_about_unknown_fields_once(monkeypatch, caplog):
+    import deerflow.sandbox.sandbox_provider as sandbox_provider
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.app_config import get_app_config as load_app_config
+
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+        overflo_policy="reject",
+    )
+    app_config = AppConfig(sandbox=config)
+    monkeypatch.setattr(mod, "get_app_config", lambda: load_app_config())
+    monkeypatch.setattr(sandbox_provider, "get_app_config", lambda: app_config)
+
+    class _LoadConfigProvider:
+        def __init__(self):
+            provider = mod.E2BSandboxProvider.__new__(mod.E2BSandboxProvider)
+            provider._load_config()
+
+        def reset(self):
+            pass
+
+    monkeypatch.setattr(sandbox_provider, "resolve_class", lambda *_args: _LoadConfigProvider)
+    sandbox_provider.reset_sandbox_provider()
+    try:
+        with caplog.at_level("WARNING"):
+            sandbox_provider.get_sandbox_provider()
+        assert sum("overflo_policy" in record.getMessage() for record in caplog.records) == 1
+        assert "E2BSandboxProvider: unknown sandbox config fields" not in caplog.text
+    finally:
+        sandbox_provider.reset_sandbox_provider()
+
+
+def test_e2b_unbound_cold_start_warns_when_config_hot_reloads_during_provider_construction(monkeypatch, caplog):
+    import deerflow.sandbox.sandbox_provider as sandbox_provider
+
+    mod = importlib.import_module("deerflow.community.e2b_sandbox.e2b_sandbox_provider")
+    validated_config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+    )
+    hot_reloaded_config = SandboxConfig(
+        use="deerflow.community.e2b_sandbox:E2BSandboxProvider",
+        api_key="test-key",
+        overflo_policy="reject",
+    )
+    current_app_config = {"value": SimpleNamespace(sandbox=validated_config, skills=SimpleNamespace(container_path="/mnt/skills"))}
+    monkeypatch.setattr(mod, "get_app_config", lambda: current_app_config["value"])
+    monkeypatch.setattr(sandbox_provider, "get_app_config", lambda: current_app_config["value"])
+
+    class _LoadConfigProvider:
+        def __init__(self):
+            current_app_config["value"] = SimpleNamespace(sandbox=hot_reloaded_config, skills=SimpleNamespace(container_path="/mnt/skills"))
+            provider = mod.E2BSandboxProvider.__new__(mod.E2BSandboxProvider)
+            provider._load_config()
+
+        def reset(self):
+            pass
+
+    monkeypatch.setattr(sandbox_provider, "resolve_class", lambda *_args: _LoadConfigProvider)
+    sandbox_provider.reset_sandbox_provider()
+    try:
+        with caplog.at_level("WARNING"):
+            sandbox_provider.get_sandbox_provider()
+        assert "E2BSandboxProvider: unknown sandbox config fields" in caplog.text
+        assert "overflo_policy" in caplog.text
+    finally:
+        sandbox_provider.reset_sandbox_provider()
 
 
 def test_evict_oldest_warm_keeps_slot_when_kill_lookup_raises(monkeypatch):

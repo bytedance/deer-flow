@@ -9,10 +9,11 @@ import json
 import logging
 import re
 from collections import deque
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from contextlib import contextmanager
 from contextvars import Context
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 try:
@@ -64,6 +65,9 @@ _BATCHED_EVENT_NAMES = frozenset({"messages", "messages-tuple"})
 
 # Upper bound of frames one pipelined round trip carries.
 _MAX_PUBLISH_BATCH = 256
+# Give in-flight writes a chance to finish on interrupt, even when the
+# Redis client has no socket timeout. Normal streaming has no such deadline.
+_INTERRUPTED_DRAIN_SECONDS = 1.0
 
 # Maximum consecutive transient Redis errors (``ConnectionError``,
 # ``TimeoutError``, etc.) tolerated during ``subscribe`` before the error
@@ -216,6 +220,7 @@ class _ProducerLease:
     renewal_task: asyncio.Task[None] | None = None
     lost: bool = False
     stopped: bool = False
+    end_state: Literal["open", "unconfirmed", "confirmed"] = "open"
     release_completed: bool = False
     discard_tracking_requested: bool = False
 
@@ -233,6 +238,7 @@ class _PendingWrite:
     maxlen: int
     lease: _ProducerLease | None
     completion: asyncio.Future[None] | None = None
+    on_ack: Callable[[], None] | None = None
 
 
 @dataclass
@@ -245,7 +251,11 @@ class _RunPublisher:
     users: int = 0
     cleanups: int = 0
     writer: asyncio.Task[None] | None = None
+    pending_end: asyncio.Future[None] | None = None
+    in_flight: list[_PendingWrite] = field(default_factory=list)
     error: BaseException | None = None
+    worker_handled_error: bool = False
+    interrupted: bool = False
     retired: bool = False
 
 
@@ -591,8 +601,10 @@ class RedisStreamBridge(StreamBridge):
         run_id: str,
         state: _RunPublisher,
         lease: _ProducerLease | None,
+        fields: dict[str, str],
     ) -> BaseException | None:
-        if state.error is not None:
+        terminal = fields.get("kind") == _KIND_END or fields.get("event") == "error"
+        if state.error is not None and not (state.worker_handled_error and terminal):
             return state.error
         if self._closing:
             return RuntimeError("Stream bridge is closing")
@@ -602,6 +614,8 @@ class RedisStreamBridge(StreamBridge):
                 return RuntimeError(f"Redis stream producer lease was lost for run {run_id}")
             if lease.stopped or current_lease is not lease:
                 return RuntimeError(f"Redis stream producer lease was already stopped for run {run_id}")
+            if lease.end_state == "confirmed" and fields.get("kind") != _KIND_END:
+                return RuntimeError(f"Redis stream for run {run_id} has already ended")
         elif current_lease is not None:
             if current_lease.lost:
                 return RuntimeError(f"Redis stream producer lease was lost for run {run_id}")
@@ -760,13 +774,23 @@ class RedisStreamBridge(StreamBridge):
         self._release_idle_publisher(run_id, state)
 
     async def _flush_batch(self, run_id: str, state: _RunPublisher, batch: list[_PendingWrite]) -> None:
+        state.in_flight = batch
         try:
             results = await self._write_batch(run_id, batch)
         except asyncio.CancelledError as exc:
-            await await_drained(self._fail_publisher(run_id, state, batch, exc))
+            if state.writer is asyncio.current_task():
+                await await_drained(self._fail_publisher(run_id, state, batch, exc))
             raise
         except BaseException as exc:
-            await self._fail_publisher(run_id, state, batch, exc)
+            if state.writer is asyncio.current_task():
+                await self._fail_publisher(run_id, state, batch, exc)
+            return
+        finally:
+            if state.in_flight is batch:
+                state.in_flight = []
+        if state.writer is not asyncio.current_task():
+            # An interrupt already failed this batch. Ignore delayed replies,
+            # including clients that swallowed cancellation during socket I/O.
             return
         lost_unawaited: list[_PendingWrite] = []
         lost_error: BaseException | None = None
@@ -774,6 +798,14 @@ class RedisStreamBridge(StreamBridge):
             error: BaseException | None = None
             try:
                 self._apply_xadd_result(run_id, item.lease, item.fields, result)
+                if item.lease is not None and item.fields["kind"] == _KIND_END:
+                    # Record the Redis acknowledgement even if the caller was
+                    # cancelled. END retries still validate ownership in Lua.
+                    item.lease.end_state = "confirmed"
+                # Redis can accept later commands after a failed command.
+                # Only the contiguous prefix belongs in an interrupted reply.
+                if lost_error is None and item.on_ack is not None:
+                    item.on_ack()
             except BaseException as exc:
                 error = exc
             completion = item.completion
@@ -801,9 +833,12 @@ class RedisStreamBridge(StreamBridge):
         try:
             while True:
                 async with state.lock:
-                    if state.error is not None or not state.pending:
-                        if state.writer is asyncio.current_task():
-                            state.writer = None
+                    # An eager task can start before create_task returns. Its
+                    # creator registers the writer while holding this lock.
+                    if state.writer is not asyncio.current_task():
+                        return
+                    if not state.pending or (state.error is not None and not state.worker_handled_error):
+                        state.writer = None
                         return
                     batch = self._pop_next_batch(state)
                 if not batch:
@@ -821,38 +856,75 @@ class RedisStreamBridge(StreamBridge):
         maxlen: int,
         lease: _ProducerLease | None,
         batched: bool,
+        on_ack: Callable[[], None] | None = None,
     ) -> None:
         state = self._publisher_for(run_id)
+        try:
+            terminal = fields.get("kind") == _KIND_END or fields.get("event") == "error"
+            completion = None if batched else asyncio.get_running_loop().create_future()
+            item = _PendingWrite(fields=fields, maxlen=maxlen, lease=lease, completion=completion, on_ack=on_ack)
+            restored_values = state.interrupted and fields.get("event") == "values"
+            if restored_values or (terminal and (state.interrupted or state.worker_handled_error)):
+                # Bound queue admission and the reply, even if the previous
+                # write succeeded or failed with a non-timeout Redis error.
+                try:
+                    async with asyncio.timeout(_INTERRUPTED_DRAIN_SECONDS):
+                        await self._submit_write(run_id, state, item)
+                except (TimeoutError, asyncio.CancelledError):
+                    await self._detach_stalled_writer(run_id, state)
+                    if (restored_values or lease is not None) and state.error is not None and not state.retired:
+                        # This bounded write reported its failure directly.
+                        # Keep data fenced, but let the owner retry END through
+                        # the usual lease check and idempotent Lua append.
+                        state.worker_handled_error = True
+                    raise
+            else:
+                await self._submit_write(run_id, state, item)
+        finally:
+            state.users -= 1
+            self._release_idle_publisher(run_id, state)
+
+    async def _submit_write(self, run_id: str, state: _RunPublisher, item: _PendingWrite) -> None:
         slot_acquired = False
         enqueued = False
         try:
-            rejection = self._publisher_rejection_error(run_id, state, lease)
+            rejection = self._publisher_rejection_error(run_id, state, item.lease, item.fields)
             if rejection is not None:
                 raise rejection
-            completion: asyncio.Future[None] | None = None if batched else asyncio.get_running_loop().create_future()
             # Bound the queue: a full queue blocks the producer until the writer
             # frees a slot, which throttles a fast token stream to the link's
             # throughput instead of letting the queue grow without limit.
             await state.slots.acquire()
             slot_acquired = True
-            item = _PendingWrite(fields=fields, maxlen=maxlen, lease=lease, completion=completion)
+            # A batched message cannot report success behind an owned END
+            # that may already be in Redis. Wait locally, without cancelling
+            # the END on caller cancellation, then recheck lease admission.
+            if item.lease is not None and item.completion is None and state.pending_end is not None:
+                while not state.pending_end.done():
+                    await asyncio.wait({state.pending_end})
             async with state.lock:
-                rejection = self._publisher_rejection_error(run_id, state, lease)
+                rejection = self._publisher_rejection_error(run_id, state, item.lease, item.fields)
                 if rejection is None:
+                    if item.lease is not None and item.fields["kind"] == _KIND_END:
+                        # The lease outlives an idle publisher after a lost reply.
+                        # A retry must never downgrade a confirmed END.
+                        if item.lease.end_state == "open":
+                            item.lease.end_state = "unconfirmed"
+                        state.pending_end = item.completion
+                    elif item.lease is not None and item.completion is None and item.lease.end_state == "unconfirmed":
+                        # Use this message's Lua reply, without a separate probe
+                        # or deferring its error to an unrelated END retry.
+                        item.completion = asyncio.get_running_loop().create_future()
                     state.pending.append(item)
                     enqueued = True
                     self._ensure_writer_locked(run_id, state)
             if rejection is not None:
                 raise rejection
-            if batched:
-                return
-            assert completion is not None
-            await completion
+            if item.completion is not None:
+                await item.completion
         finally:
             if slot_acquired and not enqueued:
                 state.slots.release()
-            state.users -= 1
-            self._release_idle_publisher(run_id, state)
 
     async def _quiesce_publisher_for_cleanup(self, run_id: str) -> _RunPublisher:
         cleanup_error = RuntimeError(f"Redis stream for run {run_id} is being cleaned up")
@@ -937,7 +1009,10 @@ class RedisStreamBridge(StreamBridge):
                         writer = state.writer
                     if writer is not None and not writer.done():
                         try:
-                            await asyncio.shield(writer)
+                            if state.interrupted or state.worker_handled_error:
+                                await await_drained(self._drain_interrupted_writer(run_id, state, writer))
+                            else:
+                                await asyncio.shield(writer)
                         except Exception:
                             logger.warning(
                                 "Failed to flush queued Redis stream frames before releasing the producer lease for run %s",
@@ -1121,7 +1196,53 @@ class RedisStreamBridge(StreamBridge):
                 return cls._decode(entries[-1][0])
         return None
 
+    async def _detach_stalled_writer(self, run_id: str, state: _RunPublisher) -> None:
+        # Fence the writer before cancelling it. Lease release must not wait
+        # on its socket, even if the client suppresses cancellation.
+        writer = state.writer
+        if writer is None or writer.done():
+            return
+        error = TimeoutError(f"Interrupted Redis stream drain timed out for run {run_id}")
+        state.error = error
+        state.writer = None
+        batch, state.in_flight = state.in_flight, []
+        writer.cancel()
+        await self._fail_publisher(run_id, state, batch, error)
+
+    async def _drain_interrupted_writer(self, run_id: str, state: _RunPublisher, writer: asyncio.Task[None]) -> None:
+        state.interrupted = True
+        await asyncio.wait({writer}, timeout=_INTERRUPTED_DRAIN_SECONDS)
+        if not writer.done() and state.writer is writer:
+            await self._detach_stalled_writer(run_id, state)
+
+    async def flush_worker_messages(self, run_id: str, *, interrupted: bool = False) -> None:
+        """Settle the worker's queued writes before sealing its journal."""
+        state = self._publishers.get(run_id)
+        if state is None:
+            return
+
+        writer = state.writer
+
+        try:
+            if interrupted and writer is not None:
+                await await_drained(self._drain_interrupted_writer(run_id, state, writer))
+            elif writer is not None:
+                try:
+                    await asyncio.shield(writer)
+                except asyncio.CancelledError:
+                    # Cancellation can also arrive during normal stream exit.
+                    await await_drained(self._drain_interrupted_writer(run_id, state, writer))
+                    raise
+        finally:
+            if state.error is not None and not state.retired:
+                state.worker_handled_error = True
+        if state.error is not None:
+            raise state.error
+
     async def publish(self, run_id: str, event: str, data: Any) -> None:
+        await self.publish_with_ack(run_id, event, data)
+
+    async def publish_with_ack(self, run_id: str, event: str, data: Any, on_ack: Callable[[], None] | None = None) -> None:
         self._ensure_producer_can_publish(run_id)
         lease = self._producer_leases.get(run_id)
         fields = {
@@ -1135,7 +1256,19 @@ class RedisStreamBridge(StreamBridge):
             maxlen=self._maxsize,
             lease=lease,
             batched=self._is_batched_event(event),
+            on_ack=on_ack,
         )
+
+    @contextmanager
+    def interrupted_finalization(self, run_id: str) -> Iterator[None]:
+        """Keep the interrupt deadline active across error and END, even if the queue was idle."""
+        state = self._publisher_for(run_id)
+        state.interrupted = True
+        try:
+            yield
+        finally:
+            state.users -= 1
+            self._release_idle_publisher(run_id, state)
 
     async def publish_end(self, run_id: str) -> None:
         self._ensure_producer_can_publish(run_id)

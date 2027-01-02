@@ -276,6 +276,13 @@ def _trim_trailing_partial_utf8(data: bytes) -> bytes:
     return data
 
 
+def _preserve_trailing_slash(original: str, resolved: str) -> str:
+    """A script may concatenate a filename onto a directory string."""
+    if original.endswith("/") and not resolved.endswith("/"):
+        return resolved + "/"
+    return resolved
+
+
 def _match_ends_before_a_colon(match: re.Match) -> bool:
     """Whether the subject continues with a ``:`` right after ``match``.
 
@@ -779,16 +786,21 @@ class LocalSandbox(Sandbox):
                 return f"{mapping.container_path}/{relative}" if relative else mapping.container_path
         return None
 
-    def _reverse_resolve_paths_in_output(self, output: str) -> str:
+    def _reverse_resolve_paths_in_output(self, output: str, *, preserve_trailing_slash: bool = False) -> str:
         """
         Reverse resolve local paths back to container paths in output string.
 
         Args:
             output: Output string that may contain local paths
+            preserve_trailing_slash: Keep directory separators in script literals.
 
         Returns:
             Output with local paths resolved to container paths
         """
+
+        def restore_script_path(path: str) -> str:
+            return _preserve_trailing_slash(path, self._reverse_resolve_path(path))
+
         # Scan directly instead of compiling one regex per thread root. Python's
         # global regex caches outlive an evicted LocalSandbox and otherwise keep
         # high-cardinality thread paths resident.
@@ -803,7 +815,7 @@ class LocalSandbox(Sandbox):
             result = replace_output_path_matches(
                 result,
                 self._resolved_local_paths[mapping],
-                self._reverse_resolve_path,
+                restore_script_path if preserve_trailing_slash else self._reverse_resolve_path,
                 separator_agnostic=True,
             )
 
@@ -904,7 +916,7 @@ class LocalSandbox(Sandbox):
                 text = chunk.decode("utf-8")
             except UnicodeDecodeError:
                 continue
-            restored_text = self._reverse_resolve_paths_in_output(text)
+            restored_text = self._reverse_resolve_paths_in_output(text, preserve_trailing_slash=True)
             if restored_text != text:
                 restored[rng.start : rng.end] = restored_text.encode("utf-8")
         return bytes(restored)
@@ -969,11 +981,12 @@ class LocalSandbox(Sandbox):
                 # a ``:`` can sit inside one POSIX filename (``cache:old.txt``),
                 # and canonicalizing the truncated prefix follows an unrelated
                 # symlink, so the stored file would point at a different one.
-                return self._resolve_path_textually(matched_path).replace("\\", "/")
-            resolved = self._resolve_path(matched_path)
+                resolved = self._resolve_path_textually(matched_path)
+            else:
+                resolved = self._resolve_path(matched_path)
             # Normalize to forward slashes so that Windows backslash paths
             # don't create invalid escape sequences in source files.
-            return resolved.replace("\\", "/")
+            return _preserve_trailing_slash(matched_path, resolved.replace("\\", "/"))
 
         return pattern.sub(replace_match, content)
 
@@ -1713,7 +1726,12 @@ class LocalSandbox(Sandbox):
         (``cache -> data``) would name a different file (``data:old.txt``).
         """
         for mapping in self._mappings_by_local_specificity:
-            line = replace_output_path_matches(line, self._resolved_local_paths[mapping], mapping.container_path, separator_agnostic=True)
+            root = self._resolved_local_paths[mapping]
+
+            def display_path(path: str) -> str:
+                return mapping.container_path + path[len(root) :].replace("\\", "/")
+
+            line = replace_output_path_matches(line, root, display_path, separator_agnostic=True)
         return line
 
     def grep(

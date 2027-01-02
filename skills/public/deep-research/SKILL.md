@@ -30,6 +30,14 @@ This skill provides a systematic methodology for conducting thorough web researc
 
 Choose effort according to freshness, uncertainty, consequence, and scope. A focused question may be resolved by one authoritative source; broad or disputed claims need independent checks. Stop when requested claims have sufficient support and state remaining gaps.
 
+### Optional claim-to-evidence mapping
+
+For substantial research reports with consequential numerical, disputed, or multi-source claims, or when the user asks for traceable evidence, read `references/claim-evidence.md`. Use its table to connect important claims (including counterexamples) to specific passages and identify gaps. When supplied documents suffice, skip web search and proceed to synthesis; do not search solely to fill a table.
+
+Check reported calculations against the available input values. When useful, use the offline `scripts/check_percent_change.py` helper described in the reference rather than trusting mental arithmetic. Its result checks arithmetic only, not source authenticity or whether the evidence supports the claim.
+
+This workflow is optional. For an ordinary short answer that needs no external evidence, answer directly without the research phases below, the reference, an evidence table, extra tool calls, or an additional review round.
+
 ## Research Methodology
 
 ### Phase 1: Broad Exploration

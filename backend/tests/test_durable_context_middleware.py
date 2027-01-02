@@ -37,6 +37,7 @@ from deerflow.runtime.context_keys import CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_K
 from deerflow.runtime.goal import build_goal_state
 from deerflow.subagents.status_contract import make_subagent_additional_kwargs
 from deerflow.tools.artifact_registry import ARTIFACT_RENDER_HEADING, ARTIFACT_RENDER_UPDATE_HEADING, parse_rendered_artifact_rows, render_artifact_registry
+from deerflow.tools.builtins.list_tool_artifacts_tool import make_list_tool_artifacts_tool
 
 
 def _make_app_config() -> AppConfig:
@@ -1864,10 +1865,16 @@ class TestArtifactDeltaProjection:
         assert section.startswith(ARTIFACT_RENDER_HEADING)
         assert "`art_00000001`" in section and "`art_00000003`" in section
 
-    def test_compaction_dropping_an_update_recomputes_the_delta_from_surviving_messages(self):
+    @pytest.mark.parametrize("compact", [False, True], ids=["manual-removal", "summarizer"])
+    def test_compaction_dropping_an_update_recomputes_the_delta_from_surviving_messages(self, compact):
         a, b, c = (_delta_artifact_entry(f"art_0000000{i}") for i in (1, 2, 3))
-        model = RecordingFakeModel(responses=[AIMessage(content="ok")] * 4)
-        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState, checkpointer=InMemorySaver())
+        model = RecordingFakeModel(responses=[AIMessage(content="ok", id=f"reply-{i}") for i in range(4)])
+        middleware = [DurableContextMiddleware()]
+        if compact:
+            # Trigger on resume, with both stored updates before the cutoff.
+            summary = FakeToolCallingModel(responses=[AIMessage(content="compressed")])
+            middleware.append(DeerFlowSummarizationMiddleware(model=summary, trigger=("messages", 8), keep=("messages", 2), token_counter=len))
+        agent = create_agent(model=model, tools=[], middleware=middleware, state_schema=ThreadState, checkpointer=InMemorySaver())
         config = {"configurable": {"thread_id": "artifact-delta-compaction"}}
         agent.invoke({"messages": [HumanMessage(content="start")], "summary_text": "S0", "tool_artifacts": [a]}, config)
         agent.invoke({"messages": [HumanMessage(content="add b")], "tool_artifacts": [a, b]}, config)
@@ -1875,8 +1882,12 @@ class TestArtifactDeltaProjection:
         ab_update = next(
             message for message in agent.get_state(config).values["messages"] if message.additional_kwargs.get("durable_context_data") and "`art_00000002`" in str(message.content) and "`art_00000003`" not in str(message.content)
         )
-        agent.update_state(config, {"messages": [RemoveMessage(id=ab_update.id)]})
-        agent.invoke({"messages": [HumanMessage(content="resume")]}, config)
+        if not compact:
+            agent.update_state(config, {"messages": [RemoveMessage(id=ab_update.id)]})
+        result = agent.invoke({"messages": [HumanMessage(content="resume")]}, config)
+        if compact:
+            assert result["summary_text"] == "compressed"
+        assert all(message.id != ab_update.id for message in result["messages"])
 
         request = model.received[-1]
         sections = _durable_artifact_sections(request)
@@ -1922,6 +1933,11 @@ class TestArtifactDeltaProjection:
         assert "`art_00000002`" in section and "`art_00000001`" not in section
         assert redact_text(b["display_name"], policy) in section
 
+        state = agent.get_state(config).values
+        redacted = [{**entry, "display_name": redact_text(entry["display_name"], policy)} for entry in (a, b)]
+        assert _durable_artifact_sections(state["messages"]) == [render_artifact_registry(redacted)]
+        assert state["tool_artifacts"] == [a, b]
+
     def test_policy_change_reprojects_earlier_rows_and_keeps_the_delta_consistent(self):
         policy = PiiRedactionConfig(enabled=True, token_secret="synthetic-redaction-test-key")
         a = _delta_artifact_entry("art_00000001", display_name="alpha.person@example.test.txt")
@@ -1949,17 +1965,35 @@ class TestArtifactDeltaProjection:
         assert _reconstructed_artifact_rows(request) == parse_rendered_artifact_rows(full_redacted)
 
     def test_unchanged_calls_append_no_artifact_update(self):
-        a = _delta_artifact_entry("art_00000001")
-        model = RecordingFakeModel(responses=[AIMessage(content="ok")] * 3)
-        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState, checkpointer=InMemorySaver())
+        policy = PiiRedactionConfig(enabled=True, token_secret="synthetic-redaction-test-key")
+        a = _delta_artifact_entry("art_00000001", display_name="alpha.person@example.test.txt")
+        model = RecordingFakeModel(
+            responses=[
+                AIMessage(content="ok"),
+                AIMessage(content="", tool_calls=[{"name": "list_tool_artifacts", "args": {}, "id": "list"}]),
+                AIMessage(content="ok"),
+            ]
+        )
+        agent = create_agent(
+            model=model,
+            tools=[make_list_tool_artifacts_tool(policy)],
+            middleware=[ArtifactCaptureMiddleware(), DurableContextMiddleware(pii_redaction_config=policy)],
+            state_schema=ThreadState,
+            checkpointer=InMemorySaver(),
+        )
         config = {"configurable": {"thread_id": "artifact-delta-unchanged"}}
         agent.invoke({"messages": [HumanMessage(content="start")], "summary_text": "S0", "tool_artifacts": [a]}, config)
-        agent.invoke({"messages": [HumanMessage(content="noop")], "tool_artifacts": [a]}, config)
+        agent.invoke({"messages": [HumanMessage(content="list retained artifacts")]}, config)
 
         state = agent.get_state(config).values
         assert not [message for message in state["messages"] if message.additional_kwargs.get("durable_context_data")]
         sections = _durable_artifact_sections(model.received[-1])
         assert len(sections) == 1 and sections[0].startswith(ARTIFACT_RENDER_HEADING)
+        expected = redact_text(a["display_name"], policy)
+        [result] = [message for message in model.received[-1] if isinstance(message, ToolMessage)]
+        assert json.loads(result.content)["artifacts"][0]["display_name"] == expected
+        assert expected in sections[0]
+        assert state["tool_artifacts"] == [a]
 
     def test_new_snapshot_pins_delta_protocol_and_compact_contract(self):
         a, b = _delta_artifact_entry("art_00000001"), _delta_artifact_entry("art_00000002")

@@ -233,6 +233,22 @@ def test_overlay_leaves_provisioner_backed_aio_prefixes_alone():
     assert "container_prefix" not in config["sandbox"]
 
 
+def test_overlay_recognizes_aio_short_id_case_sensitively():
+    config, _notes = _overlay({"sandbox": {"use": "aio"}})
+    assert config["sandbox"]["container_prefix"] == SANDBOX_PREFIX
+
+    config, _notes = _overlay({"sandbox": {"use": " aio "}})
+    assert config["sandbox"]["container_prefix"] == SANDBOX_PREFIX
+
+    config, _notes = _overlay({"sandbox": {"use": "AIO"}})
+    assert "container_prefix" not in config["sandbox"]
+
+
+def test_overlay_leaves_provisioner_backed_aio_short_id_prefix_alone():
+    config, _notes = _overlay({"sandbox": {"use": "aio", "provisioner_url": "http://provisioner:8002"}})
+    assert "container_prefix" not in config["sandbox"]
+
+
 def test_sandbox_container_prefix_is_stable_per_state_dir(tmp_path):
     first = mi.sandbox_container_prefix(tmp_path / "a")
 

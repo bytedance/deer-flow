@@ -391,6 +391,15 @@ kubectl -n deer-flow exec deploy/deer-flow-provisioner -- curl -s localhost:8002
   the gateway. There is no `multiInstance` switch for the provisioner because
   nothing else in the chart renders differently per replica count; scaling it
   with `kubectl scale` only leaves it without the budget.
+- **Runtime-installed extensions.** The gateway gets
+  `DEER_FLOW_EXTENSIONS_DIR=/var/lib/deer-flow/extensions`, a directory of its
+  own on the home volume (`deer-flow/extensions`, created by `init-home`). With
+  it, `deerflow extensions install` inside the gateway Pod writes only there —
+  never the image's virtualenv and never the read-only `config.yaml` ConfigMap
+  — so an installed extension survives a Pod recreate while
+  `persistence.home.enabled` is true. Restart the Pod afterwards; nothing
+  restarts it for you, and the directory is meant for a single replica. See
+  [Runtime-installed extensions](../../../docs/guide/deployment.md#runtime-installed-extensions).
 - **App secret.** `<release>-app` holds `BETTER_AUTH_SECRET`,
   `DEER_FLOW_INTERNAL_AUTH_TOKEN`, `AUTH_JWT_SECRET` (the session-cookie
   signing key) and `PROVISIONER_API_KEY` (the key the gateway presents to the

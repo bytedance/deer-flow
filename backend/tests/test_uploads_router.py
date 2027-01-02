@@ -1140,6 +1140,178 @@ def test_upload_files_rejects_total_size_over_limit_and_cleans_request_files(tmp
     assert not (thread_uploads_dir / "second.txt").exists()
 
 
+def _restrict_parent_lock_create(parent: Path, uploads_dir: Path):
+    """Make the lock sidecar uncreatable while keeping *uploads_dir* writable."""
+    if os.name == "nt":
+        user = os.environ.get("USERNAME") or os.getlogin()
+        subprocess.run(["icacls", str(parent), "/deny", f"{user}:(WD,AD,WEA,WA)"], check=True, capture_output=True, text=True)
+        subprocess.run(["icacls", str(uploads_dir), "/grant", f"{user}:(OI)(CI)F"], check=True, capture_output=True, text=True)
+
+        def restore() -> None:
+            subprocess.run(["icacls", str(parent), "/remove:d", user], check=False, capture_output=True, text=True)
+
+        return restore
+
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root bypasses directory write bits")
+    parent.chmod(0o555)
+    uploads_dir.chmod(0o755)
+
+    def restore() -> None:
+        parent.chmod(0o755)
+
+    return restore
+
+
+def test_rejected_batch_cleans_when_parent_cannot_create_copy_lock(tmp_path):
+    """A rejected batch must not leave files if rollback cannot open the copy lock.
+
+    The lock sidecar lives beside ``uploads/``. A writable upload directory on a
+    parent that cannot create that sidecar used to publish ``first.txt``, return
+    413, then skip cleanup when opening the lock failed.
+    """
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    restore = _restrict_parent_lock_create(tmp_path, thread_uploads_dir)
+    try:
+        probe = thread_uploads_dir / "writable.txt"
+        probe.write_bytes(b"ok")
+        probe.unlink()
+        lock_path = tmp_path / ".upload-copy.lock"
+        try:
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            pass
+        else:
+            os.close(fd)
+            lock_path.unlink(missing_ok=True)
+            pytest.skip("parent still allows creating the upload copy lock")
+
+        with (
+            patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
+            patch.object(uploads, "get_sandbox_provider", return_value=_mounted_provider()),
+            patch.object(uploads, "_get_upload_limits", return_value=uploads.UploadLimits(max_files=10, max_file_size=10, max_total_size=5)),
+        ):
+            files = [
+                ChunkedUpload("first.txt", [b"123"]),
+                ChunkedUpload("second.txt", [b"456"]),
+            ]
+            with pytest.raises(HTTPException) as rejected:
+                asyncio.run(call_unwrapped(uploads.upload_files, "thread-local", request=MagicMock(), files=files, config=SimpleNamespace()))
+
+        assert rejected.value.status_code == 500
+        assert rejected.value.detail == "Failed to prepare upload storage."
+        assert not (thread_uploads_dir / "first.txt").exists()
+        assert not (thread_uploads_dir / "second.txt").exists()
+    finally:
+        restore()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot unlink the open copy-lock sidecar")
+def test_rejected_batch_reuses_copy_lock_opened_before_publication(tmp_path):
+    """Rollback must keep using the lock descriptor opened before publication.
+
+    After the first file is visible, the sidecar is removed and the parent is
+    made unable to recreate it. Cleanup still has to reclaim the rejected
+    batch through the retained descriptor.
+    """
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    lock_path = tmp_path / ".upload-copy.lock"
+    restore_holder: dict[str, object] = {"restore": lambda: None}
+
+    class SecondFile(ChunkedUpload):
+        async def read(self, size):
+            if lock_path.exists():
+                lock_path.unlink()
+            restore_holder["restore"] = _restrict_parent_lock_create(tmp_path, thread_uploads_dir)
+            return await super().read(size)
+
+    try:
+        with (
+            patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
+            patch.object(uploads, "get_sandbox_provider", return_value=_mounted_provider()),
+            patch.object(uploads, "_get_upload_limits", return_value=uploads.UploadLimits(max_files=10, max_file_size=10, max_total_size=5)),
+        ):
+            files = [
+                ChunkedUpload("first.txt", [b"123"]),
+                SecondFile("second.txt", [b"456"]),
+            ]
+            with pytest.raises(HTTPException) as rejected:
+                asyncio.run(call_unwrapped(uploads.upload_files, "thread-local", request=MagicMock(), files=files, config=SimpleNamespace()))
+
+        assert rejected.value.status_code == 413
+        assert not (thread_uploads_dir / "first.txt").exists()
+        assert not (thread_uploads_dir / "second.txt").exists()
+    finally:
+        restore = restore_holder["restore"]
+        if callable(restore):
+            restore()
+
+
+@pytest.mark.parametrize("filename", ["report.txt", "report.pdf"])
+@pytest.mark.parametrize("cancelled", [False, True], ids=["over-limit", "cancelled"])
+def test_rejected_batch_keeps_later_same_name_upload(tmp_path, filename, cancelled):
+    """A rejected batch must not delete a later upload that reused the name.
+
+    The first request publishes ``filename``, then pauses before the last part.
+    Another request deletes that name and uploads a replacement. Rolling the
+    first request back must keep the replacement, including a converted
+    Markdown companion.
+    """
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    config = SimpleNamespace(uploads={"max_total_size": 5, "auto_convert_documents": True})
+
+    async def convert(source, output_path):
+        output_path.write_bytes(source.read_bytes())
+        return output_path
+
+    async def upload(*files):
+        return await call_unwrapped(uploads.upload_files, "thread-a", request=MagicMock(), files=list(files), config=config)
+
+    class LastPart(ChunkedUpload):
+        async def read(self, size):
+            await call_unwrapped(uploads.delete_uploaded_file, "thread-a", filename, request=MagicMock())
+            if filename.endswith(".pdf"):
+                await call_unwrapped(uploads.delete_uploaded_file, "thread-a", "report.md", request=MagicMock())
+            other = await upload(ChunkedUpload(filename, [b"new"]))
+            assert other.success and other.files[0].filename == filename
+            if cancelled:
+                raise asyncio.CancelledError
+            return await super().read(size)
+
+    with (
+        patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
+        patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir),
+        patch.object(uploads, "get_sandbox_provider", return_value=_mounted_provider()),
+        patch.object(uploads, "convert_file_to_markdown", side_effect=convert),
+    ):
+        with pytest.raises(asyncio.CancelledError if cancelled else HTTPException) as rejected:
+            asyncio.run(upload(ChunkedUpload(filename, [b"old"]), ChunkedUpload("own.txt", [b"1"]), LastPart("last.txt", [b"23"])))
+
+    if not cancelled:
+        assert rejected.value.status_code == 413
+    assert not (thread_uploads_dir / "own.txt").exists()
+    assert not (thread_uploads_dir / "last.txt").exists()
+    assert (thread_uploads_dir / filename).read_bytes() == b"new"
+    if filename.endswith(".pdf"):
+        assert (thread_uploads_dir / "report.md").read_bytes() == b"new"
+        assert resolve_companion(thread_uploads_dir / filename) == thread_uploads_dir / "report.md"
+
+
+def test_cleanup_uploaded_paths_skips_replaced_file(tmp_path):
+    owned = tmp_path / "report.txt"
+    owned.write_bytes(b"old")
+    published = {owned: owned.lstat()}
+    owned.unlink()
+    owned.write_bytes(b"new")
+
+    uploads._cleanup_uploaded_paths(published)
+
+    assert owned.read_bytes() == b"new"
+
+
 def test_upload_files_does_not_sync_non_local_sandbox_when_total_size_exceeds_limit(tmp_path):
     thread_uploads_dir = tmp_path / "uploads"
     thread_uploads_dir.mkdir(parents=True)

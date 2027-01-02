@@ -1900,14 +1900,12 @@ class FileMemoryStorage(MemoryStorage):
             raise ValueError("agent_name is required to get a fact")
         path = self._get_memory_file_path(agent_name, user_id=user_id)
         key = self._cache_key(agent_name, user_id=user_id)
-        legacy_path = self._legacy_agent_memory_path(path, agent_name)
-        notifications: list[RetrievalNotification] = []
         with self._scope_lock(key), _process_file_lock(path.parent / ".memory.lock", float(getattr(self._config, "file_lock_timeout_seconds", 10))):
-            self._recover_if_needed(path)
-            if legacy_path.exists():
-                _, _, notifications = self._migrate_locked(path, agent_name, user_id=user_id, include_global=False)
+            # Migrating an agent rewrites the shared manifest, so migrate its global facts first.
+            migration_notifications = self._run_read_migrations_locked(path, agent_name, user_id=user_id)
             fact, _ = self._read_fact(path, fact_id, user_id=user_id, agent_name=agent_name)
-        self._dispatch_retrieval_notifications(notifications, user_id=user_id, agent_name=agent_name)
+        for notification_agent, notifications in migration_notifications:
+            self._dispatch_retrieval_notifications(notifications, user_id=user_id, agent_name=notification_agent)
         return copy.deepcopy(fact)
 
     def list_facts(

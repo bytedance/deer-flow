@@ -1,8 +1,10 @@
+import { throwGatewayApiError } from "../api/errors";
 import { fetch } from "../api/fetcher";
 import { getBackendBaseURL } from "../config";
 
 import { normalizeUserMemory } from "./normalize";
 import type {
+  MemoryFactConfirmInput,
   MemoryFactInput,
   MemoryFactPatchInput,
   UserMemory,
@@ -147,4 +149,38 @@ export async function updateMemoryFact(
     },
   );
   return readMemoryResponse(response, "Failed to update memory fact");
+}
+
+export async function confirmMemoryFact(
+  factId: string,
+  input: MemoryFactConfirmInput = {},
+): Promise<UserMemory> {
+  const body: {
+    expected_revision?: number;
+    expected_content?: string;
+  } = {};
+  if (
+    typeof input.expectedRevision === "number" &&
+    Number.isInteger(input.expectedRevision) &&
+    input.expectedRevision >= 1
+  ) {
+    body.expected_revision = input.expectedRevision;
+  }
+  if (typeof input.expectedContent === "string") {
+    body.expected_content = input.expectedContent;
+  }
+  const response = await fetch(
+    `${getBackendBaseURL()}/api/memory/facts/${encodeURIComponent(factId)}/confirm`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+    },
+  );
+  if (!response.ok) {
+    await throwGatewayApiError(response, "Failed to confirm memory fact");
+  }
+  return normalizeUserMemory(await response.json());
 }

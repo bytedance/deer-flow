@@ -24,6 +24,9 @@ SCHEDULE_TYPES = frozenset({"once", "cron", "interval"})
 # Fields a PATCH (or chat update) may clear by sending null.
 CLEARABLE_FIELDS = frozenset({"goal_objective", "max_runs", "end_at", "stop_condition"})
 _BOUND_FIELDS = frozenset({"goal_objective", "max_runs", "end_at"})
+# ``scheduled_tasks.max_runs`` is a 32-bit INTEGER on PostgreSQL, so a larger
+# value fails at the driver with a 500 instead of a coded 422.
+MAX_RUNS_LIMIT = 2**31 - 1
 
 
 def validate_interval_seconds(schedule_spec: dict[str, Any], min_seconds: int) -> int:
@@ -138,8 +141,8 @@ def validate_task_bounds(
         if context_mode != "fresh_thread_per_run":
             raise scheduler_error(422, "goal_requires_fresh_thread", "goal-backed schedules require fresh_thread_per_run")
     if max_runs is not None and checks("max_runs"):
-        if isinstance(max_runs, bool) or not isinstance(max_runs, int) or max_runs < 1:
-            raise scheduler_error(422, "invalid_max_runs", "max_runs must be a positive integer")
+        if isinstance(max_runs, bool) or not isinstance(max_runs, int) or not 1 <= max_runs <= MAX_RUNS_LIMIT:
+            raise scheduler_error(422, "invalid_max_runs", f"max_runs must be a positive integer of at most {MAX_RUNS_LIMIT}")
         if used > 0 and max_runs <= used:
             raise scheduler_error(422, "max_runs_not_above_used", f"max_runs must be greater than the {used} automatic runs already used", used=used)
     if end_at is not None and (checks("end_at") or checks("next_run_at")):

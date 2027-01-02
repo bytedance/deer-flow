@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FuturesTimeoutError
@@ -33,6 +34,7 @@ from deerflow.agents.middlewares.audit_context import (
     TOOL_PROGRESS_RECORDER_CONTEXT_KEY,
     TOOL_PROMOTION_RECORDER_CONTEXT_KEY,
 )
+from deerflow.agents.middlewares.tool_result_meta import reports_failure
 from deerflow.agents.thread_state import SandboxState, ThreadDataState, ThreadState
 from deerflow.authz.principal import normalize_authz_attributes
 from deerflow.authz.provider import Principal
@@ -60,7 +62,7 @@ from deerflow.subagents.report_contract import (
 )
 from deerflow.subagents.step_events import capture_new_step_messages
 from deerflow.subagents.token_collector import SubagentTokenCollector
-from deerflow.subagents.turn_budget import find_jumping_hooks, resolve_recursion_limit
+from deerflow.subagents.turn_budget import TurnLimitMiddleware, find_jumping_hooks, resolve_counted_recursion_limit, resolve_recursion_limit
 from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, ensure_trace_context, resolve_trace_id
 from deerflow.tracing import (
     build_tracing_callbacks,
@@ -345,8 +347,41 @@ class SubagentResult:
             return True
 
 
-def _terminal_direct_results(final_state: Any, return_direct_tools: set[str]) -> list[ToolMessage] | None:
-    """Match a complete terminal direct-tool batch in call order."""
+def _call_id_key(call_id: str | None) -> str:
+    """Return one key for a call and its result.
+
+    A result carries one of these placeholders when its call had no ID.
+    """
+    return "" if call_id in (None, "None", "missing_tool_call_id") else call_id
+
+
+def _replaced_an_earlier_message(earlier: list[Any], keys: list[str]) -> bool:
+    """Whether a result of the calls *keys* took the place of an earlier message.
+
+    Call IDs can repeat between turns, so only a result that no earlier call
+    accounts for is one of theirs.
+    """
+    unclaimed = Counter(_call_id_key(item.tool_call_id) for item in earlier if isinstance(item, ToolMessage))
+    unclaimed.subtract(_call_id_key(call["id"]) for item in earlier if isinstance(item, AIMessage) for call in item.tool_calls)
+    return any(unclaimed[key] > 0 for key in keys)
+
+
+def _terminal_direct_results(final_state: Any, return_direct_tools: set[str], registered_tools: set[str] | None = None) -> list[ToolMessage] | None:
+    """Match the results of a terminal direct-tool batch in call order.
+
+    LangChain ends the graph when every call to a registered tool is direct, so
+    a call to an unknown tool belongs to the batch, together with its error.
+    Without *registered_tools*, every tool counts as registered.
+
+    Every call needs a result of its own. Calls that share an ID are matched by
+    position, because the graph appends results in call order, so that one
+    result never stands in for another. A batch that ran but left some call
+    without its result ends with an error, so that it counts as a failure. The
+    graph replaces a message when a tool returns another one with the same ID.
+
+    Returns None when the last turn was not such a batch, or ended with text
+    before its tools ran.
+    """
     if not final_state or not return_direct_tools:
         return None
     messages = final_state.get("messages", [])
@@ -355,15 +390,32 @@ def _terminal_direct_results(final_state: Any, return_direct_tools: set[str]) ->
         if not isinstance(message, AIMessage):
             continue
         calls = message.tool_calls
-        if calls and all(call["name"] in return_direct_tools for call in calls):
-            results = {item.tool_call_id: item for item in messages[index + 1 :] if isinstance(item, ToolMessage)}
-            if all(call["id"] in results for call in calls):
-                return [results[call["id"]] for call in calls]
+        names = {call["name"] for call in calls}
+        if registered_tools is not None:
+            names &= registered_tools
+        if names and names <= return_direct_tools:
+            keys = [_call_id_key(call["id"]) for call in calls]
+            found = [item for item in messages[index + 1 :] if isinstance(item, ToolMessage) and _call_id_key(item.tool_call_id) in keys]
+            results: dict[str, list[ToolMessage]] = {}
+            for item in found:
+                results.setdefault(_call_id_key(item.tool_call_id), []).append(item)
+            if all(len(results.get(key, [])) >= count for key, count in Counter(keys).items()):
+                matched = []
+                for position, key in enumerate(keys):
+                    # A tool can answer one call with several messages.
+                    taken = 1 if key in keys[position + 1 :] else len(results[key])
+                    matched += results[key][:taken]
+                    del results[key][:taken]
+                return matched
+            if found or not message_content_to_text(message.content).strip() or _replaced_an_earlier_message(messages[:index], keys):
+                called = ", ".join(call["name"] for call in calls)
+                missing = f"Incomplete tool results: {len(calls)} call(s) ({called}) left {len(found)} result(s)."
+                return [*found, ToolMessage(content=missing, tool_call_id="", status="error")]
         return None
     return None
 
 
-def _extract_final_result(final_state: Any, *, trace_id: str, name: str, return_direct_tools: set[str] | None = None) -> str:
+def _extract_final_result(final_state: Any, *, trace_id: str, name: str, return_direct_tools: set[str] | None = None, registered_tools: set[str] | None = None) -> str:
     """Extract a human-readable result string from the streamed subagent state.
 
     Uses the matched tool results when the last assistant turn consists only
@@ -386,7 +438,7 @@ def _extract_final_result(final_state: Any, *, trace_id: str, name: str, return_
     messages = final_state.get("messages", [])
     logger.info(f"[trace={trace_id}] Subagent {name} final messages count: {len(messages)}")
 
-    direct_results = _terminal_direct_results(final_state, return_direct_tools or set())
+    direct_results = _terminal_direct_results(final_state, return_direct_tools or set(), registered_tools)
     if direct_results is not None:
         texts = [message_content_to_text(message.content) for message in direct_results]
         return "\n\n".join(text for text in texts if text) or "No response generated"
@@ -1028,6 +1080,7 @@ class SubagentExecutor:
         parent_sandbox_skills: tuple[str, ...] | None = None,
         *,
         guardrail_recorder: Any | None = None,
+        admission_check: Callable[[], Awaitable[bool]] | None = None,
     ):
         """Initialize the executor.
 
@@ -1123,6 +1176,7 @@ class SubagentExecutor:
         # Guardrail attribution propagated from the parent runtime context.
         self.user_role = user_role
         self._principal_resolver = principal_resolver
+        self._admission_check = admission_check
         self.oauth_provider = oauth_provider
         self.oauth_id = oauth_id
         self.run_id = run_id
@@ -1176,6 +1230,7 @@ class SubagentExecutor:
         # cap reason.
         self._stop_reason_middlewares: list[Any] = []
         self._return_direct_tools: set[str] = set()
+        self._registered_tools: set[str] = set()
         # The one skill-authorization context for this execution, resolved
         # lazily by ``_resolve_skill_authorization`` and shared by the Layer 1
         # filter and every runtime ``skill:activate`` check (activation
@@ -1407,6 +1462,22 @@ class SubagentExecutor:
         policy_names = ToolPolicyNameResolver()
         middlewares = apply_declared_tool_policy(middlewares, allowed=self.config.tools, disallowed=self.config.disallowed_tools, name_resolver=policy_names)
 
+        # The step budget is exact unless a run can end with a direct-return tool.
+        # Build the registry as create_agent does, so that a definition which
+        # another one overrides does not count.
+        from langgraph.prebuilt import ToolNode
+
+        available_tools = [*(tool for m in middlewares for tool in getattr(m, "tools", None) or ()), *bound_tools]
+        effective_tools = ToolNode([tool for tool in available_tools if not isinstance(tool, dict)]).tools_by_name
+        if any(tool.return_direct for tool in effective_tools.values()):
+            from deerflow.subagents.final_turn import FinalTurnMiddleware
+
+            turn_limit = TurnLimitMiddleware(self.config.max_turns)
+            for middleware in middlewares:
+                if isinstance(middleware, FinalTurnMiddleware):
+                    middleware.use_turn_counter(turn_limit.counter)
+            middlewares = [turn_limit, *middlewares]
+
         from deerflow.subagents.checkpoints import checkpoint_runtime
 
         history_runtime = checkpoint_runtime()
@@ -1454,11 +1525,11 @@ class SubagentExecutor:
         )
         # Use the compiled registry: it includes middleware tools, normalized
         # callables, and LangChain's last-definition-wins name precedence.
-        from langgraph.prebuilt import ToolNode
-
         tool_graph_node = agent.get_graph().nodes.get("tools")
         tool_node = tool_graph_node.data if tool_graph_node is not None else None
-        self._return_direct_tools = {tool.name for tool in tool_node.tools_by_name.values() if tool.return_direct} if isinstance(tool_node, ToolNode) else set()
+        registered = tool_node.tools_by_name if isinstance(tool_node, ToolNode) else {}
+        self._registered_tools = set(registered)
+        self._return_direct_tools = {tool.name for tool in registered.values() if tool.return_direct}
         self._describe_assembly(
             model_config=model_config,
             effective_reasoning=effective_reasoning,
@@ -1480,7 +1551,9 @@ class SubagentExecutor:
         chain this subagent was actually built with, keeps the budget stable as
         middlewares are added and lets a per-agent chain differ.
         """
-        recursion_limit = resolve_recursion_limit(self.config.max_turns, middlewares)
+        counts_turns = any(isinstance(m, TurnLimitMiddleware) for m in middlewares)
+        resolve = resolve_counted_recursion_limit if counts_turns else resolve_recursion_limit
+        recursion_limit = resolve(self.config.max_turns, middlewares)
         logger.debug(
             "[trace=%s] Subagent %s turn budget: max_turns=%s -> recursion_limit=%s (%d middlewares)",
             self.trace_id,
@@ -1495,7 +1568,8 @@ class SubagentExecutor:
         # a lower bound. No middleware in the subagent chain declares one today;
         # say so loudly if that changes, rather than letting runs quietly cap
         # short again.
-        jumping_hooks = find_jumping_hooks(middlewares)
+        # A chain that counts its turns leaves room for jumps.
+        jumping_hooks = [] if counts_turns else find_jumping_hooks(middlewares)
         if jumping_hooks:
             logger.warning(
                 "[trace=%s] Subagent %s has jump-declaring middleware hooks (%s); recursion_limit=%s is a lower bound for max_turns=%s, so the run may cap early",
@@ -1915,6 +1989,10 @@ class SubagentExecutor:
                         except Exception as exc:
                             result.try_set_terminal(SubagentStatus.FAILED, error=str(exc))
                             return result
+                    # A linked batch can lose its lease while queued or resolving its owner.
+                    if self._admission_check is not None and not await self._admission_check():
+                        result.try_set_terminal(SubagentStatus.CANCELLED)
+                        return result
                     with result._state_lock:
                         if result.status.is_terminal:
                             return result
@@ -2027,6 +2105,44 @@ class SubagentExecutor:
             if not getattr(verification_cfg, "receipts_enabled", True):
                 return None
             return _harvest_tool_receipts(final_state, prefer_citing_turn=prefer_citing_turn)
+
+        def settle_direct_results(direct_results: list[ToolMessage], *, unfinished: bool = False) -> None:
+            """Publish a finished batch of direct-return tools as the outcome.
+
+            ``unfinished`` means that the turn budget ended before the work did,
+            so the outcome is marked as capped.
+            """
+            final_result = _extract_final_result(
+                final_state,
+                trace_id=self.trace_id,
+                name=self.config.name,
+                return_direct_tools=self._return_direct_tools,
+                registered_tools=self._registered_tools,
+            )
+            records = collector.snapshot_records() if collector is not None else None
+            if any(reports_failure(message) for message in direct_results):
+                result.try_set_terminal(
+                    SubagentStatus.FAILED,
+                    result=final_result,
+                    error=f"Direct-return tool failure:\n{final_result}",
+                    token_usage_records=records,
+                    tool_receipts=terminal_receipts(),
+                )
+                return
+            stop_reason = self._consume_guard_stop_reason()
+            if unfinished:
+                stop_reason = stop_reason or "turn_capped"
+            elif stop_reason in ("turn_capped", "time_capped"):
+                # The notice asked for an early report, but the tools delivered
+                # the complete answer instead.
+                stop_reason = None
+            result.try_set_terminal(
+                SubagentStatus.COMPLETED,
+                result=final_result,
+                stop_reason=stop_reason,
+                token_usage_records=records,
+                tool_receipts=terminal_receipts(prefer_citing_turn=True),
+            )
 
         bash_summary_cache: dict[tuple[str, str], tuple[str, str]] = {}
 
@@ -2276,22 +2392,15 @@ class SubagentExecutor:
                     tool_receipts=terminal_receipts(),
                 )
             else:
+                direct_results = _terminal_direct_results(final_state, self._return_direct_tools, self._registered_tools)
+                if direct_results is not None:
+                    settle_direct_results(direct_results)
+                    return result
                 final_result = _extract_final_result(
                     final_state,
                     trace_id=self.trace_id,
                     name=self.config.name,
-                    return_direct_tools=self._return_direct_tools,
                 )
-                direct_results = _terminal_direct_results(final_state, self._return_direct_tools)
-                if direct_results is not None and any(message.status == "error" for message in direct_results):
-                    result.try_set_terminal(
-                        SubagentStatus.FAILED,
-                        result=final_result,
-                        error=f"Direct-return tool failure:\n{final_result}",
-                        token_usage_records=token_usage_records,
-                        tool_receipts=terminal_receipts(),
-                    )
-                    return result
                 # A guard hard-stop (token budget or loop detection) does not raise
                 # — it strips tool_calls so the run completes with a final answer.
                 # ``consume_stop_reason`` on each guard tells us whether that
@@ -2301,10 +2410,6 @@ class SubagentExecutor:
                 # fallback carries no tool_calls, so no guard hard-stop can have
                 # co-occurred on the FAILED branch anyway.
                 stop_reason = self._consume_guard_stop_reason()
-                if direct_results is not None and stop_reason == "time_capped":
-                    # The notice asked for an early report, but a direct-return
-                    # tool delivered the complete answer instead.
-                    stop_reason = None
                 result.try_set_terminal(
                     SubagentStatus.COMPLETED,
                     result=final_result,
@@ -2314,6 +2419,13 @@ class SubagentExecutor:
                 )
 
         except GraphRecursionError:
+            direct_results = _terminal_direct_results(final_state, self._return_direct_tools, self._registered_tools)
+            if direct_results is not None:
+                # The last turn was allowed to finish, so a follow-up or a
+                # middleware asked for another one.
+                settle_direct_results(direct_results, unfinished=True)
+                return result
+
             # ``recursion_limit`` on run_config is ``self.config.max_turns``
             # scaled into super-steps (set above), so hitting it means the
             # subagent exhausted its turn budget — report the turn count, which

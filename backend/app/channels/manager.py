@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
 import math
 import mimetypes
+import os
 import re
 import stat
 import time
@@ -21,11 +23,11 @@ from html import escape
 from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import quote, urlparse
+from urllib.request import getproxies
 
 import httpx
 from deerflow_extension_api.agent_runs import AgentRunError
 from fastapi import HTTPException
-from langgraph_sdk.errors import APIStatusError, ConflictError
 
 from app.channels import buzz_run_policy as _buzz_run_policy  # noqa: F401
 from app.channels import feishu_run_policy as _feishu_run_policy  # noqa: F401
@@ -33,6 +35,7 @@ from app.channels.catalog import get_channel_definition
 from app.channels.commands import FEISHU_TASK_START_SUBCOMMAND, KNOWN_CHANNEL_COMMANDS, is_feishu_task_command
 from app.channels.connection_identity import fallback_store_channel, lookup_thread_id
 from app.channels.dedupe_store import InboundDedupeStore, MemoryInboundDedupeStore
+from app.channels.gateway_client import ChannelGatewayClient, GatewayAPIStatusError, GatewayConflictError
 from app.channels.goal_status import goal_reply_text, goal_status_text, is_active_goal_state
 from app.channels.message_bus import (
     HUMAN_INPUT_REQUEST_METADATA_KEY,
@@ -267,7 +270,7 @@ BOUND_IDENTITY_UNAVAILABLE_MESSAGE = "Channel connection verification is tempora
 # its outcome) rather than running the turn again. Only messages without a
 # dedupe key (no stable provider message id or workspace) can still run twice.
 # Follow-up buffering for busy fire_and_forget threads (issue #4121 Slice 2).
-# A ConflictError on a channel opted into ChannelRunPolicy.buffer_followups_on_busy
+# A GatewayConflictError on a channel opted into ChannelRunPolicy.buffer_followups_on_busy
 # buffers the triggering message per-thread instead of only logging it; a
 # background watcher drains the buffer into a coalesced follow-up run once the
 # busy run's StreamBridge stream reaches END_SENTINEL. See _buffer_followup,
@@ -333,44 +336,78 @@ def _make_gateway_client(gateway_url: str) -> httpx.AsyncClient:
     return httpx.AsyncClient(trust_env=control_plane_trust_env(gateway_url))
 
 
-# Mirrors the client ``langgraph_sdk.get_client()`` builds, so the loopback path
-# below differs from it only in ``trust_env``.
-_LANGGRAPH_SDK_RETRIES = 5
-_LANGGRAPH_SDK_TIMEOUT = httpx.Timeout(connect=5, read=300, write=300, pool=5)
+def _no_proxy_entry_matches(target: httpx.URL, entry: str) -> bool:
+    if entry == "*":
+        return True
+    if "/" in entry and "://" not in entry:
+        try:
+            network = ipaddress.ip_network(entry, strict=False)
+            return ipaddress.ip_address(target.host) in network
+        except ValueError:
+            return False
+    if "://" in entry:
+        pattern_str = entry
+    elif entry.startswith("["):
+        pattern_str = f"all://{entry}"
+    else:
+        try:
+            addr = ipaddress.ip_address(entry)
+        except ValueError:
+            pattern_str = f"all://{entry}" if entry.lower() == "localhost" else f"all://*{entry}"
+        else:
+            pattern_str = f"all://[{entry}]" if addr.version == 6 else f"all://{entry}"
+    try:
+        pattern = httpx.URL(pattern_str)
+    except httpx.InvalidURL:
+        return False
+    if pattern.scheme not in ("", "all") and pattern.scheme != target.scheme:
+        return False
+    if pattern.port is not None and pattern.port != target.port:
+        return False
+    pat_host = pattern.host
+    if not pat_host or pat_host == "*":
+        return True
+    if pat_host.startswith("*."):
+        suffix = pat_host[1:]
+        return target.host.endswith(suffix) and len(target.host) > len(suffix)
+    if pat_host.startswith("*"):
+        domain = pat_host[1:]
+        return target.host == domain or target.host.endswith(f".{domain}")
+    return target.host == pat_host
 
 
-def _make_langgraph_client(base_url: str, headers: Mapping[str, str]) -> Any:
-    """Build the ``langgraph_sdk`` async client used for channel run submission.
+def _resolve_env_proxy(base_url: str) -> str | None:
+    proxies = getproxies()
+    target = httpx.URL(base_url)
+    for raw in proxies.get("no", "").split(","):
+        entry = raw.strip()
+        if entry and _no_proxy_entry_matches(target, entry):
+            return None
+    proxy = proxies.get(target.scheme) or proxies.get("all")
+    if proxy and "://" not in proxy:
+        proxy = f"http://{proxy}"
+    return proxy
 
-    ``get_client()`` always builds ``httpx.AsyncHTTPTransport(retries=5)`` on an
-    ``httpx.AsyncClient`` that keeps ``trust_env`` at its default ``True`` and
-    exposes neither ``transport`` nor ``trust_env``, so a loopback Gateway would
-    still be sent through ``HTTP_PROXY``: control-plane calls are fixed but
-    ``runs.wait`` keeps hitting the proxy-generated error of #7876. Loopback and
-    private Gateways therefore get an explicit ``trust_env=False`` client handed
-    to the SDK; external Gateways keep the stock ``get_client()`` path.
-    """
-    from langgraph_sdk import __version__ as sdk_version
-    from langgraph_sdk import get_client
 
-    if control_plane_trust_env(base_url):
-        return get_client(url=base_url, headers=dict(headers))
+def _make_channel_gateway_client(base_url: str, headers: Mapping[str, str]) -> ChannelGatewayClient:
+    trust_env = control_plane_trust_env(base_url)
+    request_headers = httpx.Headers(headers)
+    proxy = None
+    if trust_env:
+        # An explicit retry transport disables HTTPX's automatic proxy selection.
+        proxy = _resolve_env_proxy(base_url)
+        if key := os.getenv("LANGGRAPH_API_KEY"):
+            request_headers.setdefault("X-Api-Key", key.strip().strip("\"'"))
 
-    try:  # langgraph-sdk keeps the async client in a private package since 0.3
-        from langgraph_sdk._async import LangGraphClient
-    except ImportError:  # older releases expose it directly on ``langgraph_sdk.client``
-        from langgraph_sdk.client import LangGraphClient
-
-    # ``get_client`` also folds an ``LANGGRAPH_API_KEY`` env var into the SDK
-    # headers; a control-plane Gateway authenticates with the internal auth
-    # headers above, so only those are forwarded here.
-    return LangGraphClient(
+    return ChannelGatewayClient(
         httpx.AsyncClient(
             base_url=base_url,
-            transport=httpx.AsyncHTTPTransport(retries=_LANGGRAPH_SDK_RETRIES),
-            timeout=_LANGGRAPH_SDK_TIMEOUT,
-            headers={"User-Agent": f"langgraph-sdk-py/{sdk_version}", **headers},
-            trust_env=False,
+            headers=request_headers,
+            trust_env=trust_env,
+            # Keep transport trust_env=True so SSL_CERT_FILE/SSL_CERT_DIR still
+            # apply to private HTTPS Gateways; proxy=None already bypasses proxies.
+            transport=httpx.AsyncHTTPTransport(retries=5, proxy=proxy),
+            timeout=httpx.Timeout(connect=5, read=300, write=300, pool=5),
         )
     )
 
@@ -631,14 +668,14 @@ class _FollowupEntry:
 def _is_thread_busy_error(exc: BaseException | None) -> bool:
     if exc is None:
         return False
-    if isinstance(exc, ConflictError):
-        return not _is_admitted_run_conflict(exc)
+    if isinstance(exc, GatewayAPIStatusError):
+        return isinstance(exc, GatewayConflictError) and not _is_admitted_run_conflict(exc)
     return "already running a task" in str(exc)
 
 
 def _is_admitted_run_conflict(exc: BaseException | None) -> bool:
     """True for a 409 about this message's own keyed run (see ``_ADMITTED_RUN_CONFLICT_DETAILS``)."""
-    return isinstance(exc, ConflictError) and any(detail in str(exc) for detail in _ADMITTED_RUN_CONFLICT_DETAILS)
+    return isinstance(exc, GatewayConflictError) and any(detail in str(exc) for detail in _ADMITTED_RUN_CONFLICT_DETAILS)
 
 
 # The Gateway names a run that stopped at its step limit after LangGraph's
@@ -650,7 +687,7 @@ _STEP_LIMIT_ERROR_NAME = "GraphRecursionError"
 def _step_limit_text(error: Any) -> str | None:
     """The message of a step-limit stream error frame or ``/wait`` error, else ``None``.
 
-    The SDK raises a ``/wait`` error envelope as ``Exception("<name>: <message>")``.
+    The Gateway client raises a ``/wait`` error envelope as ``RuntimeError("<name>: <message>")``.
     """
     if isinstance(error, BaseException):
         name, _, message = str(error).partition(": ")
@@ -700,7 +737,7 @@ def _is_model_allowlist_error(exc: BaseException | None) -> bool:
     surfaces here. Matched on the stable message substring, the same style
     as ``_is_thread_busy_error``.
     """
-    if exc is None:
+    if exc is None or (isinstance(exc, GatewayAPIStatusError) and exc.status_code != 400):
         return False
     return "is not in the configured model allowlist" in str(exc)
 
@@ -1762,7 +1799,8 @@ class ChannelManager:
         # tests) — follow-up buffering still works, but no watcher is
         # spawned to auto-drain it (see _maybe_spawn_followup_watcher).
         self._get_stream_bridge = get_stream_bridge
-        self._client = None  # lazy init — langgraph_sdk async client
+        self._client: ChannelGatewayClient | None = None
+        self._client_lock = asyncio.Lock()
         self._channel_metadata_synced: set[str] = set()
         # Explicit /agent selections are pinned to the newly-created thread.
         # Cache the durable thread metadata so the hot path does not GET the
@@ -1963,7 +2001,7 @@ class ChannelManager:
             )
 
     def _buffer_followup(self, thread_id: str, msg: InboundMessage) -> None:
-        """Append *msg* to thread_id's follow-up buffer (ConflictError path).
+        """Append *msg* to thread_id's follow-up buffer (GatewayConflictError path).
 
         Dedupe mirrors ``_is_duplicate_inbound``'s OrderedDict idiom, scoped
         per-thread instead of global: a redelivered webhook for a comment
@@ -2008,7 +2046,7 @@ class ChannelManager:
         """Put a popped batch back at the front of the buffer (oldest-first).
 
         Used when the drain's own ``runs.create`` call itself fails —
-        including the ``ConflictError`` edge case where something this
+        including the ``GatewayConflictError`` edge case where something this
         manager did not create (a manual Web UI turn, a scheduled run) is
         occupying the thread. The entries are not lost: the next time *any*
         run this manager creates on this thread completes, its watcher will
@@ -2101,7 +2139,7 @@ class ChannelManager:
             )
             return
 
-        client = self._get_client()
+        client = await self._get_client()
         await self._drain_followups_for_thread(client, thread_id, carrier_msg)
 
     async def _drain_followups_for_thread(
@@ -2127,7 +2165,7 @@ class ChannelManager:
 
         If anything from here through ``runs.create`` fails — resolving run
         params, applying channel policy, or ``runs.create`` itself
-        (including ``ConflictError`` from something this manager did not
+        (including ``GatewayConflictError`` from something this manager did not
         create racing onto the same thread) — the popped batch is requeued
         (not lost) and this coroutine returns without raising or looping:
         the next run this manager successfully creates and watches on this
@@ -2441,7 +2479,7 @@ class ChannelManager:
             return set(agent_config.skills)
         return None
 
-    # -- LangGraph SDK client (lazy) ----------------------------------------
+    # -- Gateway client ----------------------------------------------------
 
     def _csrf_headers(self) -> dict[str, str]:
         """Return the double-submit CSRF pair for state-changing Gateway calls.
@@ -2454,14 +2492,20 @@ class ChannelManager:
             "Cookie": f"{CSRF_COOKIE_NAME}={self._csrf_token}",
         }
 
-    def _get_client(self):
-        """Return the ``langgraph_sdk`` async client, creating it on first use."""
-        if self._client is None:
-            self._client = _make_langgraph_client(
-                self._langgraph_url,
-                {**create_internal_auth_headers(), **self._csrf_headers()},
-            )
+    async def _open_client(self) -> ChannelGatewayClient:
+        self._client = await asyncio.to_thread(
+            _make_channel_gateway_client,
+            self._langgraph_url,
+            {**create_internal_auth_headers(), **self._csrf_headers()},
+        )
         return self._client
+
+    async def _get_client(self) -> ChannelGatewayClient:
+        async with self._client_lock:
+            if self._client is None:
+                # Retain ownership even if the first caller is cancelled during TLS setup.
+                return await await_drained(self._open_client())
+            return self._client
 
     def _get_skill_storage(self) -> SkillStorage:
         if self._skill_storage is None:
@@ -2579,6 +2623,10 @@ class ChannelManager:
                 discarded_messages,
             )
 
+        async with self._client_lock:
+            if self._client is not None:
+                await await_drained(self._client.aclose())
+                self._client = None
         logger.info("ChannelManager stopped")
 
     async def _discard_pending_inbound(self) -> int:
@@ -3281,29 +3329,11 @@ class ChannelManager:
             create_kwargs["headers"] = owner_headers
         try:
             thread = await client.threads.create(**create_kwargs)
-        except ConflictError as exc:
-            # True race: two webhook deliveries for the same (repo, number)
-            # land within ms with the same preferred_thread_id. The Gateway
-            # ``POST /threads`` route is idempotent on sequential reads (it
-            # returns the existing record when present), so this branch only
-            # fires for a real concurrent-create conflict that the underlying
-            # store surfaced as 409.
-            #
-            # Narrow the recovery to ConflictError specifically: any other
-            # exception (transient DB outage, network error, 5xx) used to
-            # land here too and silently wrote ``preferred_thread_id`` into
-            # the store, mapping subsequent webhooks to a thread that was
-            # never created — every later run would 404 forever with no
-            # retry path. Those non-conflict failures now propagate so the
-            # caller fails the delivery cleanly.
+        except GatewayConflictError as exc:
+            # Two webhooks can race on the same preferred ID. Verify that the
+            # winner created a readable thread before persisting the binding.
             if not (isinstance(preferred_thread_id, str) and preferred_thread_id):
-                # Without a preferred id we cannot deterministically recover.
                 raise
-            # Verify the racing-write target actually exists before we
-            # cache the mapping. If ConflictError fires but threads.get
-            # also rejects, the store underneath is in an inconsistent
-            # state and we surface the failure rather than poisoning the
-            # mapping for every future delivery on this issue/PR.
             try:
                 get_kwargs: dict[str, Any] = {}
                 if owner_headers:
@@ -3384,7 +3414,7 @@ class ChannelManager:
             await self._reject_unbound_channel_message(msg, bound_identity_rejection=bound_identity_rejection)
             return
 
-        client = self._get_client()
+        client = await self._get_client()
         storage_user_id = _channel_storage_user_id(msg)
 
         # Look up the existing DeerFlow thread, creating one if this is the
@@ -3523,9 +3553,9 @@ class ChannelManager:
             # ``gh`` CLI from inside the sandbox), so there is nothing
             # for the manager to ferry back. Use ``runs.create`` — a
             # short POST that returns once the run is ``pending`` — to
-            # avoid the SDK's 300s ``httpx.ReadTimeout`` on legitimately
+            # avoid the client's 300s ``httpx.ReadTimeout`` on legitimately
             # long autonomous runs, and the false "internal error"
-            # outbound that follows when it fires. ``ConflictError`` is
+            # outbound that follows when it fires. ``GatewayConflictError`` is
             # still raised synchronously by ``start_run`` if a previous
             # run on this thread is still active, so the existing
             # busy-thread path is preserved.
@@ -3571,7 +3601,7 @@ class ChannelManager:
                 self._maybe_spawn_followup_watcher(thread_id, result, msg)
             return
 
-        # Only now: ``runs.create`` above has no ``on_disconnect`` parameter.
+        # Only waits and streams keep the submitting request open.
         run_kwargs["on_disconnect"] = CHANNEL_RUN_ON_DISCONNECT
         logger.info("[Manager] invoking runs.wait(thread_id=%s, text_len=%d)", thread_id, len(msg.text or ""))
         _note_run_requested()
@@ -3746,8 +3776,7 @@ class ChannelManager:
                         error_data.get("name", "Error"),
                         error_data.get("message", "unknown"),
                     )
-                    # The v1 SDK yields backend errors as frames, not exceptions.
-                    # Keep draining the stream and use the existing failure path.
+                    # Drain to the terminal frame even after a run error.
                     stream_error = _RunFailedFrame("Agent run failed.")
                     step_limit_text = _step_limit_text(error_data)
                 elif event == "gap":
@@ -3915,7 +3944,7 @@ class ChannelManager:
 
         if reply is None and command == "new":
             # Create a new thread through Gateway
-            client = self._get_client()
+            client = await self._get_client()
             old_thread_id = await self._lookup_thread_id(msg)
             await self._create_thread(client, msg)
             # Retire pending interactive cards for the replaced thread so stale
@@ -3941,7 +3970,7 @@ class ChannelManager:
                 model_thread_id = await self._lookup_thread_id(msg)
                 if model_thread_id:
                     try:
-                        pinned_model = await self._load_thread_model(self._get_client(), msg, model_thread_id)
+                        pinned_model = await self._load_thread_model(await self._get_client(), msg, model_thread_id)
                     except Exception:
                         logger.warning("[Manager] failed to load model pin for /models footer (thread_id=%s)", model_thread_id, exc_info=True)
                         pinned_model = None
@@ -3979,7 +4008,7 @@ class ChannelManager:
         elif reply is None:
             thread_id = await self._lookup_thread_id(msg)
             if thread_id:
-                await self._load_thread_agent(self._get_client(), msg, thread_id)
+                await self._load_thread_agent(await self._get_client(), msg, thread_id)
             slash_resolution = await asyncio.to_thread(
                 lambda: _resolve_slash_skill_command(
                     raw_text,
@@ -4079,7 +4108,7 @@ class ChannelManager:
                     return f"Failed to select agent '{agent_name}'."
                 display_name = agent_name
 
-            await self._create_thread(self._get_client(), msg, agent_name=agent_name)
+            await self._create_thread(await self._get_client(), msg, agent_name=agent_name)
             return f"Agent '{display_name}' selected. New conversation started."
 
         return "Usage: /agent list or /agent use <name>"
@@ -4109,7 +4138,7 @@ class ChannelManager:
         """
         if expected_pin is None or not _is_model_allowlist_error(exc):
             return None
-        client = self._get_client()
+        client = await self._get_client()
         current: str | None = self._thread_model_names.get(thread_id)
         if current is None:
             try:
@@ -4179,13 +4208,13 @@ class ChannelManager:
             pinned: str | None = None
             if thread_id:
                 try:
-                    pinned = await self._load_thread_model(self._get_client(), msg, thread_id)
+                    pinned = await self._load_thread_model(await self._get_client(), msg, thread_id)
                 except Exception:
                     logger.warning("[Manager] failed to load model pin for /model status (thread_id=%s)", thread_id, exc_info=True)
                     return "Current model: unknown. Use /models to list available models."
             if pinned:
                 return f"Current model: {pinned} (pinned for this conversation). Use /model default to reset."
-            configured, source = await self._resolve_configured_model_name(self._get_client(), msg, thread_id)
+            configured, source = await self._resolve_configured_model_name(await self._get_client(), msg, thread_id)
             if configured:
                 # "session" covers default, channel, and user layers alike —
                 # naming one layer would misreport the other two.
@@ -4199,7 +4228,7 @@ class ChannelManager:
         if thread_id is None:
             return "No active conversation. Send a message first, then use /model."
 
-        client = self._get_client()
+        client = await self._get_client()
         name = parts[0]
 
         if name.lower() == "default":
@@ -4339,7 +4368,7 @@ class ChannelManager:
             return await self._handle_goal_from_chat(msg, thread_id, guidance=command.objective, headers=headers)
 
         if not thread_id:
-            thread_id, _ = await self._create_first_thread(self._get_client(), msg)
+            thread_id, _ = await self._create_first_thread(await self._get_client(), msg)
 
         try:
             await self._goal_request("put", thread_id, headers=headers, json={"objective": command.objective})
@@ -4407,7 +4436,7 @@ class ChannelManager:
             if reply is None and admission.error is not None and not admission.confirmed:
                 error = admission.error
                 rejected = isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
-                if isinstance(error, (httpx.HTTPStatusError, APIStatusError)):
+                if isinstance(error, (httpx.HTTPStatusError, GatewayAPIStatusError)):
                     rejected = 400 <= error.response.status_code < 500
                 may_be_running = admission.requested and not rejected
                 reply = await self._goal_reply(msg, "from_chat_run_status_unknown" if may_be_running else "from_chat_saved_but_not_started")

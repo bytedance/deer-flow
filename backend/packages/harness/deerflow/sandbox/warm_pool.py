@@ -21,12 +21,14 @@ class WarmPoolLifecycleMixin[WarmEntryT]:
     DEFAULT_REPLICAS = DEFAULT_REPLICAS
     IDLE_CHECK_INTERVAL = IDLE_CHECK_INTERVAL
     _idle_checker_thread_name = "warm-pool-idle-checker"
+    _idle_checker_start_lock_guard = threading.Lock()
 
     _lock: threading.Lock
     _warm_pool: dict[str, tuple[WarmEntryT, float]]
     _config: dict[str, Any]
     _idle_checker_stop: threading.Event
     _idle_checker_thread: threading.Thread | None
+    _idle_checker_start_lock: threading.Lock
 
     def _active_count_locked(self) -> int:
         """Return active entry count while ``_lock`` is held."""
@@ -38,6 +40,12 @@ class WarmPoolLifecycleMixin[WarmEntryT]:
 
     def _warm_entries_retiring_locked(self, sandbox_ids: list[str]) -> None:
         """Hook while ``_lock`` is held: these entries left the pool and will be destroyed next."""
+
+    def _pop_warm_for_retirement_locked(self, sandbox_id: str) -> tuple[str, WarmEntryT]:
+        """Remove a warm entry and return the key and entry to destroy outside the lock."""
+        entry, _ = self._warm_pool.pop(sandbox_id)
+        self._warm_entries_retiring_locked([sandbox_id])
+        return sandbox_id, entry
 
     def _replica_count(self) -> tuple[int, int]:
         """Return configured replicas and current active + warm entry count."""
@@ -63,10 +71,10 @@ class WarmPoolLifecycleMixin[WarmEntryT]:
         with self._lock:
             if not self._warm_pool:
                 return None
-            sandbox_id, (entry, _) = min(self._warm_pool.items(), key=lambda item: item[1][1])
-            self._warm_pool.pop(sandbox_id)
+            sandbox_id = min(self._warm_pool, key=lambda key: self._warm_pool[key][1])
+            retiring_key, entry = self._pop_warm_for_retirement_locked(sandbox_id)
 
-        self._destroy_warm_entry(sandbox_id, entry, reason="replica_enforcement")
+        self._destroy_warm_entry(retiring_key, entry, reason="replica_enforcement")
         return sandbox_id
 
     def _reap_expired_warm(self, idle_timeout: float | None = None) -> None:
@@ -78,30 +86,45 @@ class WarmPoolLifecycleMixin[WarmEntryT]:
         # Idle age is a duration. Wall-clock steps (NTP, VM resume, manual
         # correction) must neither expire fresh entries nor preserve old ones.
         now = time.monotonic()
-        expired: list[tuple[str, WarmEntryT]] = []
         with self._lock:
-            for sandbox_id, (entry, timestamp) in self._warm_pool.items():
-                if now - timestamp > timeout:
-                    expired.append((sandbox_id, entry))
-            for sandbox_id, _ in expired:
-                self._warm_pool.pop(sandbox_id, None)
-            self._warm_entries_retiring_locked([sandbox_id for sandbox_id, _ in expired])
+            expired_ids = [sandbox_id for sandbox_id, (_, timestamp) in self._warm_pool.items() if now - timestamp > timeout]
+            expired = [self._pop_warm_for_retirement_locked(sandbox_id) for sandbox_id in expired_ids]
 
-        for sandbox_id, entry in expired:
-            self._destroy_warm_entry(sandbox_id, entry, reason="idle_timeout")
+        for retiring_key, entry in expired:
+            self._destroy_warm_entry(retiring_key, entry, reason="idle_timeout")
+
+    def _get_idle_checker_start_lock(self) -> threading.Lock:
+        """Return this provider's dedicated idle-checker startup lock.
+
+        This lock must stay separate from ``self._lock``: a synchronous signal
+        handler may call ``shutdown()`` (which takes ``self._lock``) while this
+        thread is starting the checker, so reusing the provider lock would
+        deadlock instead of returning from the handler.
+        """
+        lock = getattr(self, "_idle_checker_start_lock", None)
+        if lock is not None:
+            return lock
+        with self._idle_checker_start_lock_guard:
+            lock = getattr(self, "_idle_checker_start_lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                self._idle_checker_start_lock = lock
+        return lock
 
     def _start_idle_checker(self) -> None:
         """Start the daemon thread that periodically cleans idle warm entries."""
-        if self._idle_checker_thread is not None and self._idle_checker_thread.is_alive():
-            return
+        with self._get_idle_checker_start_lock():
+            if self._idle_checker_thread is not None and self._idle_checker_thread.is_alive():
+                return
 
-        self._idle_checker_stop.clear()
-        self._idle_checker_thread = threading.Thread(
-            target=self._idle_checker_loop,
-            name=self._idle_checker_thread_name,
-            daemon=True,
-        )
-        self._idle_checker_thread.start()
+            self._idle_checker_stop.clear()
+            thread = threading.Thread(
+                target=self._idle_checker_loop,
+                name=self._idle_checker_thread_name,
+                daemon=True,
+            )
+            self._idle_checker_thread = thread
+            thread.start()
         logger.info("Started warm-pool idle checker thread (timeout: %ss)", self._config.get("idle_timeout", DEFAULT_IDLE_TIMEOUT))
 
     def _stop_idle_checker(self) -> None:

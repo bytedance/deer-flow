@@ -57,7 +57,7 @@ import { Callout } from "nextra/components";
 | 分层 | 方法 | 作用 |
 | --- | --- | --- |
 | 必须实现 | `from_config` / `add` / `get_context` | 根据 `backend_config` 和宿主钩子组装实例 / 写入对话（防抖排队）/ 返回注入就绪的记忆文本 |
-| 管理操作 | `search`、`get_memory`、`clear_memory`、`import_memory`、`create_fact` / `update_fact` / `delete_fact`、`add_nowait`、`cancel_by_agent`、`shutdown_flush` | 搜索与查看、清空与导入、工具模式的事实增删改、摘要压缩前的紧急冲刷、取消挂起的提取、优雅停机排水 |
+| 管理操作 | `search`、`get_memory`、`clear_memory`、`import_memory`、`create_fact` / `update_fact` / `delete_fact` / `confirm_fact`、`add_nowait`、`cancel_by_agent`、`shutdown_flush` | 搜索与查看、清空与导入、工具模式的事实增删改、设置页的显式人工确认、摘要压缩前的紧急冲刷、取消挂起的提取、优雅停机排水 |
 | 可选钩子 | `warm`、`reload_memory`、`on_pre_compress` / `on_turn_start` 及 async 变体 | 启动预热、缓存重载、面向未来的扩展点 |
 
 ### 怎么使用
@@ -193,6 +193,7 @@ class MyMemoryManager(MemoryManager):
 | 工具模式（`memory_search` 等） | `search()` 并设 `supports_search = True`，另需 `get_memory()` 和下方的事实增删改方法 | 声明与实现的一致性在实例化时强制校验。工具模式不安装 `MemoryMiddleware`，除非设 `requires_passive_writes_in_tool_mode = True`，否则每轮结束后的 `add()` 写入不会发生（摘要压缩前的 `add_nowait()` 冲刷仍会执行，其默认实现会调用 `add()`）；`memory_add` 会先读 `get_memory()` 再调 `create_fact()` |
 | 记忆的查看 / 清空 / 导入 | `get_memory()` / `clear_memory()` / `import_memory()` | 不实现则调用时报“不支持”。返回值须是 DeerMem 的文档结构，Gateway 会把它转成 `MemoryResponse`（`version`、`lastUpdated`、`user`、`history`，以及每条都带 `id` 和 `content` 的 `facts`） |
 | 事实级增删改 | `create_fact()` / `update_fact()` / `delete_fact()` | 工具模式的 `memory_add` / `memory_update` / `memory_delete` 走这里。`create_fact` 返回 `(memory_data, fact_id)`；事实 id 不存在时抛 `KeyError`（HTTP 404） |
+| 事实确认 | `confirm_fact()` | 设置 → 记忆中的确认按钮，以及 `POST /api/memory/facts/{fact_id}/confirm`。不是模型可调用的工具。写入 `lastConfirmedAt` 并递增 `confirmationCount`；实质性修改事实内容会清除这两个字段；事实 id 不存在时抛 `KeyError`（HTTP 404） |
 | 缓冲写入 | `add_nowait()` / `shutdown_flush()` / `cancel_by_agent()` | 默认实现只会调用 `add()`、直接报告冲刷完成、什么也不取消；如果你的 `add()` 带缓冲，需要自己覆盖 |
 | 启动预热（建索引、加载编码器等） | `warm()`，返回 `True` / `False` / `None` | `None` 表示无事可做，日志会如实记录“跳过” |
 | 释放连接等外部资源 | `close()` | 优雅停机时调用 |

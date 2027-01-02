@@ -129,6 +129,26 @@ class TestTokenBudgetLifecycle:
         assert mw._cumulative_usage[next_key].total == 200
         assert not mw._warned.get(next_key)
 
+    def test_empty_id_message_is_baselined_in_before_agent_and_tracks_retroactive_deltas(self):
+        mw = TokenBudgetMiddleware(TokenBudgetConfig(enabled=True, max_tokens=1000, max_input_tokens=200))
+        runtime = _make_runtime(run_id="run-empty-id")
+        prior_empty = AIMessage(id="", content="prior", usage_metadata={"input_tokens": 500, "output_tokens": 10, "total_tokens": 510})
+        mw.before_agent({"messages": [prior_empty]}, runtime)
+
+        # Unchanged prior empty-ID message from an earlier run must not charge this run.
+        reply = AIMessage(id="ai-1", content="ok", usage_metadata={"input_tokens": 20, "output_tokens": 5, "total_tokens": 25})
+        assert mw.after_model({"messages": [prior_empty, reply]}, runtime) is None
+        assert mw._cumulative_usage["run-empty-id"].input == 20
+
+        # A retroactive subagent increment on the empty-ID message must charge only the delta.
+        bumped = prior_empty.model_copy(update={"usage_metadata": {"input_tokens": 700, "output_tokens": 15, "total_tokens": 715}})
+        next_reply = AIMessage(id="ai-2", content="next", tool_calls=[{"id": "c1", "name": "bash", "args": {}}], usage_metadata={"input_tokens": 10, "output_tokens": 2, "total_tokens": 12})
+        result = mw.after_model({"messages": [bumped, reply, next_reply]}, runtime)
+        assert result is not None
+        assert result["messages"][0].tool_calls == []
+        assert mw._cumulative_usage["run-empty-id"].input == 230
+        assert mw._cumulative_usage["run-empty-id"].output == 12
+
     def test_active_invocation_keeps_its_key_when_the_anchor_map_is_full(self):
         mw = TokenBudgetMiddleware(TokenBudgetConfig(enabled=True, max_tokens=1000))
         mw._fallback_run_ids.maxsize = 3

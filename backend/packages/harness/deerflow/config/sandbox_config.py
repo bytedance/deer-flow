@@ -354,7 +354,11 @@ class SandboxConfig(BaseModel):
 
     prewarm: bool = Field(
         default=False,
-        description=("Start an AioSandboxProvider or VeFaaSSandboxProvider acquire in parallel with the first model call when the user input contains a strong sandbox-use signal. Disabled by default; ignored by other sandbox providers."),
+        description=(
+            "Start a sandbox provider acquire in parallel with the first model call when the user input contains a strong sandbox-use signal, "
+            "for providers whose catalog capability declares `supports_prewarm` (currently the built-in `aio` and `vefaas` providers). "
+            "Disabled by default; ignored by other sandbox providers."
+        ),
     )
     prewarm_max_concurrent: int = Field(
         default=1,

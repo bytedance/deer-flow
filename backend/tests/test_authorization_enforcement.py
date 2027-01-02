@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -282,6 +283,109 @@ class TestAuthorizationGuardrailWiring:
         assert isinstance(guardrails[0].provider, GuardrailAuthorizationAdapter)
         assert guardrails[0].provider._provider is provider
         assert type(guardrails[1].provider).__name__ == "AllowlistProvider"
+        assert [middleware.name for middleware in guardrails] == [
+            "AuthorizationGuardrailMiddleware",
+            "GuardrailMiddleware",
+        ]
+
+        # LangChain identifies middleware instances by name during graph construction.
+        from langchain.agents import create_agent
+        from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+        from langchain_core.messages import AIMessage
+
+        create_agent(FakeMessagesListChatModel(responses=[AIMessage(content="ready")]), middleware=middlewares)
+
+    def test_authorization_runs_before_explicit_guardrail_when_both_enabled(self, monkeypatch, tmp_path):
+        from langchain.agents import create_agent
+        from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+        from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+        from deerflow.config import paths as paths_module
+
+        monkeypatch.setattr(paths_module, "get_paths", lambda: paths_module.Paths(base_dir=tmp_path))
+
+        class _ToolBindingFakeModel(FakeMessagesListChatModel):
+            def bind_tools(self, tools, **kwargs):
+                return self
+
+        lock = threading.Lock()
+        per_tool_order: dict[str, list[str]] = {name: [] for name in ("rbac_blocked", "guardrail_blocked", "safe_tool")}
+
+        def _record_evaluate(provider, label: str) -> None:
+            original_evaluate = provider.evaluate
+
+            def _wrapped(request):
+                with lock:
+                    per_tool_order[request.tool_name].append(label)
+                return original_evaluate(request)
+
+            monkeypatch.setattr(provider, "evaluate", _wrapped)
+
+        def _make_recording_tool(name: str) -> StructuredTool:
+            def _run() -> str:
+                with lock:
+                    per_tool_order[name].append("tool")
+                return f"ok:{name}"
+
+            return StructuredTool.from_function(_run, name=name, description=name)
+
+        config = _app_config(
+            authorization=AuthorizationConfig(
+                enabled=True,
+                provider=AuthorizationProviderConfig(
+                    use="deerflow.authz.rbac:RbacAuthorizationProvider",
+                    config={"roles": {"user": {"tools": {"allow": "*", "deny": ["rbac_blocked"]}}}},
+                ),
+            ),
+            guardrails=GuardrailsConfig(
+                enabled=True,
+                provider=GuardrailProviderConfig(
+                    use="deerflow.guardrails.builtin:AllowlistProvider",
+                    config={"denied_tools": ["guardrail_blocked"]},
+                ),
+            ),
+        )
+        middlewares = build_lead_runtime_middlewares(app_config=config)
+        guardrails = [middleware for middleware in middlewares if isinstance(middleware, GuardrailMiddleware)]
+        assert len(guardrails) == 2
+        assert isinstance(guardrails[0].provider, GuardrailAuthorizationAdapter)
+        assert isinstance(guardrails[0].provider._provider, RbacAuthorizationProvider)
+        assert type(guardrails[1].provider).__name__ == "AllowlistProvider"
+        _record_evaluate(guardrails[0].provider, "authz")
+        _record_evaluate(guardrails[1].provider, "guardrail")
+
+        model = _ToolBindingFakeModel(
+            responses=[
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"name": "rbac_blocked", "args": {}, "id": "call-rbac"},
+                        {"name": "guardrail_blocked", "args": {}, "id": "call-guardrail"},
+                        {"name": "safe_tool", "args": {}, "id": "call-safe"},
+                    ],
+                ),
+                AIMessage(content="done"),
+            ]
+        )
+        agent = create_agent(
+            model,
+            tools=[_make_recording_tool(name) for name in ("rbac_blocked", "guardrail_blocked", "safe_tool")],
+            middleware=middlewares,
+        )
+        result = agent.invoke(
+            {"messages": [HumanMessage(content="run")]},
+            context={"user_id": "u1", "user_role": "user", "thread_id": "t1"},
+        )
+        tool_messages = {msg.tool_call_id: msg for msg in result["messages"] if isinstance(msg, ToolMessage)}
+
+        assert tool_messages["call-rbac"].status == "error" and "authz.denied" in tool_messages["call-rbac"].content
+        assert tool_messages["call-guardrail"].status == "error" and "oap.tool_not_allowed" in tool_messages["call-guardrail"].content
+        assert tool_messages["call-safe"].content == "ok:safe_tool"
+        assert per_tool_order == {
+            "rbac_blocked": ["authz"],
+            "guardrail_blocked": ["authz", "guardrail"],
+            "safe_tool": ["authz", "guardrail", "tool"],
+        }
 
     def test_wired_authorization_middleware_denies_execution_with_runtime_principal(self):
         class _DenyingProvider(_FilterProvider):

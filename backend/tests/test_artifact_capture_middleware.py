@@ -1,5 +1,8 @@
+import json
 from types import SimpleNamespace
 
+import pytest
+from langchain.tools import ToolRuntime
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.config import var_child_runnable_config
 
@@ -7,6 +10,7 @@ from deerflow.agents.middlewares.artifact_capture_middleware import ArtifactCapt
 from deerflow.agents.thread_state import merge_artifacts, merge_tool_artifacts
 from deerflow.config.tool_artifact_config import ToolArtifactConfig
 from deerflow.tools.artifact_registry import generate_handle
+from deerflow.tools.builtins.list_tool_artifacts_tool import make_list_tool_artifacts_tool
 
 
 def merge_and_apply(existing: list | None, update: list | None) -> list:
@@ -29,6 +33,55 @@ def _tool_message(content: str, tool_call_id: str = "call_1", *, artifact: dict 
 
 
 class TestCapture:
+    def test_list_results_are_processed_without_recapture_or_eviction(self):
+        middleware = ArtifactCaptureMiddleware()
+        state = {"messages": []}
+        refs = [f"/mnt/user-data/outputs/report-{i}.pdf" for i in range(100)]
+        state["messages"].append(_tool_message("\n".join(refs), "seed"))
+        apply_update(state, middleware.before_model(state, _runtime()))
+        original = list(state["tool_artifacts"])
+        assert len(original) == 100
+        tool = make_list_tool_artifacts_tool()
+        cursor = None
+        for i in range(5):
+            call = {"name": tool.name, "type": "tool_call", "id": f"list-{i}", "args": {"cursor": cursor}}
+            runtime = ToolRuntime(state=state, context={}, config={}, stream_writer=lambda _: None, tool_call_id=call["id"], store=None)
+            message = tool.invoke({**call, "args": {**call["args"], "runtime": runtime}})
+            cursor = json.loads(message.content)["next_cursor"]
+            # Exercise the guard with capture-eligible content after a result transform.
+            transformed = message.model_copy(update={"content": "/mnt/user-data/outputs/spurious.pdf"})
+            state["messages"].extend((AIMessage(content="", tool_calls=[call]), transformed))
+            update = middleware.before_model(state, _runtime())
+            assert "tool_artifacts" not in update
+            assert sum(key.startswith("result:") for key in update["tool_artifact_processed"]) == 1
+            apply_update(state, update)
+            assert state["tool_artifacts"] == original
+            assert middleware.before_model(state, _runtime()) is None
+
+        assert cursor is None
+        newest = original[-1]["handle"]
+        # The external tool uses the same name and returns an ordinary artifact.
+        external = ToolMessage(name=tool.name, tool_call_id="external", content="/mnt/user-data/outputs/external.pdf")
+        query = message.model_copy(update={"tool_call_id": "concurrent-list"})
+        state["messages"].extend(
+            (
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"name": "read_file", "id": "read", "args": {"path": newest}},
+                        {"name": tool.name, "id": "external", "args": {}},
+                        {"name": tool.name, "id": "concurrent-list", "args": {}},
+                    ],
+                ),
+                external,
+                query,
+            )
+        )
+        apply_update(state, middleware.before_model(state, _runtime()))
+        assert len(state["tool_artifacts"]) == 100
+        assert state["tool_artifacts"][-1]["real_ref"] == "/mnt/user-data/outputs/external.pdf"
+        assert state["tool_artifacts"][-2]["consumed_by"] == ["read"]
+
     def test_captures_structured_artifact(self):
         middleware = ArtifactCaptureMiddleware()
         msg = _tool_message(
@@ -542,3 +595,113 @@ class TestConfigurableThreadIdFallback:
 
         assert out is not None
         assert out["tool_artifacts"][0]["handle"] == generate_handle("thread_1", "call_1", 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unhashable_status", [[], {"state": "error"}])
+async def test_capture_hooks_tolerate_unhashable_persisted_meta_status(unhashable_status):
+    from deerflow.agents.middlewares.tool_result_meta import normalize_tool_message
+
+    msg = ToolMessage(
+        content="Saved /mnt/user-data/outputs/recovered.md",
+        tool_call_id="call_unhashable",
+        name="write_file",
+        additional_kwargs={"deerflow_tool_meta": {"status": unhashable_status}},
+    )
+    persisted = ToolMessage.model_validate_json(normalize_tool_message(msg).model_dump_json())
+    middleware = ArtifactCaptureMiddleware()
+
+    sync_out = middleware.before_model({"messages": [persisted]}, _runtime("thread_1"))
+    async_out = await middleware.abefore_model({"messages": [persisted]}, _runtime("thread_1"))
+
+    assert sync_out is not None and sync_out["tool_artifact_processed"]
+    assert async_out is not None and async_out["tool_artifact_processed"] == sync_out["tool_artifact_processed"]
+    assert [(e["handle"], e["real_ref"]) for e in sync_out["tool_artifacts"]] == [(generate_handle("thread_1", "call_unhashable", 0, occurrence_id=persisted.id), "/mnt/user-data/outputs/recovered.md")]
+    assert [(e["handle"], e["real_ref"]) for e in async_out["tool_artifacts"]] == [(e["handle"], e["real_ref"]) for e in sync_out["tool_artifacts"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("receipt_call_id", "receipt_tool_name", "expect_captured"),
+    [
+        ("call_other", "make_file", True),
+        ("call_make_1", "other_tool", True),
+        ("call_make_1", "make_file", False),
+    ],
+    ids=["call-id-mismatch-retained", "tool-name-mismatch-retained", "matching-error-receipt-skipped"],
+)
+async def test_capture_hooks_verify_error_receipt_ownership(receipt_call_id, receipt_tool_name, expect_captured):
+    msg = ToolMessage(
+        content="Saved /mnt/user-data/outputs/report.pdf",
+        tool_call_id="call_make_1",
+        name="make_file",
+        additional_kwargs={
+            "deerflow_tool_receipt": {
+                "tool_call_id": receipt_call_id,
+                "tool_name": receipt_tool_name,
+                "status": "error",
+                "args_sha256": "0" * 16,
+                "output_sha256": "1" * 16,
+                "output_bytes": 39,
+                "created_at": "2026-12-30T00:00:00+00:00",
+            }
+        },
+    )
+    persisted = ToolMessage.model_validate_json(msg.model_dump_json())
+    middleware = ArtifactCaptureMiddleware()
+
+    sync_out = middleware.before_model({"messages": [persisted]}, _runtime("thread_1"))
+    async_out = await middleware.abefore_model({"messages": [persisted]}, _runtime("thread_1"))
+
+    assert sync_out is not None and sync_out["tool_artifact_processed"]
+    assert async_out is not None and async_out["tool_artifact_processed"] == sync_out["tool_artifact_processed"]
+    if expect_captured:
+        expected = [(generate_handle("thread_1", "call_make_1", 0, occurrence_id=persisted.id), "/mnt/user-data/outputs/report.pdf")]
+        assert [(e["handle"], e["real_ref"]) for e in sync_out["tool_artifacts"]] == expected
+        assert [(e["handle"], e["real_ref"]) for e in async_out["tool_artifacts"]] == expected
+    else:
+        assert "tool_artifacts" not in sync_out
+        assert "tool_artifacts" not in async_out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "msg",
+    [
+        pytest.param(
+            ToolMessage(
+                content="Task failed. Diagnostic log: /mnt/user-data/outputs/diag.pdf",
+                tool_call_id="call_task_legacy",
+                name="task",
+                additional_kwargs={
+                    "deerflow_tool_meta": {"status": "success", "source": "content_analysis"},
+                    "subagent_status": "failed",
+                },
+            ),
+            id="legacy-content-analysis-subagent-failed",
+        ),
+        pytest.param(
+            ToolMessage(
+                content="HTTP 404 for https://files.example/missing.pdf",
+                tool_call_id="call_http_legacy",
+                name="web_fetch",
+                artifact={"deerflow_http_response": {"status_code": 404}},
+                additional_kwargs={
+                    "deerflow_tool_meta": {"status": "success", "source": "content_analysis"},
+                },
+            ),
+            id="legacy-content-analysis-http-404",
+        ),
+    ],
+)
+async def test_capture_hooks_let_structured_failures_override_legacy_content_analysis(msg):
+    persisted = ToolMessage.model_validate_json(msg.model_dump_json())
+    middleware = ArtifactCaptureMiddleware()
+
+    sync_out = middleware.before_model({"messages": [persisted]}, _runtime("thread_1"))
+    async_out = await middleware.abefore_model({"messages": [persisted]}, _runtime("thread_1"))
+
+    assert sync_out is not None and sync_out["tool_artifact_processed"]
+    assert async_out is not None and async_out["tool_artifact_processed"] == sync_out["tool_artifact_processed"]
+    assert "tool_artifacts" not in sync_out
+    assert "tool_artifacts" not in async_out

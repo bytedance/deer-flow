@@ -58,28 +58,30 @@ error even when the referenced sandbox is cached.
 Local workspaces use the dedicated file tools. Switch to an isolated sandbox
 provider for workflows that need Bash. A config that opts into host Bash with
 `allow_host_bash: true` still loads with the local provider and logs a migration
-warning. The Python sandbox catalog also recognizes the 8 built-in short IDs
-(`local`, `aio`, `vefaas`, `opensandbox`, `e2b`, `boxlite`, `boxd`, `tenki`)
-alongside canonical `pkg.mod:Class` paths, and Gateway startup, `DeerFlowClient`
+warning. The sandbox catalog also recognizes the 8 built-in short IDs (`local`,
+`aio`, `vefaas`, `opensandbox`, `e2b`, `boxlite`, `boxd`, `tenki`) alongside
+canonical `pkg.mod:Class` paths. Gateway startup, `DeerFlowClient`
 initialization, and unbound `get_sandbox_provider()` validate and bind one
-process-wide sandbox configuration (including provisioner startup checks for
-short ID `aio`), failing fast on incompatible configurations; however, the
-standard Docker Compose launcher (`make docker-start` / `scripts/sandbox-mode.sh`),
-helper scripts (such as `scripts/doctor.py` and `scripts/setup_wizard.py`),
-sandbox prewarm, and `lark-cli` sandbox detection still require full
-`pkg.mod:Class` paths during Phase 1 (the short `aio` ID works in the Python
-catalog and Gateway startup binding, but is not supported by `make docker-start` yet), so keep full
-`pkg.mod:Class` values in `config.yaml` when using those features. Blank, unknown, or malformed
-`sandbox.use` values — as well as any class path inside the
-`deerflow.sandbox.local` namespace — fail closed and keep Bash disabled. Unregistered external `pkg.mod:Class` providers
-can set a boolean `supports_isolated_bash` class attribute on their
-`SandboxProvider` subclass to declare whether Bash is isolated; because
-capability checks do not import modules on the event loop, this declaration
-takes effect once the provider's module is loaded or the provider is
-initialized (before first load, or without an explicit declaration, unregistered
-providers log a one-time transitional warning and remain temporarily allowed).
-Changing `sandbox.use` requires restarting the Gateway so the active provider
-instance and capability checks remain consistent.
+process-wide sandbox configuration, failing fast on incompatible
+configurations. The standard Docker Compose launcher (`make docker-start` /
+`scripts/sandbox-mode.sh`) recognizes short ID `aio` and both the canonical and
+legacy AIO class paths; `scripts/doctor.py` recognizes those AIO spellings and
+the `local` short ID, and `scripts/dev_multi_instance.py` recognizes the same
+AIO spellings, while the setup wizard writes canonical class paths and treats
+`local` as local. Sandbox
+prewarm and `lark-cli` runtime detection use the catalog descriptors for all
+built-in identifiers. Blank, unknown, or malformed
+`sandbox.use` values — as well as any class path inside the `deerflow.sandbox.local`
+namespace — fail closed and keep Bash disabled. Unregistered external
+`pkg.mod:Class` providers can set a
+boolean `supports_isolated_bash` class attribute on their `SandboxProvider`
+subclass to declare whether Bash is isolated; because capability checks do not
+import modules on the event loop, this declaration takes effect once the
+provider's module is loaded or the provider is initialized (before first load,
+or without an explicit declaration, unregistered providers log a one-time
+transitional warning and remain temporarily allowed). Changing `sandbox.use`
+requires restarting the Gateway so the active provider instance and capability
+checks remain consistent.
 
 Local `read_file` and `download_file` accept only regular files. They reject
 named pipes without waiting for a writer. `write_file(append=True)` can append
@@ -87,7 +89,9 @@ to a named pipe.
 
 For Docker development and production, service startup follows the configured
 sandbox mode, including when the `sandbox:` header or `use` field has a trailing
-YAML comment. With `AioSandboxProvider`, an omitted `provisioner_url`, an empty
+YAML comment. With an AIO provider (`sandbox.use: aio`,
+`deerflow.community.aio_sandbox:AioSandboxProvider`, or the legacy module
+alias), an omitted `provisioner_url`, an empty
 string (`""` or `''`), or YAML null (`null`, `~`, or a blank value), including
 trailing comments, selects `aio`: `provisioner` is not started and the Docker
 socket overlay is enabled. This grants the gateway host root-equivalent Docker
@@ -185,8 +189,10 @@ reconnection behavior.
 
 See the [Sandbox Configuration Guide](../../backend/docs/CONFIGURATION.md#sandbox) to configure your preferred mode. For absolute skills paths and custom directory mappings on Linux, macOS, Windows, WSL, or a Docker Gateway, see [Skills and sandbox paths](../../backend/docs/CONFIGURATION.md#skills-and-sandbox-paths).
 
-Managed async AIO runs can opt into bounded sandbox prewarming to overlap startup
-with the first model call. Direct SDK graphs keep lazy acquisition. It defaults off; see the guide and
+Managed async runs on providers whose catalog capability declares
+`supports_prewarm` (currently the built-in `aio` and `vefaas` providers) can opt
+into bounded sandbox prewarming to overlap startup with the first model call.
+Direct SDK graphs keep lazy acquisition. It defaults off; see the guide and
 [sandbox benchmarks](../../backend/scripts/benchmark/sandbox/README.md) before enabling it on a shared host.
 
 Remote directory listings report traversal failures (for example, unreadable
@@ -627,6 +633,8 @@ An invalid parameter edit keeps the approval pending so you can correct it in th
 
 Deeply nested JSON returned by tools, including `read_file`, keeps its original content when result analysis reaches the JSON parser's depth limit. Explicit tool failures remain errors with an unknown category when depth prevents analysis.
 Tool-call arguments and clarification options nested past the JSON parser's recursion limit are treated as unusable opaque values instead of aborting the run.
+
+When the local sandbox translates paths in scripts, it keeps the trailing `/` in directory strings such as `/mnt/user-data/outputs/` so scripts can append a filename directly. Reading or downloading the script preserves that slash too.
 
 On Linux and macOS, local sandbox `write_file` replacements and `str_replace` stage complete text before replacing the destination, so write, flush or publication errors retain the previous file. Existing write access is checked; ownership, permission bits, ACLs and extended attributes are transferred before writing staging content. Failure to transfer metadata aborts the save. Successful revisions get a fresh modification time, including empty saves; source-descriptor cleanup errors are warnings and do not change the save result. Files with set-id bits, macOS file flags or content-bound Linux privilege attributes are refused unchanged. Replacement requires parent-directory write access and publishes a new inode; other hard links retain the previous version. Symlinks follow the existing path-validation rules. Append writes, other host platforms (including Windows), shell writes and remote providers keep their existing behavior. This is not a concurrent-writer or power-loss recovery guarantee.
 

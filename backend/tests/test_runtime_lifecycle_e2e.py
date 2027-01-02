@@ -911,6 +911,105 @@ def test_static_breakpoint_resumes_with_null_input(isolated_app, checkpoint_mode
         assert "failed to project MCP task state" not in caplog.text
 
 
+@pytest.mark.parametrize("checkpoint_mode", ["full", "delta"])
+def test_final_response_schema_is_scoped_to_the_completed_root_turn(isolated_app, checkpoint_mode):
+    from starlette.testclient import TestClient
+
+    from deerflow.config.app_config import get_app_config
+
+    get_app_config().database.checkpoint_channel_mode = checkpoint_mode
+    result = {"message": "x" * 2200 + "<think>literal</think>", "id": 9007199254740993, "score": 0.1}
+    model = build_single_tool_call_model(tool_name="ask_clarification", tool_args={"question": "Which one?", "clarification_type": "missing_info"}, final_text=json.dumps(result))
+    model.responses.append(AIMessage(content="Unrelated answer"))
+    schema = {"type": "object", "required": ["message"], "properties": {"message": {"type": "string"}}}
+    with (
+        patch("deerflow.agents.lead_agent.agent.create_chat_model", return_value=model),
+        patch("deerflow.utils.oneshot_llm.create_chat_model") as extra_model,
+        TestClient(isolated_app) as client,
+    ):
+        token = _register_user(client)
+        headers = {"X-CSRF-Token": token}
+        root = f"/api/threads/{_create_thread(client, token)}"
+        body = _run_body(context={"thinking_enabled": False, "final_response_schema": schema})
+        question = client.post(f"{root}/runs/wait", json=body, headers=headers).raise_for_status().json()
+        assert question["output_status"] == "needs_input" and "structured_response" not in question
+
+        answer = {**body, "input": {"messages": [{"role": "user", "content": "The first."}]}}
+        keyed = {**headers, "Idempotency-Key": "answer"}
+        response = client.post(f"{root}/runs/stream", json=answer, headers=keyed).raise_for_status()
+        assert '"structured_response"' not in response.text and '"final_response_schema"' not in response.text
+        location = response.headers["content-location"]
+        detail = client.get(location).raise_for_status().json()
+        assert detail["status"] == "success" and detail["output_status"] == "ready"
+        assert detail["structured_response"] == result
+        cursor = next(line.removeprefix("id: ") for line in response.text.splitlines() if line.startswith("id: "))
+        replay = client.get(f"{location}/stream", headers={"Last-Event-ID": cursor}).raise_for_status()
+        assert "event: end" in replay.text and '"structured_response"' not in replay.text
+        assert '"final_response_schema"' not in json.dumps(detail["kwargs"])
+        assert all("structured_response" not in item for item in client.get(f"{root}/runs").json())
+
+        later = client.post(f"{root}/runs/wait", json=_run_body(), headers=headers).raise_for_status().json()
+        assert "output_status" not in later and "structured_response" not in later
+        assert later["messages"][-1]["content"] == "Unrelated answer"
+        retry = client.post(f"{root}/runs/wait", json=answer, headers=keyed).raise_for_status().json()
+        assert retry["structured_response"] == result and "messages" not in retry
+        extra_model.assert_not_called()
+
+
+@pytest.mark.parametrize(("token", "rounded"), [("9007199254740993.0", 9007199254740992), ("1e23", 99999999999999991611392)])
+def test_structured_output_rejects_rounding_in_schema_and_answer(isolated_app, token, rounded):
+    from starlette.testclient import TestClient
+
+    answer = f'{{"id":{token}}}'
+    model = FakeToolCallingModel(responses=[AIMessage(content=answer)])
+    schema = {"type": "object", "properties": {"id": {"const": rounded}}}
+    body = _run_body(context={"final_response_schema": schema})
+    with (
+        patch("deerflow.agents.lead_agent.agent.create_chat_model", return_value=model),
+        patch("deerflow.utils.oneshot_llm.create_chat_model") as formatter,
+        TestClient(isolated_app) as client,
+    ):
+        csrf = _register_user(client)
+        path = f"/api/threads/{_create_thread(client, csrf)}/runs/wait"
+        headers = {"X-CSRF-Token": csrf, "Idempotency-Key": "numeric-id", "Content-Type": "application/json"}
+        # Send the literal token before the HTTP client can round it to the other ID.
+        raw = json.dumps(body).replace(str(rounded), token)
+        assert client.post(path, content=raw, headers=headers).status_code == 422
+        result = client.post(path, json=body, headers=headers).raise_for_status().json()
+        assert result["messages"][-1]["content"] == answer
+        retry = client.post(path, json=body, headers=headers).raise_for_status().json()
+        assert retry == {"status": "success", "error": None, "output_status": "invalid"}
+        assert result["output_status"] == "invalid" and "structured_response" not in result
+        formatter.assert_not_called()
+
+
+def test_structured_output_survives_gateway_restart(isolated_app):
+    from starlette.testclient import TestClient
+
+    model = FakeToolCallingModel(responses=[AIMessage(content="Created r-42.")])
+    formatted = FakeToolCallingModel(responses=[AIMessage(content='{"id":"r-42"}')])
+    body = _run_body(context={"final_response_schema": {"type": "object", "required": ["id"]}})
+    with patch("deerflow.agents.lead_agent.agent.create_chat_model", return_value=model), patch("deerflow.utils.oneshot_llm.create_chat_model", return_value=formatted) as formatter:
+        with TestClient(isolated_app) as client:
+            csrf = _register_user(client)
+            thread = _create_thread(client, csrf)
+            path = f"/api/threads/{thread}/runs"
+            headers = {"X-CSRF-Token": csrf, "Idempotency-Key": "create-resource"}
+            rid = client.post(path, json=body, headers=headers).raise_for_status().json()["run_id"]
+            detail = _wait_for_status(client, thread, rid, "success", timeout=15)
+            assert detail["output_status"] == "ready" and detail["structured_response"] == {"id": "r-42"}
+            cookies = dict(client.cookies)
+        with TestClient(isolated_app) as restarted:
+            restarted.cookies.update(cookies)
+            assert restarted.get(f"{path}/{rid}").raise_for_status().json()["structured_response"] == {"id": "r-42"}
+            retry = restarted.post(f"{path}/wait", json=body, headers=headers).raise_for_status().json()
+            assert retry == {"status": "success", "error": None, "output_status": "ready", "structured_response": {"id": "r-42"}}
+            state = restarted.get(f"/api/threads/{thread}/state").raise_for_status().json()["values"]
+            assert state["messages"][-1]["content"] == "Created r-42."
+            assert "structured_response" not in state
+        formatter.assert_called_once()
+
+
 @pytest.mark.parametrize("route", ["thread", "stateless"])
 @pytest.mark.parametrize("checkpoint_mode", ["full", "delta"])
 def test_wait_returns_own_checkpoint_after_next_run(isolated_app, monkeypatch, route, checkpoint_mode):
@@ -1726,3 +1825,408 @@ def test_stream_creator_disconnect_cancels_after_a_same_key_retry_matched(isolat
                 assert events[-1]["event"] == "end", events
             streams.next_outcome()
         assert _only_run_id(client, thread_id) == run_id
+
+
+@pytest.mark.parametrize("mode", ["full", "delta"])
+def test_pre_model_extension_early_end_persists_turn_in_gateway_history(isolated_app, mode):
+    """Gateway E2E regression (full + delta): an opted-in extension abefore_model
+    early end persists the user input and any explicit assistant reply exactly
+    once in GET /api/threads/{thread_id}/messages/page and RunRecord.message_count.
+
+    Covers:
+    1) Explicit reply turn sandwiched between two normal turns (Turns 1, 2, 3),
+       verifying message_count == 2, exact turn order, run attribution, and
+       checkpoint/feed message ID parity.
+    2) Message-less early end (Turn 4): persists user input once
+       (message_count == 1) without surfacing the synthetic MIDDLEWARE_INJECTION
+       fallback in /messages/page, followed by normal Turn 5.
+    3) Sync-only before_model early end (Turn 6, executing off-loop via
+       asyncio.to_thread) marshaling cleanly onto RunJournal's owner loop.
+    """
+    from deerflow_extension_api import AgentScope, MiddlewarePlacement, Placement
+    from langchain.agents.middleware import AgentMiddleware, hook_config
+    from starlette.testclient import TestClient
+
+    from deerflow.config.app_config import get_app_config
+    from deerflow.extensions.registry import ExtensionRegistry
+
+    get_app_config().database.checkpoint_channel_mode = mode
+    get_app_config().run_events.backend = "db"
+
+    class _AsyncEarlyEndExt(AgentMiddleware):
+        def __init__(self) -> None:
+            super().__init__()
+            self.action: str | None = None
+
+        @hook_config(can_jump_to=["end"])
+        async def abefore_model(self, state, runtime):
+            if self.action == "explicit":
+                return {"jump_to": "end", "messages": [AIMessage(content="Early answer")]}
+            if self.action == "messageless":
+                return {"jump_to": "end"}
+            return None
+
+    class _SyncOnlyEarlyEndExt(AgentMiddleware):
+        def __init__(self) -> None:
+            super().__init__()
+            self.active = False
+
+        @hook_config(can_jump_to=["end"])
+        def before_model(self, state, runtime):
+            if self.active:
+                return {"jump_to": "end", "messages": [AIMessage(content="Sync early answer")]}
+            return None
+
+    async_ext = _AsyncEarlyEndExt()
+    sync_ext = _SyncOnlyEarlyEndExt()
+
+    class _Contributor:
+        def __init__(self, *placements):
+            self._placements = placements
+
+        def contribute_middlewares(self, app_store, ctx):
+            return self._placements
+
+    registry = ExtensionRegistry()
+    with registry.attributed_to("early_end_async:install"):
+        registry.middlewares(_Contributor(MiddlewarePlacement(middleware=async_ext, scope=AgentScope.LEAD, placement=Placement.MODEL_PHYSICAL)))
+    with registry.attributed_to("early_end_sync:install"):
+        registry.middlewares(_Contributor(MiddlewarePlacement(middleware=sync_ext, scope=AgentScope.LEAD, placement=Placement.TOOL_VISIBLE)))
+    loaded_extensions = registry.build()
+
+    model = FakeToolCallingModel(
+        responses=[
+            AIMessage(content="First answer"),
+            AIMessage(content="Third answer"),
+            AIMessage(content="Fifth answer"),
+        ]
+    )
+    with patch("deerflow.agents.lead_agent.agent.create_chat_model", return_value=model), TestClient(isolated_app) as client:
+        isolated_app.state.extensions = loaded_extensions
+        token = _register_user(client, email=f"early-end-{mode}@example.com")
+        headers = {"X-CSRF-Token": token}
+        thread_id = _create_thread(client, token)
+        root = f"/api/threads/{thread_id}"
+        base_body = _run_body(context={"thinking_enabled": False, "is_plan_mode": False, "subagent_enabled": False})
+
+        def _run_turn(prompt_text: str) -> str:
+            resp = client.post(
+                f"{root}/runs/stream",
+                json={**base_body, "input": {"messages": [{"role": "user", "content": prompt_text}]}},
+                headers=headers,
+            )
+            assert resp.status_code == 200, resp.text
+            events = _parse_sse(resp.text)
+            assert not any(ev["event"] == "error" for ev in events), resp.text
+            assert events[-1]["event"] == "end", events
+            run_id = _run_id_from_response(resp)
+            _wait_for_status(client, thread_id, run_id, "success", timeout=10.0)
+            return run_id
+
+        # Turn 1: normal
+        run1 = _run_turn("First question")
+        # Turn 2: opted-in abefore_model early end with explicit AIMessage
+        async_ext.action = "explicit"
+        run2 = _run_turn("Second question")
+        async_ext.action = None
+        # Turn 3: normal
+        run3 = _run_turn("Third question")
+
+        run2_record = client.get(f"{root}/runs/{run2}").raise_for_status().json()
+        assert run2_record["status"] == "success"
+        assert run2_record["message_count"] == 2
+
+        page_3turns = client.get(f"{root}/messages/page").raise_for_status().json()["data"]
+        assert [(row["event_type"], row["content"]["content"]) for row in page_3turns] == [
+            ("llm.human.input", "First question"),
+            ("llm.ai.response", "First answer"),
+            ("llm.human.input", "Second question"),
+            ("llm.ai.response", "Early answer"),
+            ("llm.human.input", "Third question"),
+            ("llm.ai.response", "Third answer"),
+        ]
+        assert [row["run_id"] for row in page_3turns] == [run1, run1, run2, run2, run3, run3]
+
+        # Checkpoint and event feed share the exact message ID for the explicit early reply,
+        # no <system-reminder> leaks into the restored user prompt, and turn_duration is stamped.
+        state_messages = client.get(f"{root}/state").raise_for_status().json()["values"]["messages"]
+        checkpoint_early_ai = [m for m in state_messages if m.get("type") == "ai" and m.get("content") == "Early answer"]
+        assert len(checkpoint_early_ai) == 1
+        assert checkpoint_early_ai[0]["id"] == page_3turns[3]["content"]["id"]
+        assert "<system-reminder>" not in page_3turns[2]["content"]["content"]
+        assert "turn_duration" in (page_3turns[3]["content"].get("additional_kwargs") or {})
+
+        # Turn 4: message-less early end -> persists user input once, no fake assistant row in /messages/page
+        async_ext.action = "messageless"
+        run4 = _run_turn("Fourth question")
+        async_ext.action = None
+        run4_record = client.get(f"{root}/runs/{run4}").raise_for_status().json()
+        assert run4_record["status"] == "success"
+        assert run4_record["message_count"] == 1
+
+        # Turn 5: normal turn after message-less early end
+        run5 = _run_turn("Fifth question")
+
+        # Turn 6: sync-only before_model early end (runs via asyncio.to_thread)
+        sync_ext.active = True
+        run6 = _run_turn("Sixth question")
+        sync_ext.active = False
+        run6_record = client.get(f"{root}/runs/{run6}").raise_for_status().json()
+        assert run6_record["status"] == "success"
+        assert run6_record["message_count"] == 2
+
+        # Turn 7: static breakpoint pause before before_model -> input=None resume -> early end
+        # Must NOT duplicate the paused user prompt on the resumed run.
+        paused_resp = client.post(
+            f"{root}/runs/stream",
+            json={**base_body, "input": {"messages": [{"role": "user", "content": "Seventh paused"}]}, "interrupt_before": "*"},
+            headers=headers,
+        )
+        assert paused_resp.status_code == 200, paused_resp.text
+        run7_pause = _run_id_from_response(paused_resp)
+        _wait_for_status(client, thread_id, run7_pause, "success", timeout=10.0)
+
+        async_ext.action = "explicit"
+        resumed_resp = client.post(
+            f"{root}/runs/stream",
+            json={**base_body, "input": None},
+            headers=headers,
+        )
+        assert resumed_resp.status_code == 200, resumed_resp.text
+        run7_resume = _run_id_from_response(resumed_resp)
+        _wait_for_status(client, thread_id, run7_resume, "success", timeout=10.0)
+        async_ext.action = None
+        assert client.get(f"{root}/runs/{run7_resume}").raise_for_status().json()["message_count"] == 1
+
+        page_all = client.get(f"{root}/messages/page").raise_for_status().json()["data"]
+        expected_rows = [
+            ("llm.human.input", "First question"),
+            ("llm.ai.response", "First answer"),
+            ("llm.human.input", "Second question"),
+            ("llm.ai.response", "Early answer"),
+            ("llm.human.input", "Third question"),
+            ("llm.ai.response", "Third answer"),
+            ("llm.human.input", "Fourth question"),
+            ("llm.human.input", "Fifth question"),
+            ("llm.ai.response", "Fifth answer"),
+            ("llm.human.input", "Sixth question"),
+            ("llm.ai.response", "Sync early answer"),
+            ("llm.human.input", "Seventh paused"),
+            ("llm.ai.response", "Early answer"),
+        ]
+        assert [(row["event_type"], row["content"]["content"]) for row in page_all] == expected_rows
+        assert [row["run_id"] for row in page_all] == [run1, run1, run2, run2, run3, run3, run4, run5, run5, run6, run6, run7_pause, run7_resume]
+
+        # Backward pagination across the early-ended turn boundary preserves exact order.
+        p_latest = client.get(f"{root}/messages/page?limit=5").raise_for_status().json()
+        assert p_latest["has_more"] is True
+        p_older = client.get(f"{root}/messages/page?limit=10&before_seq={p_latest['next_before_seq']}").raise_for_status().json()
+        assert [(row["event_type"], row["content"]["content"]) for row in (p_older["data"] + p_latest["data"])] == expected_rows
+
+
+@pytest.mark.parametrize("mode", ["full", "delta"])
+@pytest.mark.parametrize("value", ["ok", "art_12345678"], ids=["executed", "unknown-handle"])
+def test_pre_model_extension_early_end_after_tool_call_persists_explicit_reply_once(isolated_app, mode, value):
+    """Both executed and middleware-supplied tool results precede the early
+    reply in history, even when Overwrite replays the full message list."""
+    from deerflow_extension_api import AgentScope, MiddlewarePlacement, Placement
+    from langchain.agents.middleware import AgentMiddleware, hook_config
+    from langchain_core.tools import tool
+    from langgraph.types import Overwrite
+    from starlette.testclient import TestClient
+
+    from deerflow.config.app_config import get_app_config
+    from deerflow.extensions.registry import ExtensionRegistry
+
+    get_app_config().database.checkpoint_channel_mode = mode
+    get_app_config().run_events.backend = "db"
+
+    @tool
+    def gateway_probe_tool(value: str) -> str:
+        """Return a probe value."""
+        return f"probe:{value}"
+
+    class _PostToolEarlyEndExt(AgentMiddleware):
+        tools = [gateway_probe_tool]
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.before_model_calls = 0
+
+        @hook_config(can_jump_to=["end"])
+        async def abefore_model(self, state, runtime):
+            self.before_model_calls += 1
+            if self.before_model_calls == 2:
+                return {
+                    "jump_to": "end",
+                    "messages": Overwrite([*state["messages"], {"role": "assistant", "content": "Post-tool early answer"}]),
+                }
+            return None
+
+    class _Contributor:
+        def __init__(self, placement):
+            self._placement = placement
+
+        def contribute_middlewares(self, app_store, ctx):
+            return (self._placement,)
+
+    ext = _PostToolEarlyEndExt()
+    registry = ExtensionRegistry()
+    with registry.attributed_to("post_tool_early_end:install"):
+        registry.middlewares(_Contributor(MiddlewarePlacement(middleware=ext, scope=AgentScope.LEAD, placement=Placement.STANDARD)))
+    loaded_extensions = registry.build()
+
+    model = FakeToolCallingModel(
+        responses=[
+            AIMessage(
+                content="Calling probe tool",
+                tool_calls=[{"name": "gateway_probe_tool", "args": {"value": value}, "id": "call_gw_probe_1", "type": "tool_call"}],
+            ),
+            AIMessage(content="Should not run after early end"),
+        ]
+    )
+    with patch("deerflow.agents.lead_agent.agent.create_chat_model", return_value=model), TestClient(isolated_app) as client:
+        isolated_app.state.extensions = loaded_extensions
+        token = _register_user(client, email=f"post-tool-early-{mode}@example.com")
+        headers = {"X-CSRF-Token": token}
+        thread_id = _create_thread(client, token)
+        root = f"/api/threads/{thread_id}"
+        base_body = _run_body(context={"thinking_enabled": False, "is_plan_mode": False, "subagent_enabled": False})
+
+        resp = client.post(
+            f"{root}/runs/stream",
+            json={**base_body, "input": {"messages": [{"role": "user", "content": "Run probe then stop"}]}},
+            headers=headers,
+        )
+        assert resp.status_code == 200, resp.text
+        events = _parse_sse(resp.text)
+        assert not any(ev["event"] == "error" for ev in events), resp.text
+        assert events[-1]["event"] == "end", events
+        run_id = _run_id_from_response(resp)
+        run_record = _wait_for_status(client, thread_id, run_id, "success", timeout=10.0)
+        assert run_record["status"] == "success"
+
+        page = client.get(f"{root}/messages/page").raise_for_status().json()["data"]
+        human_rows = [row for row in page if row["event_type"] == "llm.human.input"]
+        ai_rows = [row for row in page if row["event_type"] == "llm.ai.response"]
+        tool_rows = [row for row in page if row["event_type"] == "llm.tool.result"]
+        assert [row["content"]["content"] for row in human_rows] == ["Run probe then stop"]
+        # An unknown handle produces a ToolMessage without an on_tool_end callback.
+        # It still belongs before the early reply, just like an executed tool result.
+        assert [row["event_type"] for row in page] == ["llm.human.input", "llm.ai.response", "llm.tool.result", "llm.ai.response"]
+        if value == "ok":
+            assert tool_rows[0]["content"]["content"] == "probe:ok"
+        else:
+            assert tool_rows[0]["content"]["status"] == "error"
+        assert [row["content"]["content"] for row in ai_rows] == ["Calling probe tool", "Post-tool early answer"]
+        assert run_record["message_count"] == 4
+
+
+@pytest.mark.parametrize("mode", ["full", "delta"])
+def test_pre_model_extension_early_end_persists_admitted_steer_and_hides_extension_inputs(isolated_app, mode):
+    """Gateway E2E regression (full + delta): when RunInputAdmissionMiddleware
+    admits a user Steer update (and a hidden extension input) before an opted-in
+    extension stops in abefore_model, the original prompt, visible Steer update,
+    and explicit assistant reply are persisted in order, exactly once, with
+    message_count == 3 and without exposing the hidden extension input."""
+    from deerflow_extension_api import AgentScope, MiddlewarePlacement, Placement
+    from langchain.agents.middleware import AgentMiddleware, hook_config
+    from starlette.testclient import TestClient
+
+    from deerflow.config.app_config import get_app_config
+    from deerflow.extensions.registry import ExtensionRegistry
+    from deerflow.runtime.runs.inputs import INPUT_CONTEXT_KEY
+
+    get_app_config().database.checkpoint_channel_mode = mode
+    get_app_config().run_events.backend = "db"
+
+    class _SteerEarlyEndExt(AgentMiddleware):
+        def __init__(self) -> None:
+            super().__init__()
+            self.active = False
+
+        async def abefore_agent(self, state, runtime):
+            if not self.active:
+                return None
+            control = runtime.context.get(INPUT_CONTEXT_KEY) if isinstance(getattr(runtime, "context", None), dict) else None
+            assert control is not None, "Expected Gateway RunInputControl in runtime.context"
+            await control.inputs.submit("steer-user-1", "Steer update", "steer", source="user")
+            await control.inputs.submit("steer-ext-1", "Hidden extension input", "steer", source="extension")
+            return None
+
+        @hook_config(can_jump_to=["end"])
+        async def abefore_model(self, state, runtime):
+            if self.active:
+                return {"jump_to": "end", "messages": [AIMessage(content="Early steered answer")]}
+            return None
+
+    class _Contributor:
+        def __init__(self, placement):
+            self._placement = placement
+
+        def contribute_middlewares(self, app_store, ctx):
+            return (self._placement,)
+
+    ext = _SteerEarlyEndExt()
+    registry = ExtensionRegistry()
+    with registry.attributed_to("steer_early_end:install"):
+        registry.middlewares(_Contributor(MiddlewarePlacement(middleware=ext, scope=AgentScope.LEAD, placement=Placement.MODEL_PHYSICAL)))
+    loaded_extensions = registry.build()
+
+    model = FakeToolCallingModel(responses=[AIMessage(content="Follow-up answer")])
+    with patch("deerflow.agents.lead_agent.agent.create_chat_model", return_value=model), TestClient(isolated_app) as client:
+        isolated_app.state.extensions = loaded_extensions
+        token = _register_user(client, email=f"steer-early-{mode}@example.com")
+        headers = {"X-CSRF-Token": token}
+        thread_id = _create_thread(client, token)
+        root = f"/api/threads/{thread_id}"
+        base_body = _run_body(context={"thinking_enabled": False, "is_plan_mode": False, "subagent_enabled": False})
+
+        # Turn 1: original input + admitted user Steer + hidden extension Steer -> pre-model early end
+        ext.active = True
+        r1 = client.post(
+            f"{root}/runs/stream",
+            json={**base_body, "input": {"messages": [{"role": "user", "content": "Original request"}]}},
+            headers=headers,
+        )
+        assert r1.status_code == 200, r1.text
+        ev1 = _parse_sse(r1.text)
+        assert not any(ev["event"] == "error" for ev in ev1), r1.text
+        assert ev1[-1]["event"] == "end", ev1
+        run1 = _run_id_from_response(r1)
+        run1_record = _wait_for_status(client, thread_id, run1, "success", timeout=10.0)
+        ext.active = False
+
+        assert run1_record["message_count"] == 3
+        page1 = client.get(f"{root}/messages/page").raise_for_status().json()["data"]
+        assert [(row["event_type"], row["content"]["content"]) for row in page1] == [
+            ("llm.human.input", "Original request"),
+            ("llm.human.input", "Steer update"),
+            ("llm.ai.response", "Early steered answer"),
+        ]
+        assert [row["run_id"] for row in page1] == [run1, run1, run1]
+        assert all("Hidden extension input" not in str(row["content"]) for row in page1)
+        assert all("<system-reminder>" not in str(row["content"]["content"]) for row in page1)
+
+        # Turn 2: subsequent normal turn must NOT duplicate Turn 1's Steer update
+        r2 = client.post(
+            f"{root}/runs/stream",
+            json={**base_body, "input": {"messages": [{"role": "user", "content": "Follow-up question"}]}},
+            headers=headers,
+        )
+        assert r2.status_code == 200, r2.text
+        ev2 = _parse_sse(r2.text)
+        assert not any(ev["event"] == "error" for ev in ev2), r2.text
+        run2 = _run_id_from_response(r2)
+        run2_record = _wait_for_status(client, thread_id, run2, "success", timeout=10.0)
+        assert run2_record["message_count"] == 2
+
+        page2 = client.get(f"{root}/messages/page").raise_for_status().json()["data"]
+        assert [(row["event_type"], row["content"]["content"]) for row in page2] == [
+            ("llm.human.input", "Original request"),
+            ("llm.human.input", "Steer update"),
+            ("llm.ai.response", "Early steered answer"),
+            ("llm.human.input", "Follow-up question"),
+            ("llm.ai.response", "Follow-up answer"),
+        ]
+        assert [row["run_id"] for row in page2] == [run1, run1, run1, run2, run2]

@@ -900,3 +900,23 @@ def test_ownership_normalization_handles_equivalent_redis_urls_and_cluster_nodes
         }
     )
     assert sandbox_provider._extract_effective_ownership_key(cfg_a.sandbox, cfg_a) == sandbox_provider._extract_effective_ownership_key(cfg_b.sandbox, cfg_b)
+
+
+def test_sandbox_config_already_validated_rejects_none_even_with_stub_binding():
+    from types import SimpleNamespace
+
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    validated_config = SandboxConfig(use="e2b")
+    sandbox_provider.reset_sandbox_provider()
+    try:
+        sandbox_provider._bind_sandbox_config_with_ownership(
+            validated_config,
+            app_config=SimpleNamespace(sandbox=validated_config),
+        )
+        assert sandbox_provider._active_binding_token is not None
+        assert sandbox_provider._active_binding_token.sandbox_config_snapshot is None
+        assert sandbox_provider._sandbox_config_already_validated_for("e2b", validated_config) is True
+        assert sandbox_provider._sandbox_config_already_validated_for("e2b", None) is False
+    finally:
+        sandbox_provider.reset_sandbox_provider()

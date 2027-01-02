@@ -376,12 +376,22 @@ async def test_two_steered_turns_reusing_call_id_emit_distinct_receipt_ids(
 
 @pytest.mark.asyncio
 async def test_unscoped_reused_call_id_after_scoped_steer_keeps_distinct_pending_and_cancel_ids():
+    from deerflow.runtime.events.store.memory import MemoryRunEventStore
+    from deerflow.runtime.journal import RunJournal
+
     store = MemoryRunStore()
     await store.put("run", thread_id="thread", user_id="owner", status="running", owner_worker_id="worker")
     inputs = RunInputs(store, "run", "owner", "worker")
     saver = InMemorySaver()
+    event_store = MemoryRunEventStore()
+    journal = RunJournal("run", "thread", event_store)
     cancelled: list[ToolMessage] = []
-    control = RunInputControl(inputs, agent_runs=SimpleNamespace(), thread_id="thread", checkpointer=saver, on_result=cancelled.append)
+
+    def on_result(message: ToolMessage) -> None:
+        cancelled.append(message)
+        journal.record_deferred_task_result(message)
+
+    control = RunInputControl(inputs, agent_runs=SimpleNamespace(), thread_id="thread", checkpointer=saver, on_result=on_result)
 
     entered = {1: asyncio.Event(), 2: asyncio.Event()}
     release = asyncio.Event()
@@ -410,7 +420,7 @@ async def test_unscoped_reused_call_id_after_scoped_steer_keeps_distinct_pending
         context_schema=dict,
         checkpointer=saver,
     )
-    config = {"configurable": {"thread_id": "thread"}}
+    config = {"configurable": {"thread_id": "thread"}, "callbacks": [journal]}
     run = asyncio.create_task(graph.ainvoke({"messages": [HumanMessage("go", id="human-1")]}, config, context={INPUT_CONTEXT_KEY: control}))
     try:
         await asyncio.wait_for(entered[1].wait(), 5)
@@ -433,9 +443,210 @@ async def test_unscoped_reused_call_id_after_scoped_steer_keeps_distinct_pending
         run.cancel()
         await asyncio.gather(run, return_exceptions=True)
         await control.close()
+        await journal.flush()
+
         assert len(cancelled) == 2
         assert all(msg.id for msg in cancelled)
         assert {msg.id for msg in cancelled} == {msg.id for msg in pending}
+
+        persisted_tools = [row["content"] for row in await event_store.list_messages("thread") if row["content"].get("type") == "tool"]
+        persisted_cancelled_ids = [msg["id"] for msg in persisted_tools if msg.get("additional_kwargs", {}).get("subagent_status") == "cancelled"]
+        assert len(persisted_cancelled_ids) == 2
+        assert set(persisted_cancelled_ids) == {msg.id for msg in pending}
+    finally:
+        release.set()
+        if not run.done():
+            run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+        await control.close()
+        await journal.close()
+
+
+@pytest.mark.asyncio
+async def test_deferred_usage_keeps_first_empty_id_dispatch_separate_from_later_scoped_dispatch():
+    from langgraph.types import Command
+
+    from deerflow.subagents.status_contract import SUBAGENT_TOKEN_USAGE_KEY
+
+    store = MemoryRunStore()
+    await store.put("run", thread_id="thread", user_id="owner", status="running", owner_worker_id="worker")
+    inputs = RunInputs(store, "run", "owner", "worker")
+    saver = InMemorySaver()
+    control = RunInputControl(inputs, agent_runs=SimpleNamespace(), thread_id="thread", checkpointer=saver)
+
+    entered = {1: asyncio.Event(), 2: asyncio.Event()}
+    release = asyncio.Event()
+    started = 0
+    usages = {
+        1: {"input_tokens": 100, "output_tokens": 5, "total_tokens": 105},
+        2: {"input_tokens": 200, "output_tokens": 5, "total_tokens": 205},
+    }
+
+    @tool("task")
+    async def task(description: str, prompt: str, subagent_type: str, tool_call_id: Annotated[str, InjectedToolCallId]) -> Command:
+        """Steered child returning subagent token usage."""
+        nonlocal started
+        started += 1
+        job = started
+        entered[job].set()
+        await release.wait()
+        return Command(
+            update={
+                "messages": [
+                    ToolMessage(
+                        content=f"done {description}",
+                        tool_call_id=tool_call_id,
+                        name="task",
+                        additional_kwargs={
+                            **make_subagent_additional_kwargs("completed", result=f"result of job {job}"),
+                            SUBAGENT_TOKEN_USAGE_KEY: usages[job],
+                        },
+                    )
+                ]
+            }
+        )
+
+    responses = [
+        AIMessage(content="", id="", tool_calls=[_task_call(1, "call_0")]),
+        AIMessage(content="", id="ai2", tool_calls=[_task_call(2, "call_0")]),
+        AIMessage(content="Waiting", id="ai3"),
+        AIMessage(content="All done", id="ai4"),
+    ]
+    model = ScriptedModel(messages=iter(responses))
+    graph = create_agent(
+        model=model,
+        tools=[task],
+        middleware=[RunInputAdmissionMiddleware(), RunInputMiddleware()],
+        state_schema=ThreadState,
+        context_schema=dict,
+        checkpointer=saver,
+    )
+    config = {"configurable": {"thread_id": "thread"}}
+    run = asyncio.create_task(graph.ainvoke({"messages": [HumanMessage("go", id="human-1")]}, config, context={INPUT_CONTEXT_KEY: control}))
+    try:
+        await asyncio.wait_for(entered[1].wait(), 5)
+        await inputs.submit("steer-1", "Start a second task", "steer")
+        await asyncio.wait_for(entered[2].wait(), 5)
+        await inputs.submit("steer-2", "Wait for both", "steer")
+
+        async with asyncio.timeout(5):
+            while True:
+                snapshot = await graph.aget_state(config)
+                if any(isinstance(msg, AIMessage) and msg.id == "ai3" for msg in snapshot.values.get("messages", [])):
+                    break
+                await asyncio.sleep(0.01)
+
+        release.set()
+        result = await asyncio.wait_for(run, 10)
+        dispatches = [msg for msg in result["messages"] if isinstance(msg, AIMessage) and msg.tool_calls]
+        assert len(dispatches) == 2
+        assert dispatches[0].id == ""
+        assert dispatches[1].id == "ai2"
+        assert dispatches[0].usage_metadata == usages[1]
+        assert dispatches[1].usage_metadata == usages[2]
+    finally:
+        release.set()
+        if not run.done():
+            run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+        await control.close()
+
+
+@pytest.mark.asyncio
+async def test_token_budget_counts_retroactive_usage_on_empty_id_dispatch_without_double_counting():
+    from langgraph.types import Command
+
+    from deerflow.agents.middlewares.token_budget_middleware import TokenBudgetMiddleware
+    from deerflow.config.token_budget_config import TokenBudgetConfig
+    from deerflow.subagents.status_contract import SUBAGENT_TOKEN_USAGE_KEY
+
+    store = MemoryRunStore()
+    await store.put("run", thread_id="thread", user_id="owner", status="running", owner_worker_id="worker")
+    inputs = RunInputs(store, "run", "owner", "worker")
+    saver = InMemorySaver()
+    control = RunInputControl(inputs, agent_runs=SimpleNamespace(), thread_id="thread", checkpointer=saver)
+
+    entered = {1: asyncio.Event(), 2: asyncio.Event()}
+    release = asyncio.Event()
+    started = 0
+    followed_up: list[str] = []
+    usages = {
+        1: {"input_tokens": 100, "output_tokens": 5, "total_tokens": 105},
+        2: {"input_tokens": 200, "output_tokens": 5, "total_tokens": 205},
+    }
+
+    @tool("task")
+    async def task(description: str, prompt: str, subagent_type: str, tool_call_id: Annotated[str, InjectedToolCallId]) -> Command:
+        """Steered child returning subagent token usage."""
+        nonlocal started
+        started += 1
+        job = started
+        entered[job].set()
+        await release.wait()
+        return Command(
+            update={
+                "messages": [
+                    ToolMessage(
+                        content=f"done {description}",
+                        tool_call_id=tool_call_id,
+                        name="task",
+                        additional_kwargs={
+                            **make_subagent_additional_kwargs("completed", result=f"result of job {job}"),
+                            SUBAGENT_TOKEN_USAGE_KEY: usages[job],
+                        },
+                    )
+                ]
+            }
+        )
+
+    @tool("follow_up")
+    async def follow_up() -> str:
+        """Should be stripped by TokenBudgetMiddleware once combined input usage exceeds 250."""
+        followed_up.append("ran")
+        return "done"
+
+    native = {"input_tokens": 10, "output_tokens": 1, "total_tokens": 11}
+    responses = [
+        AIMessage(content="", id="", tool_calls=[_task_call(1, "call_0")], usage_metadata=native),
+        AIMessage(content="", id="ai2", tool_calls=[_task_call(2, "call_0")], usage_metadata=native),
+        AIMessage(content="Waiting", id="ai3", usage_metadata=native),
+        AIMessage(content="Next step", id="ai4", tool_calls=[{"name": "follow_up", "args": {}, "id": "call_next"}], usage_metadata=native),
+        AIMessage(content="Should not reach", id="ai5", usage_metadata=native),
+    ]
+    budget = TokenBudgetMiddleware.from_config(TokenBudgetConfig(enabled=True, max_tokens=10_000, max_input_tokens=250))
+    context = {INPUT_CONTEXT_KEY: control, "run_id": "run"}
+    graph = create_agent(
+        model=ScriptedModel(messages=iter(responses)),
+        tools=[task, follow_up],
+        middleware=[RunInputAdmissionMiddleware(), budget, RunInputMiddleware()],
+        state_schema=ThreadState,
+        context_schema=dict,
+        checkpointer=saver,
+    )
+    config = {"configurable": {"thread_id": "thread"}}
+    run = asyncio.create_task(graph.ainvoke({"messages": [HumanMessage("go", id="human-1")]}, config, context=context))
+    try:
+        await asyncio.wait_for(entered[1].wait(), 5)
+        await inputs.submit("steer-1", "Start a second task", "steer")
+        await asyncio.wait_for(entered[2].wait(), 5)
+        await inputs.submit("steer-2", "Wait for both", "steer")
+
+        async with asyncio.timeout(5):
+            while True:
+                snapshot = await graph.aget_state(config)
+                if any(isinstance(msg, AIMessage) and msg.id == "ai3" for msg in snapshot.values.get("messages", [])):
+                    break
+                await asyncio.sleep(0.01)
+
+        release.set()
+        result = await asyncio.wait_for(run, 10)
+        assert context.get("stop_reason") == "token_capped"
+        assert followed_up == []
+        assert result["messages"][-1].tool_calls == []
+        # 4 native model calls (40 input, 4 output) + 2 steered children (300 input, 10 output).
+        assert budget._cumulative_usage["run"].input == 340
+        assert budget._cumulative_usage["run"].output == 14
+        assert budget._cumulative_usage["run"].total == 354
     finally:
         release.set()
         if not run.done():

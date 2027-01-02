@@ -457,7 +457,7 @@ async def _run_lifespan_with_warm_return(warm_return: bool | None) -> MagicMock:
         log_level="INFO",
         memory=SimpleNamespace(
             token_counting="char",
-            enabled=False,
+            enabled=True,
             shutdown_flush_timeout_seconds=5.0,
         ),
     )
@@ -471,6 +471,7 @@ async def _run_lifespan_with_warm_return(warm_return: bool | None) -> MagicMock:
 
     manager = MagicMock()
     manager.warm.return_value = warm_return
+    manager.warm_retrieval = None
 
     with (
         patch("app.gateway.app.get_app_config", return_value=startup_config),
@@ -1184,7 +1185,7 @@ def test_lifespan_closes_mcp_sessions_created_during_run_drain(tmp_path, monkeyp
                 for patcher in _gateway_lifespan_patches(startup_config, pool=pool):
                     stack.enter_context(patcher)
                 stack.enter_context(patch("app.gateway.app.langgraph_runtime", runtime))
-                stack.enter_context(patch("langchain_mcp_adapters.sessions.create_session", side_effect=lambda _connection: SessionContext()))
+                stack.enter_context(patch("deerflow.mcp.session.create_session", side_effect=lambda _connection: SessionContext()))
                 async with lifespan(app):
                     await asyncio.wait_for(started.wait(), timeout=10)
 

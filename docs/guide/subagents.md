@@ -115,7 +115,7 @@ Each task card uses the dispatching message ID and tool call ID to match live pr
 
 For older steps without a dispatch ID, the card waits for the complete history and checks that only one task in the execution run used the call ID. If the steps remain ambiguous, the card shows **Step history unavailable** and keeps the confirmed status, result and token usage.
 
-When a sub-agent ends with `return_direct=True` tools, including tools contributed by extension middleware, their outputs are returned in tool-call order. A failed tool marks the task as failed while preserving the batch outputs.
+When a sub-agent ends with `return_direct=True` tools, including tools contributed by extension middleware, their outputs are returned in tool-call order. A failed tool marks the task as failed while preserving the batch outputs. That includes a failure the tool reports in structured form, such as an HTTP error, but not text that merely begins with `Error:`. This also applies when the tools finish on the last turn that `max_turns` allows: their outputs are the complete answer, so no `turn_capped` stop reason is recorded. If a follow-up instruction or a middleware asks for another model call that no turn is left for, the outputs are returned and `turn_capped` is recorded.
 
 After its stream closes, a cancelled sub-agent keeps its execution slot until
 sandbox cleanup and extension task-stop notifications finish under their existing

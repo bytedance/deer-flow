@@ -54,12 +54,26 @@ printf '%s\n' "$config_text" | awk '
         sub(/[[:space:]]+$/, "", value)
         return value
     }
+    function trim_quoted_use(value,    quote, inner, length_value) {
+        length_value = length(value)
+        quote = substr(value, 1, 1)
+        if ((quote == "\"" || quote == "\047") && length_value >= 2 && substr(value, length_value, 1) == quote) {
+            inner = substr(value, 2, length_value - 2)
+            sub(/^[[:space:]]+/, "", inner)
+            sub(/[[:space:]]+$/, "", inner)
+            return quote inner quote
+        }
+        return value
+    }
     function empty_scalar(value) {
         value = trim(value)
         return value == "" || value ~ /^#/ || value ~ /^(null|Null|NULL|~)([[:blank:]]+#.*)?$/ || value ~ /^(""|\047\047)([[:blank:]]+#.*)?$/
     }
     function is_document_marker(line) {
         return line ~ /^(---|\.\.\.)([[:space:]]|$)/ || line ~ /^%/
+    }
+    function matches_use(candidate) {
+        return sandbox_use == candidate || sandbox_use == "\"" candidate "\"" || sandbox_use == "\047" candidate "\047"
     }
     {
         if ($0 ~ /^[[:space:]]*(#|$)/ || is_document_marker($0)) {
@@ -97,6 +111,8 @@ printf '%s\n' "$config_text" | awk '
         # Keep the exact match below so truncated quoted values fall back to local.
         sub(/[[:blank:]]+#.*$/, "", sandbox_use)
         sub(/[[:space:]]+$/, "", sandbox_use)
+        # Match the catalog, which trims surrounding whitespace inside quotes too.
+        sandbox_use = trim_quoted_use(sandbox_use)
     }
     in_sandbox && indent == child_indent && take_key($0, "provisioner_url") {
         # A later duplicate key wins, as it does when the backend parses YAML.
@@ -110,8 +126,10 @@ printf '%s\n' "$config_text" | awk '
         }
     }
     END {
+        aio_id = "aio"
         aio_provider = "deerflow.community.aio_sandbox:AioSandboxProvider"
-        if (sandbox_use == aio_provider || sandbox_use == "\"" aio_provider "\"" || sandbox_use == "\047" aio_provider "\047") {
+        aio_provider_module = "deerflow.community.aio_sandbox.aio_sandbox_provider:AioSandboxProvider"
+        if (matches_use(aio_id) || matches_use(aio_provider) || matches_use(aio_provider_module)) {
             print url_nonempty ? "provisioner" : "aio"
         } else {
             print "local"

@@ -6,6 +6,8 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Literal, TypedDict
 
 HUMAN_INPUT_RESPONSE_KEY = "human_input_response"
+FILE_CLARIFICATION_PREFIX = "clarification-upload:"
+CLARIFICATION_EXTENSIONS = frozenset({".json", ".csv", ".txt", ".md", ".pdf", ".png", ".jpg", ".jpeg", ".xlsx", ".docx"})
 
 
 class HumanInputTextResponse(TypedDict):

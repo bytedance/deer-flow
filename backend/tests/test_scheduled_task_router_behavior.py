@@ -186,7 +186,7 @@ class _Config:
 
 
 @pytest.mark.asyncio
-async def test_create_scheduled_task_uses_repo():
+async def test_create_scheduled_task_uses_repo(fixed_schedule_clock):
     repo = _Repo()
     request = SimpleNamespace()
     body = scheduled_tasks.ScheduledTaskCreateRequest(
@@ -2261,6 +2261,8 @@ async def test_wrong_types_keep_fastapis_list_detail(http):
         ({"max_runs": 0}, "invalid_max_runs", None),
         ({"max_runs": -1}, "invalid_max_runs", None),
         ({"max_runs": True}, "invalid_max_runs", None),
+        ({"max_runs": 2**31}, "invalid_max_runs", None),
+        ({"max_runs": 10**30}, "invalid_max_runs", None),
         ({"stop_condition": "x" * 501}, "invalid_stop_condition", {"max_chars": 500}),
         ({"end_at": "2020-01-01T09:00:00"}, "end_at_in_past", None),
         ({"goal_objective": "   "}, "invalid_goal", {"max_chars": 4000}),
@@ -2276,6 +2278,16 @@ async def test_value_rules_are_coded_errors(http, extra, code, params):
     detail = coded(await http.client.post("/api/scheduled-tasks", json={**_CREATE, **extra}), 422, code)
     assert detail.get("params") == params
     assert await http.repo.list_by_user(OWNER) == []
+
+
+@pytest.mark.asyncio
+async def test_max_runs_accepts_the_largest_sql_integer_and_rejects_the_next(http):
+    created = await http.client.post("/api/scheduled-tasks", json={**_CREATE, "max_runs": 2**31 - 1})
+    assert created.status_code == 200, created.text
+    assert created.json()["max_runs"] == 2**31 - 1
+    url = f"/api/scheduled-tasks/{created.json()['id']}"
+    coded(await http.client.patch(url, json={"max_runs": 2**31}), 422, "invalid_max_runs")
+    assert (await http.client.get(url)).json()["max_runs"] == 2**31 - 1
 
 
 @pytest.mark.asyncio

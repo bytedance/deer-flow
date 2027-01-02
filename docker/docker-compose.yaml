@@ -19,6 +19,7 @@
 #   DEER_FLOW_HOME                   — runtime data dir, default .deer-flow under $DEER_FLOW_PROJECT_ROOT (or cwd)
 #   DEER_FLOW_CONFIG_PATH            — path to config.yaml
 #   DEER_FLOW_EXTENSIONS_CONFIG_PATH — path to extensions_config.json
+#   DEER_FLOW_EXTENSIONS_DIR          — persistent directory for runtime-installed extensions (see the gateway service)
 #   DEER_FLOW_SKILLS_PATH            — skills dir, default $DEER_FLOW_PROJECT_ROOT/skills
 #   DEER_FLOW_DOCKER_SOCKET          — Docker socket path for aio/DooD mode, default /var/run/docker.sock (used only by the opt-in docker-compose.dood.yaml overlay)
 #   DEER_FLOW_REPO_ROOT              — repo root (used for skills host path in DooD)
@@ -158,6 +159,10 @@ services:
       - ${DEER_FLOW_EXTENSIONS_CONFIG_PATH}:/app/backend/extensions_config.json
       - ../skills:/app/skills:ro
       - ${DEER_FLOW_HOME}:/app/backend/.deer-flow
+      # Runtime-installed extensions live on their own volume (see
+      # DEER_FLOW_EXTENSIONS_DIR below): recreating or replacing the container
+      # keeps them, and removing the volume uninstalls them.
+      - gateway-extensions:/var/lib/deer-flow/extensions
       # DooD: the host Docker socket is NOT mounted by default. It is added only
       # for aio (pure-DooD) sandbox mode via the opt-in docker-compose.dood.yaml
       # overlay (appended by scripts/deploy.sh). See backend/docs/CONFIGURATION.md
@@ -176,6 +181,11 @@ services:
       - DEER_FLOW_HOME=/app/backend/.deer-flow
       - DEER_FLOW_CONFIG_PATH=/app/backend/config.yaml
       - DEER_FLOW_EXTENSIONS_CONFIG_PATH=/app/backend/extensions_config.json
+      # `deerflow extensions install` in this container writes only to the
+      # extensions volume above, never to the image's virtualenv or to
+      # config.yaml. The Gateway loads the overlay manifest after the
+      # config.yaml plugins list, so a container recreate keeps the extension.
+      - DEER_FLOW_EXTENSIONS_DIR=/var/lib/deer-flow/extensions
       - DEER_FLOW_STREAM_BRIDGE_REDIS_URL=${DEER_FLOW_STREAM_BRIDGE_REDIS_URL:-redis://redis:6379/0}
       - DEER_FLOW_CHANNELS_LANGGRAPH_URL=${DEER_FLOW_CHANNELS_LANGGRAPH_URL:-http://gateway:8001/api}
       - DEER_FLOW_CHANNELS_GATEWAY_URL=${DEER_FLOW_CHANNELS_GATEWAY_URL:-http://gateway:8001}
@@ -263,6 +273,7 @@ services:
       retries: 6
 volumes:
   redis-data:
+  gateway-extensions:
 
 networks:
   deer-flow:

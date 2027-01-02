@@ -495,6 +495,50 @@ class TestTokenUsageMiddleware:
         compacted_updates = attribute_deferred_subagent_usage(messages[2:], [("call_0", usage_first, "ai-1")])
         assert [(message.id, message.usage_metadata) for message in compacted_updates] == [("ai-3", usage_first)]
 
+    def test_deferred_subagent_usage_keeps_empty_id_first_dispatch_separate_from_later_scoped_dispatch(self):
+        from deerflow.agents.middlewares.token_usage_middleware import attribute_deferred_subagent_usage
+
+        first_dispatch = AIMessage(
+            id="",
+            content="",
+            tool_calls=[{"id": "call_0", "name": "task", "args": {"description": "first"}}],
+        )
+        second_dispatch = AIMessage(
+            id="ai-2",
+            content="",
+            tool_calls=[{"id": "call_0", "name": "task", "args": {"description": "second"}}],
+        )
+        latest = AIMessage(id="ai-3", content="waiting")
+        usage_first = {"input_tokens": 100, "output_tokens": 5, "total_tokens": 105}
+        usage_second = {"input_tokens": 200, "output_tokens": 5, "total_tokens": 205}
+        messages = [
+            first_dispatch,
+            ToolMessage(id="pending-1", content="pending", tool_call_id="call_0", name="task"),
+            HumanMessage(content="steer-1"),
+            second_dispatch,
+            ToolMessage(id="pending-2", content="pending", tool_call_id="call_0", name="task"),
+            HumanMessage(content="steer-2"),
+            latest,
+        ]
+
+        # 4-tuple with pending result_id attributes to the exact unscoped first dispatch.
+        updates_4 = attribute_deferred_subagent_usage(
+            messages,
+            [("call_0", usage_first, None, "pending-1"), ("call_0", usage_second, "ai-2", "pending-2")],
+        )
+        assert [(m.id, m.usage_metadata) for m in updates_4] == [("", usage_first), ("ai-2", usage_second)]
+
+        # 3-tuple with dispatch_message_id=None still distinguishes the unscoped dispatch from scoped ai-2.
+        updates_3 = attribute_deferred_subagent_usage(
+            messages,
+            [("call_0", usage_first, None), ("call_0", usage_second, "ai-2")],
+        )
+        assert [(m.id, m.usage_metadata) for m in updates_3] == [("", usage_first), ("ai-2", usage_second)]
+
+        # Legacy 2-tuple keeps backward-compatible newest-match behavior.
+        updates_legacy = attribute_deferred_subagent_usage(messages, [("call_0", usage_second)])
+        assert [(m.id, m.usage_metadata) for m in updates_legacy] == [("ai-2", usage_second)]
+
 
 class TestBuildTodoActions:
     def test_duplicate_content_emits_todo_remove(self):
