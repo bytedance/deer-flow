@@ -156,6 +156,13 @@ Ce prompt est destiné aux coding agents. Il leur demande de cloner le dépôt s
        api_key: $OPPER_API_KEY
        base_url: https://api.opper.ai/v3/compat
 
+     - name: fluence-deepseek-v4.1-flash
+       display_name: DeepSeek V4.1 Flash (Fluence)
+       use: langchain_openai:ChatOpenAI
+       model: deepseek/deepseek-v4.1-flash
+       api_key: $FLUENCE_API_KEY
+       base_url: https://api.fluence.cloud/v1
+
      - name: nvidia-nemotron-3.5-super-vl
        display_name: Nemotron 3.5 Super VL 120B (NVIDIA NIM)
        use: langchain_openai:ChatOpenAI
