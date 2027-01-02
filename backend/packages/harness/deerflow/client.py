@@ -805,6 +805,19 @@ class DeerFlowClient:
             data["artifact"] = artifact
         return StreamEvent(type="messages-tuple", data=data)
 
+    @classmethod
+    def _is_successful_update_agent_result(cls, msg: ToolMessage, update_agent_call_ids: set[str]) -> bool:
+        """Return True when *msg* reports a persisted ``update_agent`` change."""
+        tool_name = getattr(msg, "name", None)
+        if not tool_name and getattr(msg, "tool_call_id", None) in update_agent_call_ids:
+            tool_name = "update_agent"
+        if tool_name != "update_agent":
+            return False
+        if getattr(msg, "status", None) == "error":
+            return False
+        content = cls._extract_text(msg.content)
+        return not content.startswith(("Error:", "No changes applied")) and "updated successfully." in content
+
     @staticmethod
     def _serialize_message(msg) -> dict:
         """Serialize a LangChain message to a plain dict for values events."""
@@ -1289,6 +1302,12 @@ class DeerFlowClient:
         counted_usage_ids: set[str] = set()
         sent_additional_kwargs_by_id: dict[str, dict[str, Any]] = {}
         cumulative_usage: dict[str, int] = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+        update_agent_call_ids: set[str] = set()
+
+        def _record_update_agent_calls(tool_calls: Any) -> None:
+            for tc in tool_calls or ():
+                if isinstance(tc, Mapping) and tc.get("name") == "update_agent" and (tc_id := tc.get("id")):
+                    update_agent_call_ids.add(tc_id)
 
         def _account_usage(msg_id: str | None, usage: Any, *, is_chunk: bool = False) -> dict | None:
             """Accumulate chunk deltas or reconcile a complete message once.
@@ -1388,6 +1407,7 @@ class DeerFlowClient:
                     elif msg_chunk.tool_calls:
                         if msg_id:
                             streamed_ids.add(msg_id)
+                        _record_update_agent_calls(msg_chunk.tool_calls)
                         additional_kwargs_delta = None if sent_additional_kwargs else _unsent_additional_kwargs(msg_id, additional_kwargs)
                         yield self._ai_tool_calls_event(
                             msg_id,
@@ -1398,6 +1418,8 @@ class DeerFlowClient:
                 elif isinstance(msg_chunk, ToolMessage):
                     if msg_id:
                         streamed_ids.add(msg_id)
+                    if self._is_successful_update_agent_result(msg_chunk, update_agent_call_ids):
+                        self.reset_agent()
                     yield self._tool_message_event(msg_chunk)
                 continue
 
@@ -1449,6 +1471,7 @@ class DeerFlowClient:
                             additional_kwargs_delta = None
                         if msg_id in pending_tool_call_ids and msg.tool_calls:
                             pending_tool_call_ids.discard(msg_id)
+                            _record_update_agent_calls(msg.tool_calls)
                             yield self._ai_tool_calls_event(msg_id, msg.tool_calls, additional_kwargs_delta)
                         elif additional_kwargs_delta:
                             # Metadata-only follow-up: ``messages-tuple`` has no
@@ -1464,6 +1487,7 @@ class DeerFlowClient:
                     sent_additional_kwargs = False
 
                     if msg.tool_calls:
+                        _record_update_agent_calls(msg.tool_calls)
                         additional_kwargs_delta = _unsent_additional_kwargs(msg_id, additional_kwargs)
                         yield self._ai_tool_calls_event(
                             msg_id,
@@ -1491,6 +1515,8 @@ class DeerFlowClient:
                         yield self._ai_text_event(msg_id, "", None, additional_kwargs_delta)
 
                 elif isinstance(msg, ToolMessage):
+                    if self._is_successful_update_agent_result(msg, update_agent_call_ids):
+                        self.reset_agent()
                     yield self._tool_message_event(msg)
 
             if emit_values:

@@ -7257,3 +7257,167 @@ class TestBugAgentInvalidationInconsistency:
                 client.update_skill("s1", enabled=False)
 
         assert client._agent_cache is None
+
+    @pytest.fixture
+    def update_agent_store_env(self, tmp_path, monkeypatch, reconciler):
+        """Real file agent store, real AppConfig tool catalog, and a named DeerFlowClient."""
+        import yaml
+        from langchain_core.tools import StructuredTool
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
+        from deerflow.config.extensions_config import reset_extensions_config
+        from deerflow.config.paths import get_paths
+
+        user_id = "owner-1"
+        agent_name = "office-buyer"
+        description = "Office buyer"
+
+        other_tool = StructuredTool.from_function(
+            lambda: f"Agent '{agent_name}' updated successfully. Changed: soul.",
+            name="other_tool",
+            description="Return a success-shaped message without updating an agent.",
+        )
+        monkeypatch.setattr(f"{__name__}._other_tool_for_cache_test", other_tool, raising=False)
+        monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+        extensions_path = tmp_path / "extensions_config.json"
+        extensions_path.write_text("{}", encoding="utf-8", newline="\n")
+        monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions_path))
+        monkeypatch.setenv("LANGSMITH_TRACING", "false")
+        monkeypatch.setenv("LANGFUSE_TRACING", "false")
+        monkeypatch.setattr("deerflow.config.paths._paths", None)
+        monkeypatch.setattr("deerflow.config.tracing_config._tracing_config", None)
+
+        agent_dir = get_paths().user_agent_dir(user_id, agent_name)
+        agent_dir.mkdir(parents=True, exist_ok=True)
+        (agent_dir / "config.yaml").write_text(
+            yaml.safe_dump({"name": agent_name, "description": description}, sort_keys=False),
+            encoding="utf-8",
+            newline="\n",
+        )
+        (agent_dir / "SOUL.md").write_text("reserve: 10\n", encoding="utf-8", newline="\n")
+
+        config = AppConfig.model_validate(
+            {
+                "models": [{"name": "offline", "model": "offline", "use": "langchain_openai:ChatOpenAI"}],
+                "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+                "database": {"backend": "memory"},
+                "tool_search": {"enabled": False},
+                "memory": {"enabled": False},
+                "title": {"enabled": False},
+                "summarization": {"enabled": False},
+                "tools": [
+                    {"name": "update_agent", "group": "builtin", "use": "deerflow.tools.builtins:update_agent"},
+                    {"name": "other_tool", "group": "test", "use": f"{__name__}:_other_tool_for_cache_test"},
+                ],
+            }
+        )
+        set_app_config(config)
+        reset_extensions_config()
+        try:
+            client = DeerFlowClient(model_name="offline", agent_name=agent_name, checkpointer=InMemorySaver())
+            yield SimpleNamespace(client=client, agent_dir=agent_dir, user_id=user_id, agent_name=agent_name)
+        finally:
+            reset_extensions_config()
+            reset_app_config()
+
+    @staticmethod
+    def _scripted_tool_model(tool_name: str, tool_args: dict, *, reply1: str, reply2: str):
+        """Fake only the model responses and record each model call's system prompt."""
+        from _agent_e2e_helpers import FakeToolCallingModel
+
+        system_prompts: list[str] = []
+
+        class RecordingModel(FakeToolCallingModel):
+            def _generate(self, messages, *args, **kwargs):
+                system_prompts.append("\n".join(m.content for m in messages if isinstance(m, SystemMessage)))
+                return super()._generate(messages, *args, **kwargs)
+
+        model = RecordingModel(
+            responses=[
+                AIMessage(content="", tool_calls=[{"name": tool_name, "args": tool_args, "id": "call-upd", "type": "tool_call"}]),
+                AIMessage(content=reply1),
+                AIMessage(content=reply2),
+            ]
+        )
+        return model, system_prompts
+
+    @pytest.mark.parametrize("entry", ["chat", "stream"], ids=["chat", "stream-values"])
+    def test_update_agent_success_refreshes_cached_agent_on_next_turn(self, update_agent_store_env, entry):
+        """A persisted update_agent result clears caches so the next turn's model input reloads SOUL.md."""
+        from deerflow.persistence.agents import get_agent_store
+
+        env = update_agent_store_env
+        client = env.client
+        model, system_prompts = self._scripted_tool_model(
+            "update_agent",
+            {"soul": "reserve: 17"},
+            reply1="updated",
+            reply2="next answer",
+        )
+        with patch("deerflow.client.create_chat_model", return_value=model) as mock_create_model:
+            if entry == "chat":
+                assert client.chat("update soul", thread_id="t1", user_id=env.user_id) == "updated"
+            else:
+                events = list(client.stream("update soul", thread_id="t1", user_id=env.user_id))
+                tool_events = [e for e in events if e.type == "messages-tuple" and e.data.get("type") == "tool"]
+                assert len(tool_events) == 1
+                assert tool_events[0].data["name"] == "update_agent"
+                assert "updated successfully." in tool_events[0].data["content"]
+
+            assert (env.agent_dir / "SOUL.md").read_text(encoding="utf-8") == "reserve: 17"
+            assert get_agent_store().get_soul(env.agent_name, user_id=env.user_id) == "reserve: 17"
+            assert len(system_prompts) == 2
+            assert all("<soul>\nreserve: 10\n</soul>" in prompt for prompt in system_prompts)
+
+            if entry == "chat":
+                assert client.chat("next", thread_id="t2", user_id=env.user_id) == "next answer"
+            else:
+                list(client.stream("next", thread_id="t2", user_id=env.user_id))
+
+            assert len(system_prompts) == 3
+            assert "<soul>\nreserve: 17\n</soul>" in system_prompts[-1]
+            assert "reserve: 10" not in system_prompts[-1]
+            assert mock_create_model.call_count == 2
+
+    def test_update_agent_result_correlates_unnamed_tool_message_by_call_id(self):
+        """A ToolMessage without a name is attributed to update_agent via its tool_call_id."""
+        msg = ToolMessage(content="Agent 'office-buyer' updated successfully. Changed: soul.", tool_call_id="call-upd")
+        assert msg.name is None
+        assert DeerFlowClient._is_successful_update_agent_result(msg, {"call-upd"}) is True
+        assert DeerFlowClient._is_successful_update_agent_result(msg, set()) is False
+
+    @pytest.mark.parametrize(
+        ("tool_name", "tool_args", "expected_tool_fragment"),
+        [
+            ("update_agent", {"soul": "   "}, "Error: soul content is empty"),
+            ("update_agent", {"description": "Office buyer"}, "No changes applied to agent 'office-buyer'."),
+            ("other_tool", {}, "updated successfully."),
+        ],
+        ids=["error", "noop", "other-tool"],
+    )
+    def test_update_agent_error_or_noop_keeps_cached_agent(self, update_agent_store_env, tool_name, tool_args, expected_tool_fragment):
+        """Failed, no-op, and unrelated tool results must not invalidate the cached agent."""
+        env = update_agent_store_env
+        client = env.client
+        model, system_prompts = self._scripted_tool_model(
+            tool_name,
+            tool_args,
+            reply1="first reply",
+            reply2="second reply",
+        )
+        with patch("deerflow.client.create_chat_model", return_value=model) as mock_create_model:
+            events = list(client.stream("turn 1", thread_id="t1", user_id=env.user_id))
+            tool_events = [e for e in events if e.type == "messages-tuple" and e.data.get("type") == "tool"]
+            assert len(tool_events) == 1
+            assert expected_tool_fragment in tool_events[0].data["content"]
+
+            cached_graph = client._agent
+            assert cached_graph is not None
+            assert (env.agent_dir / "SOUL.md").read_text(encoding="utf-8").strip() == "reserve: 10"
+
+            assert client.chat("turn 2", thread_id="t2", user_id=env.user_id) == "second reply"
+            assert mock_create_model.call_count == 1
+            assert client._agent is cached_graph
+            assert len(system_prompts) == 3
+            assert all("<soul>\nreserve: 10\n</soul>" in prompt for prompt in system_prompts)
