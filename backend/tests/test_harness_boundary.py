@@ -29,6 +29,7 @@ PRIVATE_FRAMEWORK_IMPORTS = {
     ("packages/harness/deerflow/models/openai_connections.py", "langchain_openai.chat_models._client_utils._DEFAULT_CONNECTION_LIMITS"),
     ("packages/harness/deerflow/models/openai_connections.py", "langchain_openai.chat_models._client_utils._resolve_socket_options"),
     ("packages/harness/deerflow/models/openai_connections.py", "langchain_openai.chat_models._client_utils._should_bypass_socket_options_for_proxy_env"),
+    ("packages/harness/deerflow/models/openai_connections.py", "langchain_openai.chat_models._client_utils.httpx"),
     ("packages/harness/deerflow/models/patched_minimax.py", "langchain_openai.chat_models.base._convert_delta_to_message_chunk"),
     ("packages/harness/deerflow/models/patched_minimax.py", "langchain_openai.chat_models.base._create_usage_metadata"),
     ("packages/harness/deerflow/models/vllm_provider.py", "langchain_openai.chat_models.base._create_usage_metadata"),
@@ -201,8 +202,17 @@ def _attribute_chain_paths(node: ast.expr, aliases: dict[str, set[str]], *, requ
     return [".".join([root, *suffix]) for root in roots]
 
 
+def _is_dunder(name: str) -> bool:
+    return name.startswith("__") and name.endswith("__")
+
+
 def _is_private_segment(name: str) -> bool:
-    return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
+    return name.startswith("_") and not _is_dunder(name)
+
+
+def _has_private_segment(dotted: str) -> bool:
+    parts = dotted.split(".")
+    return _is_framework_package(parts[0]) and any(_is_private_segment(part) for part in parts[1:])
 
 
 def _is_framework_package(root: str) -> bool:
@@ -294,23 +304,29 @@ def _find_module_source(dotted: str) -> tuple[bool | None, Path | None, bool]:
                     pkg_entries = _dir_entries(pkg_dir)
                     if "__init__.py" in pkg_entries or any(name != "__pycache__" and ((pkg_dir / name).is_dir() or name.endswith(".py") or name.endswith(ext_suffixes)) for name in pkg_entries):
                         next_dirs.append(pkg_dir)
-            if is_last:
-                py_name = f"{part}.py"
-                if py_name in entries and (directory / py_name).is_file():
-                    found_leaf = True
-                    leaf_source = directory / py_name
-                elif any(f"{part}{ext}" in entries and (directory / f"{part}{ext}").is_file() for ext in ext_suffixes):
-                    found_leaf = True
+            py_name = f"{part}.py"
+            if py_name in entries and (directory / py_name).is_file():
+                found_leaf = True
+                leaf_source = directory / py_name
+            elif any(f"{part}{ext}" in entries and (directory / f"{part}{ext}").is_file() for ext in ext_suffixes):
+                found_leaf = True
         if is_last:
             if next_dirs:
                 init_py = next((d / "__init__.py" for d in next_dirs if "__init__.py" in _dir_entries(d) and (d / "__init__.py").is_file()), None)
                 return True, init_py, True
             if found_leaf:
                 return True, leaf_source, False
+            # A PEP 420 namespace package (no __init__.py) cannot export non-module
+            # objects; a missing child there is an uninstalled optional subpackage.
+            is_namespace_parent = not any("__init__.py" in _dir_entries(d) and (d / "__init__.py").is_file() for d in search_dirs)
+            return (None if is_namespace_parent else False), None, False
+        if next_dirs:
+            search_dirs = next_dirs
+            continue
+        if found_leaf:
             return False, None, False
-        if not next_dirs:
-            return False, None, False
-        search_dirs = next_dirs
+        is_namespace_parent = not any("__init__.py" in _dir_entries(d) and (d / "__init__.py").is_file() for d in search_dirs)
+        return (None if is_namespace_parent else False), None, False
     return False, None, False
 
 
@@ -434,11 +450,88 @@ def _param_names(args: ast.arguments) -> list[str]:
     return names
 
 
+def _flatten_literal_sequence(elts: list[ast.expr]) -> list[ast.expr] | None:
+    expanded: list[ast.expr] = []
+    for elt in elts:
+        if isinstance(elt, ast.Starred):
+            if isinstance(elt.value, (ast.Tuple, ast.List)):
+                sub = _flatten_literal_sequence(elt.value.elts)
+                if sub is None:
+                    return None
+                expanded.extend(sub)
+            else:
+                return None
+        else:
+            expanded.append(elt)
+    return expanded
+
+
 def _assignment_pairs(target: ast.AST, value: ast.expr) -> list[tuple[str, ast.expr]]:
     if isinstance(target, ast.Name):
         return [(target.id, value)]
-    if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-        return [pair for t_elt, v_elt in zip(target.elts, value.elts) for pair in _assignment_pairs(t_elt, v_elt)]
+    if isinstance(value, ast.NamedExpr):
+        return _assignment_pairs(target, value.value)
+    if isinstance(value, ast.IfExp):
+        return _assignment_pairs(target, value.body) + _assignment_pairs(target, value.orelse)
+    if isinstance(value, ast.BoolOp):
+        return [pair for branch in value.values for pair in _assignment_pairs(target, branch)]
+    if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)):
+        value_elts = _flatten_literal_sequence(value.elts)
+        if value_elts is None:
+            return []
+        star_indexes = [index for index, elt in enumerate(target.elts) if isinstance(elt, ast.Starred)]
+        if not star_indexes:
+            if len(target.elts) != len(value_elts):
+                return []
+            return [pair for t_elt, v_elt in zip(target.elts, value_elts) for pair in _assignment_pairs(t_elt, v_elt)]
+        if len(star_indexes) == 1:
+            star_idx = star_indexes[0]
+            prefix_len = star_idx
+            suffix_len = len(target.elts) - star_idx - 1
+            if len(value_elts) < prefix_len + suffix_len:
+                return []
+            pairs = [pair for t_elt, v_elt in zip(target.elts[:prefix_len], value_elts[:prefix_len]) for pair in _assignment_pairs(t_elt, v_elt)]
+            if suffix_len:
+                pairs.extend(pair for t_elt, v_elt in zip(target.elts[star_idx + 1 :], value_elts[len(value_elts) - suffix_len :]) for pair in _assignment_pairs(t_elt, v_elt))
+            return pairs
+    return []
+
+
+def _match_pattern_pairs(pattern: ast.pattern, subject: ast.expr) -> list[tuple[str, ast.expr]]:
+    if isinstance(subject, ast.NamedExpr):
+        return _match_pattern_pairs(pattern, subject.value)
+    if isinstance(subject, ast.IfExp):
+        return _match_pattern_pairs(pattern, subject.body) + _match_pattern_pairs(pattern, subject.orelse)
+    if isinstance(subject, ast.BoolOp):
+        return [pair for branch in subject.values for pair in _match_pattern_pairs(pattern, branch)]
+    if isinstance(pattern, ast.MatchAs):
+        pairs: list[tuple[str, ast.expr]] = []
+        if pattern.name:
+            pairs.append((pattern.name, subject))
+        if pattern.pattern is not None:
+            pairs.extend(_match_pattern_pairs(pattern.pattern, subject))
+        return pairs
+    if isinstance(pattern, ast.MatchOr):
+        return [pair for sub in pattern.patterns for pair in _match_pattern_pairs(sub, subject)]
+    if isinstance(pattern, ast.MatchSequence) and isinstance(subject, (ast.Tuple, ast.List)):
+        subject_elts = _flatten_literal_sequence(subject.elts)
+        if subject_elts is None:
+            return []
+        star_indexes = [index for index, pat in enumerate(pattern.patterns) if isinstance(pat, ast.MatchStar)]
+        if not star_indexes:
+            if len(pattern.patterns) != len(subject_elts):
+                return []
+            return [pair for pat, elt in zip(pattern.patterns, subject_elts) for pair in _match_pattern_pairs(pat, elt)]
+        if len(star_indexes) == 1:
+            star_idx = star_indexes[0]
+            prefix_len = star_idx
+            suffix_len = len(pattern.patterns) - star_idx - 1
+            if len(subject_elts) < prefix_len + suffix_len:
+                return []
+            pairs = [pair for pat, elt in zip(pattern.patterns[:prefix_len], subject_elts[:prefix_len]) for pair in _match_pattern_pairs(pat, elt)]
+            if suffix_len:
+                pairs.extend(pair for pat, elt in zip(pattern.patterns[star_idx + 1 :], subject_elts[len(subject_elts) - suffix_len :]) for pair in _match_pattern_pairs(pat, elt))
+            return pairs
     return []
 
 
@@ -505,10 +598,12 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
     - Installed framework packages are verified on disk with exact filename casing
       and simple static module re-exports without importing submodules (exempting
       non-modules like ``logger``, ``BaseTool``, and ``Generation``); uninstalled
-      optional extras fall back to lowercase submodule segments.
-    - Also checks literal ``getattr``/``hasattr`` private names on framework modules
-      and propagates module candidates across literal tuple/list/set iteration
-      targets in loops and comprehensions.
+      optional extras and missing subpackages under PEP 420 namespace packages
+      fall back to lowercase submodule segments.
+    - Also checks symbols accessed through private framework module aliases,
+      literal ``getattr``/``hasattr`` lookups on framework modules, and module
+      alias propagation through conditional/starred unpacking, literal
+      tuple/list/set iteration targets, and literal ``match`` sequence captures.
     - Non-goals: interprocedural dataflow, mutable container/attribute mutation,
       dynamic ``__getattr__`` re-exports, and non-literal dynamic import paths.
     """
@@ -526,7 +621,9 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
     def _record(self, target: str, lineno: int) -> None:
         parts = target.split(".")
         if _is_framework_package(parts[0]) and any(_is_private_segment(part) for part in parts[1:]):
-            self.targets.setdefault(target, lineno)
+            existing = self.targets.get(target)
+            if existing is None or lineno < existing:
+                self.targets[target] = lineno
 
     def _lookup_nonlocal(self, start_idx: int, name: str, *, modules_only: bool) -> set[str]:
         result: set[str] = set()
@@ -764,6 +861,7 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
                         if alias.name != "*":
                             mark_local(alias.asname or alias.name)
                     return
+                parent_installed = _resolve_module_path(node.module)[0] is True if node.module else True
                 for alias in node.names:
                     target = f"{node.module}.{alias.name}"
                     self._record(target, alias.lineno)
@@ -772,6 +870,8 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
                     bound = alias.asname or alias.name
                     names.setdefault(bound, set()).add(target)
                     status, resolved_path = _resolve_module_path(target)
+                    if not parent_installed and status is False:
+                        status = None
                     if status is True or (status is None and alias.name == alias.name.lower()):
                         modules.setdefault(bound, set()).add(resolved_path)
                     else:
@@ -801,6 +901,9 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
                             mark_local(name)
             elif isinstance(node, ast.ExceptHandler) and node.name:
                 mark_local(node.name)
+            elif isinstance(node, ast.Match):
+                for case in node.cases:
+                    assignments.extend(_match_pattern_pairs(case.pattern, node.subject))
             elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
                 mark_local(node.name)
             elif isinstance(node, ast.MatchMapping) and node.rest:
@@ -975,9 +1078,11 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
         self._visit_comprehension(node.generators, [node.key, node.value])
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
-        if _is_private_segment(node.attr):
+        if not _is_dunder(node.attr):
+            attr_is_private = _is_private_segment(node.attr)
             for module_path in sorted(self._resolve_module_expr(node.value)):
-                self._record(f"{module_path}.{node.attr}", node.lineno)
+                if attr_is_private or _has_private_segment(module_path):
+                    self._record(f"{module_path}.{node.attr}", node.lineno)
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
@@ -994,9 +1099,11 @@ class _PrivateFrameworkScanner(ast.NodeVisitor):
                     self._record(f"{name.value}.{entry}", node.lineno)
         if any(path in self._ATTR_ACCESS_FUNCS for path in func_paths) and len(node.args) >= 2:
             attr_node = node.args[1]
-            if isinstance(attr_node, ast.Constant) and isinstance(attr_node.value, str) and _is_private_segment(attr_node.value):
+            if isinstance(attr_node, ast.Constant) and isinstance(attr_node.value, str) and attr_node.value and not _is_dunder(attr_node.value):
+                attr_is_private = _is_private_segment(attr_node.value)
                 for module_path in sorted(self._resolve_module_expr(node.args[0])):
-                    self._record(f"{module_path}.{attr_node.value}", node.lineno)
+                    if attr_is_private or _has_private_segment(module_path):
+                        self._record(f"{module_path}.{attr_node.value}", node.lineno)
         self.generic_visit(node)
 
 
@@ -1107,6 +1214,15 @@ def test_private_framework_guard_resolves_aliases_within_lexical_scopes(tmp_path
         "langchain_optional.chat_models._sub_helper": 5,
     }
 
+    optional_subpkg = tmp_path / "optional_subpkg.py"
+    optional_subpkg.write_text(
+        "from langgraph.checkpoint.postgres import base as pg\nfrom langgraph.checkpoint.postgres import PostgresSaver\nhelper = pg._keep_latest\nPostgresSaver._ok\n",
+        encoding="utf-8",
+    )
+    assert _private_framework_imports(optional_subpkg) == {
+        "langgraph.checkpoint.postgres.base._keep_latest": 3,
+    }
+
     match_pattern = tmp_path / "match_pattern.py"
     match_pattern.write_text(
         "import langchain_openai.chat_models.base as base\n"
@@ -1120,12 +1236,22 @@ def test_private_framework_guard_resolves_aliases_within_lexical_scopes(tmp_path
         "def capture(value):\n"
         "    match value:\n"
         "        case sdk if sdk._ok:\n"
-        "            return 3\n",
+        "            return 3\n"
+        "def literal_capture():\n"
+        "    match (True, base):\n"
+        "        case (True, cap) if cap._convert_delta_to_message_chunk:\n"
+        "            return cap._format_message_content\n"
+        "    match (base, 'x', sdk):\n"
+        "        case (head_mod, *_, tail_mod):\n"
+        "            return head_mod._from_match_star, tail_mod._async\n",
         encoding="utf-8",
     )
     assert _private_framework_imports(match_pattern) == {
         "langchain_openai.chat_models.base._create_usage_metadata": 5,
         "langgraph_sdk._async": 7,
+        "langchain_openai.chat_models.base._convert_delta_to_message_chunk": 15,
+        "langchain_openai.chat_models.base._format_message_content": 16,
+        "langchain_openai.chat_models.base._from_match_star": 19,
     }
 
     class_and_late = tmp_path / "class_and_late.py"
@@ -1193,7 +1319,12 @@ def test_private_framework_guard_resolves_aliases_within_lexical_scopes(tmp_path
         "for name, mod in [('oa', oa), ('ant', ant)]:\n"
         "    mod._convert_delta_to_message_chunk\n"
         "chosen = [picked := item for item in (oa,)]\n"
-        "picked._format_message_content\n",
+        "picked._format_message_content\n"
+        "primary, secondary = (oa, ant) if m else (ant, oa)\n"
+        "primary._from_cond_unpack\n"
+        "for sdk, *_ in [(oa, 'openai', 'chat')]:\n"
+        "    sdk._from_star_prefix\n"
+        "starred = [tail._from_star_suffix for *_, tail in [('a', 'b', ant)]]\n",
         encoding="utf-8",
     )
     assert _private_framework_imports(iter_targets) == {
@@ -1202,6 +1333,10 @@ def test_private_framework_guard_resolves_aliases_within_lexical_scopes(tmp_path
         "langchain_openai.chat_models.base._convert_delta_to_message_chunk": 7,
         "langchain_anthropic.chat_models._convert_delta_to_message_chunk": 7,
         "langchain_openai.chat_models.base._format_message_content": 9,
+        "langchain_openai.chat_models.base._from_cond_unpack": 11,
+        "langchain_anthropic.chat_models._from_cond_unpack": 11,
+        "langchain_openai.chat_models.base._from_star_prefix": 13,
+        "langchain_anthropic.chat_models._from_star_suffix": 14,
     }
 
     cyclic_optional = tmp_path / "cyclic_optional.py"
@@ -1312,6 +1447,7 @@ def test_private_framework_guard_flags_modules_symbols_and_aliases(tmp_path):
         "langgraph.pregel._task_status.read_task_statuses": 2,
         "langchain_openai.chat_models.base._create_usage_metadata": 3,
         "langgraph_sdk._async": 5,
+        "langgraph_sdk._async.LangGraphClient": 5,
         "langchain_core.messages.utils._convert": 7,
         "langchain_core.messages.content._get_data_content_block_types": 9,
         "langchain_core.messages.content._helper": 11,
@@ -1407,17 +1543,35 @@ def test_private_framework_allowlist_matches_file_and_symbol_and_detects_removal
     assert any("other.py:1" in issue and "RESUME" in issue for issue in violations)
     assert any("stale allowlist entry" in issue and "existing.py" in issue and "RESUME" in issue for issue in violations)
 
-    # Allowing a private module alias still flags a newly introduced getattr helper on it.
+    # Allowing a private module alias still flags newly accessed symbols (public or private)
+    # via attribute access, getattr/hasattr, or direct import, while keeping class/instance
+    # attributes and dunders exempt.
     client_utils = tmp_path / "openai_connections.py"
     client_utils.write_text(
-        'from langchain_openai.chat_models import _client_utils as _langchain_clients\ngetattr(_langchain_clients, "_get_default_httpx_client", None)\n',
+        "from langchain_openai.chat_models import _client_utils as _langchain_clients\n"
+        'getattr(_langchain_clients, "_get_default_httpx_client", None)\n'
+        "_langchain_clients.StreamChunkTimeoutError\n"
+        'getattr(_langchain_clients, "StreamChunkTimeoutError")\n'
+        'hasattr(_langchain_clients, "StreamChunkTimeoutError")\n'
+        "from langchain_openai.chat_models._client_utils import StreamChunkTimeoutError\n"
+        "err = StreamChunkTimeoutError('timeout')\n"
+        "err.args, StreamChunkTimeoutError.__name__, _langchain_clients.__name__\n",
         encoding="utf-8",
     )
     module_only_allowlist = {("openai_connections.py", "langchain_openai.chat_models._client_utils")}
     getattr_violations = _private_framework_violations([client_utils], module_only_allowlist)
-    assert len(getattr_violations) == 1
-    assert "openai_connections.py:2" in getattr_violations[0]
-    assert "langchain_openai.chat_models._client_utils._get_default_httpx_client" in getattr_violations[0]
+    assert len(getattr_violations) == 2
+    assert any("openai_connections.py:2" in issue and "langchain_openai.chat_models._client_utils._get_default_httpx_client" in issue for issue in getattr_violations)
+    assert any("openai_connections.py:3" in issue and "langchain_openai.chat_models._client_utils.StreamChunkTimeoutError" in issue for issue in getattr_violations)
+
+    for snippet, expected_line in (
+        ("from langchain_openai.chat_models import _client_utils as _langchain_clients\n_langchain_clients.StreamChunkTimeoutError\n", 2),
+        ('from langchain_openai.chat_models import _client_utils as _langchain_clients\ngetattr(_langchain_clients, "StreamChunkTimeoutError")\n', 2),
+        ("from langchain_openai.chat_models._client_utils import StreamChunkTimeoutError\n", 1),
+    ):
+        probe = tmp_path / "probe.py"
+        probe.write_text(snippet, encoding="utf-8")
+        assert _private_framework_imports(probe)["langchain_openai.chat_models._client_utils.StreamChunkTimeoutError"] == expected_line
 
 
 def _community_sandbox_import_violations(filepath: Path, tree: ast.AST | None = None) -> list[str]:
