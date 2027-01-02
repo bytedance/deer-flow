@@ -923,6 +923,8 @@ async def _delete_thread_data_with_reservation(thread_id: str, request: Request)
                 await await_drained(workers.stop_parent_workers(user_id, thread_id, allow_cancel=allow_cancel))
             except TaskCancelPermissionRequired:
                 require_cancel_permission_if(request, True)
+        if batch_repo is not None:
+            await await_drained(batch_repo.cancel_thread_previews(thread_id, user_id=user_id))
         if purge is not None:
             await _sandbox_deletion_step(deletion_executor, thread_id, purge)
     finally:

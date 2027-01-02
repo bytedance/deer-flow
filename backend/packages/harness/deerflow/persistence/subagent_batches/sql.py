@@ -20,6 +20,7 @@ from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.persistence.extension_leases.model import ExtensionExecutionLeaseRow
 from deerflow.persistence.run.model import RunRow
 from deerflow.persistence.subagent_batches.model import SubagentBatchDependencyRow, SubagentBatchItemRow, SubagentBatchRow
+from deerflow.persistence.thread_meta.model import ThreadMetaRow
 from deerflow.runtime.runs.schemas import GOAL_RUN_HARD_STOP_REASONS
 from deerflow.subagents.acceptance_checks import AcceptanceVerdict, validate_acceptance_verdict
 from deerflow.subagents.batch_dependencies import batch_dependencies
@@ -448,21 +449,17 @@ class SubagentBatchRepository:
                 return None
             return await self._with_counts(session, batch)
 
-    async def list_by_thread(self, thread_id: str, *, user_id: str, limit: int = 20) -> list[dict[str, Any]]:
+    async def list_by_thread(self, thread_id: str, *, user_id: str, limit: int = 20, before: str | None = None) -> list[dict[str, Any]]:
+        batch = SubagentBatchRow
+        scope = (batch.thread_id == thread_id, batch.user_id == user_id)
         async with self._sf() as session:
-            rows = list(
-                (
-                    await session.execute(
-                        select(SubagentBatchRow)
-                        .where(
-                            SubagentBatchRow.thread_id == thread_id,
-                            SubagentBatchRow.user_id == user_id,
-                        )
-                        .order_by(SubagentBatchRow.created_at.desc(), SubagentBatchRow.id.desc())
-                        .limit(limit)
-                    )
-                ).scalars()
-            )
+            query = select(batch).where(*scope)
+            if before is not None:
+                created_at = await session.scalar(select(batch.created_at).where(*scope, batch.id == before))
+                if created_at is None:
+                    return []
+                query = query.where(or_(batch.created_at < created_at, (batch.created_at == created_at) & (batch.id < before)))
+            rows = (await session.scalars(query.order_by(batch.created_at.desc(), batch.id.desc()).limit(limit))).all()
             if not rows:
                 return []
 
@@ -1415,6 +1412,9 @@ class SubagentBatchRepository:
     async def _approve_preview(self, session: AsyncSession, batch: SubagentBatchRow) -> SubagentBatchRow | None:
         if batch.preview_count is None or batch.status == "cancelled":
             return None
+        incarnation = batch.execution_spec.get(THREAD_INCARNATION_CONTEXT_KEY)
+        if not incarnation or incarnation != await session.scalar(select(ThreadMetaRow.incarnation).where(ThreadMetaRow.thread_id == batch.thread_id, ThreadMetaRow.user_id == batch.user_id)):
+            return None
         if batch.preview_approved_at is not None:
             return batch
         succeeded = await session.scalar(
@@ -1436,6 +1436,38 @@ class SubagentBatchRepository:
 
     async def cancel_batch(self, batch_id: str, *, user_id: str, linked_only: bool = False) -> dict[str, Any] | None:
         return await self._set_control(batch_id, user_id=user_id, action="cancel_linked" if linked_only else "cancel")
+
+    async def cancel_thread_previews(self, thread_id: str, *, user_id: str) -> None:
+        """Cancel preview work before removing the owning thread's metadata."""
+        batch = SubagentBatchRow
+        async with self._sf() as session, session.begin():
+            if session.get_bind().dialect.name == "sqlite":
+                await session.execute(text("BEGIN IMMEDIATE"))
+            rows = await session.scalars(select(batch).where(batch.thread_id == thread_id, batch.user_id == user_id, batch.preview_count.is_not(None), batch.status.not_in(BATCH_TERMINAL_STATUSES)).order_by(batch.id).with_for_update())
+            now = datetime.now(UTC)
+            for row in rows:
+                await self._cancel_items(session, row, now, reason="Thread deleted")
+
+    async def _cancel_items(self, session: AsyncSession, batch: SubagentBatchRow, now: datetime, *, reason: str) -> None:
+        batch.status = "cancelled"
+        batch.completed_at = batch.updated_at = now
+        unknown = SubagentBatchItemRow.status == "outcome_unknown"
+        if batch.recovery_policy == "conservative":
+            unknown = or_(unknown, SubagentBatchItemRow.dispatch_started_at.is_not(None))
+        await session.execute(
+            update(SubagentBatchItemRow)
+            .where(SubagentBatchItemRow.batch_id == batch.id, SubagentBatchItemRow.status.not_in(ITEM_TERMINAL_STATUSES))
+            .values(
+                status="cancelled",
+                error=case((unknown, f"{reason}; previous execution outcome remains unknown"), else_=reason),
+                cancel_requested_at=now,
+                completed_at=now,
+                updated_at=now,
+                lease_owner=None,
+                lease_expires_at=None,
+            )
+            .execution_options(synchronize_session=False)
+        )
 
     async def _recover_stopped_page(self, session: AsyncSession, statuses: tuple[str, ...], after: str | None, now: datetime, limit: int) -> str | None:
         """Rotate a bounded cleanup budget past failures without delaying runnable work."""
@@ -1509,28 +1541,7 @@ class SubagentBatchRepository:
                 # start the streak over instead of re-pausing on the next blip.
                 self._clear_provider_outage(batch)
             elif action in ("cancel", "cancel_linked", "recover") and batch.status not in BATCH_TERMINAL_STATUSES:
-                batch.status = "cancelled"
-                batch.completed_at = now
-                unknown = SubagentBatchItemRow.status == "outcome_unknown"
-                if batch.recovery_policy == "conservative":
-                    unknown = or_(unknown, SubagentBatchItemRow.dispatch_started_at.is_not(None))
-                await session.execute(
-                    update(SubagentBatchItemRow)
-                    .where(
-                        SubagentBatchItemRow.batch_id == batch_id,
-                        SubagentBatchItemRow.status.not_in(ITEM_TERMINAL_STATUSES),
-                    )
-                    .values(
-                        status="cancelled",
-                        error=case((unknown, "Cancelled by user; previous execution outcome remains unknown"), else_="Cancelled by user"),
-                        cancel_requested_at=now,
-                        completed_at=now,
-                        updated_at=now,
-                        lease_owner=None,
-                        lease_expires_at=None,
-                    )
-                    .execution_options(synchronize_session=False)
-                )
+                await self._cancel_items(session, batch, now, reason="Cancelled by user")
             if action == "resume" and outage_pause:
                 counts = await self._counts(session, batch.id)
                 terminal = sum(counts[state] for state in ITEM_TERMINAL_STATUSES)

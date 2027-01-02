@@ -50,8 +50,8 @@ class Repository:
             return None
         return self.batch
 
-    async def list_by_thread(self, thread_id, *, user_id, limit):
-        assert (thread_id, user_id, limit) == ("thread-1", "user-1", 20)
+    async def list_by_thread(self, thread_id, *, user_id, limit, before):
+        assert (thread_id, user_id, limit, before) == ("thread-1", "user-1", 20, None)
         return [self.batch]
 
 
@@ -80,10 +80,11 @@ def test_gateway_mounts_subagent_batch_routes() -> None:
 async def test_preview_approval_requires_the_owners_session_and_successful_samples(batch_repository, monkeypatch) -> None:
     repo = batch_repository
     await create_batch(repo, count=2, preview_count=1)
-    app = make_authed_test_app()
+    app = make_authed_test_app(user_factory=lambda: SimpleNamespace(id="user-1", system_role="user"))
     app.include_router(subagent_batches.router)
     app.state.subagent_batch_repo = repo
     app.state.subagent_batches_available = True
+    app.state.thread_store = ThreadMetaRepository(repo._sf)
     user_id = "user-1"
     auth_source = AUTH_SOURCE_SESSION
 
@@ -109,6 +110,14 @@ async def test_preview_approval_requires_the_owners_session_and_successful_sampl
         assert (await client.post(action.replace("thread-1", "thread-2"))).status_code == 404
         assert (await client.post(action)).status_code == 409
 
+        for index in range(20):
+            await create_batch(repo, count=1, batch_id=f"newer-{index:02d}")
+        listing = base.rsplit("/", 1)[0]
+        first_page = (await client.get(listing)).json()
+        assert len(first_page) == 20 and all(batch["id"] != "batch-1" for batch in first_page)
+        second_page = await client.get(listing, params={"before": first_page[-1]["id"]})
+        assert [batch["id"] for batch in second_page.json()] == ["batch-1"]
+
         held = await client.get(f"{base}/items", params={"status": "held"})
         assert held.status_code == 200
         assert [(item["position"], item["attempt"]) for item in held.json()] == [(1, 0)]
@@ -127,6 +136,23 @@ async def test_preview_approval_requires_the_owners_session_and_successful_sampl
         assert (await client.post(action)).json() == approved.json()
         assert await repo.cancel_batch("batch-1", user_id="user-1") is not None
         assert (await client.post(action)).status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_preview_cannot_release_after_thread_metadata_is_lost(batch_repository) -> None:
+    repo = batch_repository
+    await create_batch(repo, count=2, preview_count=1)
+    now = datetime.now(UTC)
+    (sample,) = await repo.claim_items(now=now, lease_owner="worker-1", lease_seconds=60, limit=1)
+    assert await finalize_item(repo, sample["id"], owner="worker-1", succeeded=True, at=now)
+    store = ThreadMetaRepository(repo._sf)
+    old_thread = await store.get("thread-1", user_id="user-1")
+    await store.delete("thread-1", user_id="user-1")
+    assert await repo.approve_preview("batch-1", user_id="user-1") is None
+    new_thread = await store.create("thread-1", user_id="user-1")
+    assert new_thread["incarnation"] != old_thread["incarnation"]
+    assert await repo.approve_preview("batch-1", user_id="user-1") is None
+    assert await repo.claim_items(now=now, lease_owner="worker-1", lease_seconds=60, limit=1) == []
 
 
 def test_get_batch_item_rejects_position_beyond_sqlite_integer_range(monkeypatch) -> None:

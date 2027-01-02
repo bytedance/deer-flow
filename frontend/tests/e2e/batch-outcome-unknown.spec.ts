@@ -190,3 +190,140 @@ for (const zh of [false, true]) {
     });
   });
 }
+
+test("a preview older than twenty batches can be reviewed and approved", async ({
+  page,
+}) => {
+  mockLangGraphAPI(page, {
+    threads: [
+      { thread_id: MOCK_THREAD_ID, title: "Batch previews", messages: [] },
+    ],
+  });
+  await page.route("**/api/features", (route) =>
+    route.fulfill({
+      json: {
+        subagent_batches: {
+          repository_available: true,
+          worker_running: true,
+          max_running: 8,
+        },
+      },
+    }),
+  );
+  const prefix = `/api/threads/${MOCK_THREAD_ID}/subagent-batches`;
+  const finishedCounts = {
+    held: 0,
+    pending: 0,
+    queued: 0,
+    leased: 0,
+    running: 0,
+    succeeded: 1,
+    failed: 0,
+    cancelled: 0,
+    outcome_unknown: 0,
+  };
+  const preview = {
+    id: "older-preview",
+    thread_id: MOCK_THREAD_ID,
+    title: "Original preview",
+    subagent_type: "general-purpose",
+    status: "running",
+    preview_count: 1,
+    preview_approved_at: null as string | null,
+    total_items: 2,
+    max_live_items: 1,
+    max_running_items: 1,
+    max_attempts: 1,
+    counts: { ...finishedCounts, held: 1 },
+  };
+  const recent = Array.from({ length: 20 }, (_, index) => ({
+    ...preview,
+    id: `recent-${index}`,
+    title: `Recent batch ${index + 1}`,
+    status: "completed",
+    preview_count: undefined,
+    total_items: 1,
+    counts: finishedCounts,
+  }));
+  const sample = {
+    id: "sample",
+    batch_id: preview.id,
+    item_key: "sample-1",
+    position: 0,
+    status: "succeeded",
+    attempt: 1,
+    result_preview: "Sample passed",
+    token_usage: { total_tokens: 25 },
+  };
+  const approved = {
+    ...preview,
+    preview_approved_at: "2026-12-15T01:00:00Z",
+    counts: { ...finishedCounts, pending: 1 },
+  };
+  let current = preview;
+  await page.route(`**${prefix}**`, (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === prefix) {
+      const cursor = url.searchParams.get("before");
+      return route.fulfill({
+        json: cursor === "recent-19" ? [current] : recent,
+      });
+    }
+    if (url.pathname === `${prefix}/${preview.id}/items`)
+      return route.fulfill({ json: [sample] });
+    if (url.pathname === `${prefix}/${preview.id}/items/0`) {
+      return route.fulfill({
+        json: {
+          ...sample,
+          report: "Sample report with saved output",
+          acceptance_verdict: {
+            source: "acceptance_checklist",
+            requirement: "delegation_acceptance_criteria",
+            leaves: [
+              {
+                criterion: "Report contains the expected output",
+                family: "file_non_empty",
+                checked: true,
+                holds: true,
+              },
+            ],
+            unchecked: [],
+            all_hold: true,
+          },
+        },
+      });
+    }
+    if (
+      route.request().method() === "POST" &&
+      url.pathname === `${prefix}/${preview.id}/approve-preview`
+    ) {
+      current = approved;
+      return route.fulfill({ json: current });
+    }
+    return route.fulfill({ status: 404 });
+  });
+
+  await page.goto(`/workspace/chats/${MOCK_THREAD_ID}`);
+  await page.getByTestId("subagent-batches-trigger").click();
+  await expect(page.getByText("Recent batch 20")).toBeVisible();
+  await expect(page.getByText("Original preview")).toHaveCount(0);
+  await page.getByRole("button", { name: "Load more", exact: true }).click();
+  const card = page.getByTestId("subagent-batch-older-preview");
+  await card.getByRole("button", { name: "View items" }).click();
+  await expect(card.getByText("25 recorded tokens")).toBeVisible();
+  await card.getByRole("button", { name: "Review result" }).click();
+  const detail = page.getByRole("dialog", { name: "Batch result" });
+  await expect(
+    detail.getByText("Sample report with saved output"),
+  ).toBeVisible();
+  await expect(
+    detail.getByText("Report contains the expected output"),
+  ).toBeVisible();
+  await detail.getByRole("button", { name: "Close" }).click();
+  const approve = card.getByRole("button", {
+    name: "Approve remaining 1 items",
+  });
+  await expect(approve).toBeVisible();
+  await approve.click();
+  await expect(approve).toHaveCount(0);
+});

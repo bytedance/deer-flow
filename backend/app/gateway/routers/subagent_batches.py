@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
+from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request
 from fastapi.responses import StreamingResponse
@@ -44,9 +45,9 @@ async def _owned_batch(request: Request, thread_id: str, batch_id: str) -> tuple
 
 @router.get("")
 @require_permission("threads", "read", owner_check=True)
-async def list_batches(thread_id: ThreadId, request: Request, limit: int = Query(20, ge=1, le=100)) -> list[dict]:
+async def list_batches(thread_id: ThreadId, request: Request, limit: int = Query(20, ge=1, le=100), before: Annotated[str | None, Query(min_length=1, max_length=128)] = None) -> list[dict]:
     repo = get_subagent_batch_repo(request)
-    return await repo.list_by_thread(thread_id, user_id=await _user_id(request), limit=limit)
+    return await repo.list_by_thread(thread_id, user_id=await _user_id(request), limit=limit, before=before)
 
 
 @router.get("/{batch_id}")
@@ -120,7 +121,7 @@ async def cancel_batch(thread_id: ThreadId, batch_id: str, request: Request) -> 
 
 
 @router.post("/{batch_id}/approve-preview")
-@require_permission("threads", "write", owner_check=True)
+@require_permission("threads", "write", owner_check=True, require_existing=True)
 async def approve_batch_preview(thread_id: ThreadId, batch_id: str, request: Request) -> dict:
     require_session_source(request)
     repo, user_id, _batch = await _owned_batch(request, thread_id, batch_id)
@@ -128,7 +129,7 @@ async def approve_batch_preview(thread_id: ThreadId, batch_id: str, request: Req
         raise HTTPException(status_code=503, detail="Subagent batch worker is not running")
     result = await await_drained(repo.approve_preview(batch_id, user_id=user_id))
     if result is None:
-        raise HTTPException(status_code=409, detail="Only batches with a successful preview that have not been cancelled can be approved")
+        raise HTTPException(status_code=409, detail="Approval requires a successful preview on the current thread and a batch that has not been cancelled")
     return result
 
 

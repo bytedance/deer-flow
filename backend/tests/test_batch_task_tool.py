@@ -7,6 +7,8 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
+from fastapi import FastAPI
 from langchain.agents import create_agent
 from langchain.agents.middleware import wrap_tool_call
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
@@ -16,6 +18,9 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from sqlalchemy.schema import DropSchema
 
+from app.gateway.auth_disabled import AUTH_SOURCE_PAT, AUTH_SOURCE_SESSION
+from app.gateway.authz import AuthContext
+from app.gateway.extension_agent_runs import GatewayAgentRunsHost
 from deerflow.agents.factory import create_deerflow_agent
 from deerflow.agents.features import RuntimeFeatures
 from deerflow.config.app_config import AppConfig
@@ -28,6 +33,8 @@ from deerflow.mcp_scope import (
 )
 from deerflow.persistence.engine import close_engine, get_engine, get_session_factory, init_engine_from_config
 from deerflow.persistence.subagent_batches import SubagentBatchRepository
+from deerflow.persistence.thread_meta import ThreadMetaRepository
+from deerflow.runtime.user_context import bind_authenticated_user
 from deerflow.subagents.batch_runtime import BatchSubmitRequest
 from deerflow.subagents.batch_service import SubagentBatchService
 from deerflow.subagents.config import SubagentConfig
@@ -377,9 +384,9 @@ def _template_dispatch(args: dict, *, message_id: str = "ai-template") -> AIMess
     return AIMessage(content="", id=message_id, tool_calls=[{"name": "batch_task", "id": "call_0", "args": {"title": "Chunks", "subagent_type": "general-purpose", **args}}])
 
 
-async def _submit_through_graph(service, dispatch: AIMessage, run_id: str = "run-1", *, owner: str | None = "user-1") -> ToolMessage:
+async def _submit_through_graph(service, dispatch: AIMessage, run_id: str = "run-1", *, owner: str | None = "user-1", context: dict | None = None) -> ToolMessage:
     graph = create_agent(model=_ScriptedModel(messages=iter([dispatch, AIMessage(content="Done")])), tools=tool_module.bind_batch_tools(service))
-    state = await graph.ainvoke({"messages": [HumanMessage("Process the chunks")]}, {"configurable": {"thread_id": "thread-1"}}, context={"user_id": owner, "run_id": run_id})
+    state = await graph.ainvoke({"messages": [HumanMessage("Process the chunks")]}, {"configurable": {"thread_id": "thread-1"}}, context={"user_id": owner, "run_id": run_id, **(context or {})})
     return next(message for message in state["messages"] if isinstance(message, ToolMessage))
 
 
@@ -488,7 +495,7 @@ async def test_item_template_submits_the_built_items(batch_service, args, expect
 @pytest.mark.parametrize("batch_service", ["sqlite"], indirect=True)
 async def test_batch_task_rejects_unusable_item_input_without_submitting(batch_service, args, error) -> None:
     service, repository = batch_service
-    service.supports_preview_approval = True
+    service._authorize_preview = AsyncMock()
 
     receipt = await _submit_through_graph(service, _template_dispatch(args))
 
@@ -505,7 +512,7 @@ async def test_batch_task_rejects_unusable_item_input_without_submitting(batch_s
 )
 async def test_item_template_replay_returns_the_batch_or_conflicts(batch_service, first_preview, replay_preview, changed_count) -> None:
     service, repository = batch_service
-    service.supports_preview_approval = True
+    service._authorize_preview = AsyncMock()
     tools = tool_module.bind_batch_tools(service)
     config = {"configurable": {"thread_id": "thread-1"}}
 
@@ -546,13 +553,54 @@ async def test_item_template_replay_returns_the_batch_or_conflicts(batch_service
 @pytest.mark.parametrize("batch_service", ["sqlite"], indirect=True)
 async def test_preview_requires_a_host_with_owner_approval(batch_service, supported, owner) -> None:
     service, repository = batch_service
-    service.supports_preview_approval = supported
+    service._authorize_preview = AsyncMock() if supported else None
 
     receipt = await _submit_through_graph(service, _template_dispatch({"item_template": _CHUNK_TEMPLATE, "preview_count": 1}), owner=owner)
 
     assert receipt.status == "error"
     assert "requires a signed-in Gateway" in receipt.content
     assert await repository.list_by_thread("thread-1", user_id=owner or "default") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", [AUTH_SOURCE_SESSION, AUTH_SOURCE_PAT])
+@pytest.mark.parametrize("missing", ["threads:write", "threads:read", None])
+async def test_preview_requires_permission_to_review_and_approve_before_submitting(batch_service, source, missing, monkeypatch) -> None:
+    service, repository = batch_service
+    app = FastAPI()
+    app.state.thread_store = ThreadMetaRepository(repository._sf)
+    thread = await app.state.thread_store.create("thread-1", user_id="user-1")
+    user = SimpleNamespace(id="user-1", system_role="custom", token_version=0, needs_setup=False)
+    permissions = [permission for permission in ("runs:create", "threads:read", "threads:write") if permission != missing]
+    host = GatewayAgentRunsHost(app, load_user=AsyncMock(return_value=user))
+    request_permissions = permissions if source == AUTH_SOURCE_SESSION else ["runs:create"]
+    request = SimpleNamespace(state=SimpleNamespace(user=user, auth=AuthContext(user, request_permissions), auth_source=source))
+    monkeypatch.setattr("app.gateway.extension_agent_runs.resolve_route_permissions", AsyncMock(return_value=permissions))
+    service._authorize_preview = host.authorize_batch_preview
+    context = {AGENT_RUNS_CONTEXT_KEY: host.bind(request), THREAD_INCARNATION_CONTEXT_KEY: thread["incarnation"]}
+    if source == AUTH_SOURCE_PAT:
+        assert context[AGENT_RUNS_CONTEXT_KEY] is None
+
+    dispatch = _template_dispatch({"item_template": _CHUNK_TEMPLATE, "preview_count": 1})
+    with bind_authenticated_user("user-1"):
+        preview = await _submit_through_graph(service, dispatch, context=context)
+    if missing is None:
+        assert preview.status == "success", preview.content
+        assert (await repository.list_by_thread("thread-1", user_id="user-1"))[0]["counts"]["held"] == 2
+    else:
+        assert preview.status == "error" and f"Permission denied: {missing}" in preview.content
+        assert await repository.list_by_thread("thread-1", user_id="user-1") == []
+
+    with bind_authenticated_user("user-1"):
+        ordinary = await _submit_through_graph(service, _template_dispatch({"item_template": _CHUNK_TEMPLATE}, message_id="ai-ordinary"), context=context)
+    assert ordinary.status == "success", ordinary.content
+    batch = await repository.get_batch(ordinary.additional_kwargs["subagent_batch_id"], user_id="user-1")
+    assert batch["counts"]["pending"] == 3
+
+    if source == AUTH_SOURCE_PAT:
+        with bind_authenticated_user("different-user"):
+            unverified = await _submit_through_graph(service, dispatch, context=context)
+        assert unverified.status == "error" and "signed-in Gateway account" in unverified.content
 
 
 @pytest.mark.asyncio

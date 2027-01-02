@@ -58,6 +58,7 @@ class BatchSubmitRequest:
     continuation_authority: Any = None
     continuation_context: dict[str, Any] | None = None
     preview_count: int | None = None
+    preview_authority: Any = None
 
 
 class SubagentBatchSubmitter(Protocol):

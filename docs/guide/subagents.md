@@ -493,8 +493,10 @@ When the items of a batch differ only by a number, such as chunk files `chunk-1.
 ### Review a batch preview before releasing the remainder
 
 Add `preview_count` to a numbered `item_template` on a Gateway with login
-enabled. Choose an integer from 1 to one less than the template's `count`.
-Leave out `items` and `continuation`.
+enabled. Submit it as the thread owner from a Web session or a run started
+with a personal access token. The owner needs `threads:read` and `threads:write`
+to review and resolve the preview in the Web UI. Choose an integer from 1 to
+one less than the template's `count`. Leave out `items` and `continuation`.
 
 ```json
 {
@@ -511,9 +513,10 @@ Leave out `items` and `continuation`.
 
 1. `batch_task` immediately returns a batch ID. The worker starts with the first
    five items in template order and holds the other 995.
-2. Sign in as the batch owner and open **Batches → View items** in the original
-   thread. Check each sample's recorded token usage and open **Review result**
-   to inspect its report and acceptance verdict.
+2. Sign in as the thread owner. Open **Batches** in the original thread and
+   use **Load more** to find older batches. Select **View items** to check each
+   sample's recorded token usage. Open **Review result** to inspect its report
+   and acceptance verdict.
 3. When all five samples succeed, click **Approve remaining 995 items** to
    release the rest while keeping the sample results and execution records.
    Acceptance checks are evidence for this decision. Approval is a separate
@@ -523,6 +526,7 @@ Leave out `items` and `continuation`.
 Failed samples can use the existing retry controls. An unknown execution
 outcome keeps the remainder on hold. Pause and resume control runnable work.
 The hold survives Gateway restarts and only the approval button can release it.
+Deleting the thread cancels unfinished work in its preview batches.
 See [batch preview approval](../../backend/docs/BATCH_CONTINUATION.md#batch-preview-approval)
 for storage and upgrade behavior.
 

@@ -9,6 +9,8 @@ import type {
   SubagentBatchItemDetail,
 } from "./types";
 
+export const SUBAGENT_BATCH_PAGE_SIZE = 20;
+
 function batchUrl(threadId: string, path = ""): string {
   return `${getBackendBaseURL()}/api/threads/${encodeURIComponent(threadId)}/subagent-batches${path}`;
 }
@@ -20,9 +22,14 @@ async function json<T>(response: Response, fallback: string): Promise<T> {
 
 export async function fetchSubagentBatches(
   threadId: string,
+  before?: string,
 ): Promise<SubagentBatch[]> {
+  const params = new URLSearchParams({
+    limit: String(SUBAGENT_BATCH_PAGE_SIZE),
+  });
+  if (before !== undefined) params.set("before", before);
   return json(
-    await fetch(`${batchUrl(threadId)}?limit=20`),
+    await fetch(`${batchUrl(threadId)}?${params}`),
     "Failed to load subagent batches",
   );
 }

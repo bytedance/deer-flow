@@ -342,7 +342,7 @@ async def batch_task(
             Use only for follow-up already requested by the user. Omit for progress monitoring.
             An active Goal resumes only from external waiting and within its existing limits.
         preview_count: Optional number of initial template items to run before owner approval in the web panel.
-            Requires a signed-in Gateway and item_template, with 1 <= preview_count < item_template.count.
+            Requires an authenticated Gateway thread owner who can read and write the thread, and 1 <= preview_count < item_template.count.
             Omit items and continuation when requesting a preview. Chat messages cannot approve the remainder.
     """
     submitter = _batch_submitter()
@@ -497,6 +497,7 @@ async def batch_task(
                 continuation_authority=context.get(AGENT_RUNS_CONTEXT_KEY) if continuation else None,
                 continuation_context=continuation_context if continuation else None,
                 preview_count=preview_count,
+                preview_authority=context.get(AGENT_RUNS_CONTEXT_KEY) if preview_count is not None else None,
             )
         )
     except Exception as exc:

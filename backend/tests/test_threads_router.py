@@ -16,10 +16,13 @@ from langgraph.checkpoint.base import empty_checkpoint, uuid6
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.store.memory import InMemoryStore
 from langgraph.types import Overwrite
+from support.subagent_batches import batch_repository as batch_repository
+from support.subagent_batches import create_batch, finalize_item
 
 from app.gateway import services as gateway_services
 from app.gateway.auth.models import User
-from app.gateway.routers import thread_runs, threads
+from app.gateway.auth_disabled import AUTH_SOURCE_SESSION
+from app.gateway.routers import subagent_batches, thread_runs, threads
 from deerflow.config.paths import Paths
 from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
 from deerflow.persistence.projects import ProjectRepository
@@ -882,6 +885,48 @@ def test_delete_thread_route_cleans_persisted_records(tmp_path):
     run_store.delete_by_thread.assert_awaited_once_with("thread-cleanup", user_id=user_id)
     event_store.delete_by_thread.assert_awaited_once_with("thread-cleanup", user_id=user_id)
     feedback_repo.delete_by_thread.assert_awaited_once_with("thread-cleanup", user_id=user_id)
+
+
+@pytest.mark.asyncio
+async def test_deleting_thread_cancels_held_preview_before_same_id_can_be_reused(batch_repository, tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    import httpx
+
+    repo = batch_repository
+    await create_batch(repo, count=2, preview_count=1)
+    now = datetime.now(UTC)
+    (sample,) = await repo.claim_items(now=now, lease_owner="worker", lease_seconds=60, limit=1)
+    assert await finalize_item(repo, sample["id"], owner="worker", succeeded=True, at=now, token_usage={"total_tokens": 10})
+    await create_batch(repo, count=1, batch_id="ordinary")
+    app = make_authed_test_app(user_factory=lambda: SimpleNamespace(id="user-1", system_role="user"), bind_current_user=True)
+    store = ThreadMetaRepository(repo._sf)
+    app.state.thread_store = store
+    app.state.run_manager = RunManager()
+    app.state.subagent_batch_repo = repo
+    app.state.subagent_batches_available = True
+    app.include_router(threads.router)
+    app.include_router(subagent_batches.router)
+    monkeypatch.setattr(threads, "get_paths", lambda: Paths(tmp_path))
+
+    @app.middleware("http")
+    async def session_source(request, call_next):
+        request.state.auth_source = AUTH_SOURCE_SESSION
+        return await call_next(request)
+
+    approve = "/api/threads/thread-1/subagent-batches/batch-1/approve-preview"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        deleted = await client.delete("/api/threads/thread-1")
+        assert deleted.status_code == 200, deleted.text
+        assert (await client.post(approve)).status_code == 404
+        await store.create("thread-1", user_id="user-1")
+        assert (await client.post(approve)).status_code == 409
+
+    items = await repo.list_items("batch-1", user_id="user-1", include_result=True)
+    assert items[0]["result"] == "done" and items[0]["token_usage"]["total_tokens"] == 10
+    assert [(item["status"], item["attempt"]) for item in items] == [("succeeded", 1), ("cancelled", 0)]
+    (claim,) = await repo.claim_items(now=now, lease_owner="worker", lease_seconds=60, limit=2)
+    assert claim["batch_id"] == "ordinary"
 
 
 def test_delete_thread_route_isolates_failing_persistence_cleanup(tmp_path):

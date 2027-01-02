@@ -440,11 +440,11 @@ class SubagentBatchService:
         dispatch_continuation=None,
         cancel_continuation=None,
         resolve_principal: Callable[[dict[str, Any]], Awaitable[Principal]] | None = None,
-        supports_preview_approval: bool = False,
+        authorize_preview: Callable[[BatchSubmitRequest], Awaitable[None]] | None = None,
     ) -> None:
         self._repository = repository
         self._config = config
-        self.supports_preview_approval = supports_preview_approval
+        self._authorize_preview = authorize_preview
         self._runtime_config = runtime_config
         self._app_config = app_config
         self._execution_capacity = execution_capacity
@@ -771,6 +771,10 @@ class SubagentBatchService:
             raise cancellation
 
     @property
+    def supports_preview_approval(self) -> bool:
+        return self._authorize_preview is not None
+
+    @property
     def max_items_per_batch(self) -> int:
         """The configured item limit; batch_task checks a template's count against it before building items."""
         return self._config.max_items_per_batch
@@ -785,11 +789,12 @@ class SubagentBatchService:
     async def submit(self, request: BatchSubmitRequest) -> dict[str, Any]:
         owner = batch_execution_owner(request.user_id, request.execution_spec)
         if request.preview_count is not None:
-            if not self.supports_preview_approval or owner is None:
+            if self._authorize_preview is None or owner is None:
                 raise ValueError("Batch preview approval requires a signed-in Gateway account.")
             if request.continuation is not None:
                 raise ValueError("preview_count cannot be combined with continuation.")
             validate_batch_preview_count(request.preview_count, len(request.items))
+            await self._authorize_preview(request)
         if owner is None and (self._resolve_principal is not None or request.continuation):
             raise ValueError("Account verification and automatic follow-up require a named batch owner")
         continuation = None

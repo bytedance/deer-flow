@@ -114,8 +114,9 @@ async def test_preview_can_only_be_approved_after_successful_execution(batch_rep
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("first_action", ["approve_preview", "cancel_batch"])
-async def test_preview_approval_and_cancel_serialize(batch_repository, first_action) -> None:
+@pytest.mark.parametrize("first_action", ["approve", "cancel"])
+@pytest.mark.parametrize("deleting_thread", [False, True], ids=["manual", "thread-delete"])
+async def test_preview_approval_and_cancel_serialize(batch_repository, first_action, deleting_thread) -> None:
     repo = batch_repository
     await _create(repo, count=2, preview_count=1)
     now = datetime.now(UTC)
@@ -130,11 +131,16 @@ async def test_preview_approval_and_cancel_serialize(batch_repository, first_act
 
     async def peer():
         peer_started.set()
-        action = repo.cancel_batch if first_action == "approve_preview" else repo.approve_preview
-        return await action("batch-1", user_id="user-1")
+        return await (cancel(repo) if first_action == "approve" else repo.approve_preview("batch-1", user_id="user-1"))
+
+    async def cancel(repository):
+        if deleting_thread:
+            await repository.cancel_thread_previews("thread-1", user_id="user-1")
+            return await repository.get_batch("batch-1", user_id="user-1")
+        return await repository.cancel_batch("batch-1", user_id="user-1")
 
     first = SubagentBatchRepository(lambda: RetrySession(repo._sf(), after_write=hold_write))
-    tasks = [asyncio.create_task(getattr(first, first_action)("batch-1", user_id="user-1"))]
+    tasks = [asyncio.create_task(first.approve_preview("batch-1", user_id="user-1") if first_action == "approve" else cancel(first))]
     try:
         await asyncio.wait_for(written.wait(), 10)
         tasks.append(asyncio.create_task(peer()))
@@ -147,7 +153,7 @@ async def test_preview_approval_and_cancel_serialize(batch_repository, first_act
 
     stored = await repo.get_batch("batch-1", user_id="user-1")
     assert stored["status"] == "cancelled"
-    if first_action == "approve_preview":
+    if first_action == "approve":
         assert follower["status"] == "cancelled"
         assert stored["preview_approved_at"] == winner["preview_approved_at"] is not None
     else:
@@ -953,6 +959,9 @@ async def test_thread_batch_list_groups_counts_for_the_requested_page(batch_repo
     try:
         assert await repo.list_by_thread("thread", user_id="owner", limit=2) == expected[:2]
         assert len(statements) == 2
+        statements.clear()
+        assert await repo.list_by_thread("thread", user_id="owner", before="b", limit=2) == expected[2:]
+        assert await repo.list_by_thread("thread", user_id="other", before="b") == []
         statements.clear()
         assert await repo.list_by_thread("thread", user_id="other") == []
         assert len(statements) == 1

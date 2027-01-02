@@ -5,7 +5,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { toast } from "sonner";
 
 import { threadHistoryQueryKey } from "@/core/threads/hooks";
@@ -18,6 +18,7 @@ import {
   fetchSubagentBatchItems,
   fetchSubagentBatches,
   retrySubagentBatchItem,
+  SUBAGENT_BATCH_PAGE_SIZE,
 } from "./api";
 import {
   isActiveSubagentBatch,
@@ -50,16 +51,26 @@ export function useSubagentBatches(
     usage: undefined as string | undefined,
     usageChanged: false,
   });
-  const query = useQuery({
+  const query = useInfiniteQuery({
     queryKey: subagentBatchesKey(threadId),
-    queryFn: () => fetchSubagentBatches(threadId),
+    queryFn: ({ pageParam }) => fetchSubagentBatches(threadId, pageParam),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (lastPage) =>
+      lastPage.length === SUBAGENT_BATCH_PAGE_SIZE
+        ? lastPage.at(-1)?.id
+        : undefined,
     enabled: options.enabled !== false && Boolean(threadId),
     refetchInterval: (query) => {
       if (options.polling === false) return false;
-      return query.state.data?.some(isActiveSubagentBatch) ? 2000 : 15000;
+      return query.state.data?.pages.some((page) =>
+        page.some(isActiveSubagentBatch),
+      )
+        ? 2000
+        : 15000;
     },
     refetchIntervalInBackground: false,
   });
+  const batches = useMemo(() => query.data?.pages.flat(), [query.data]);
   useEffect(() => {
     if (observed.current.threadId !== threadId) {
       observed.current = {
@@ -72,7 +83,7 @@ export function useSubagentBatches(
     // Batch items add their tokens to the thread's usage when an attempt
     // ends, with or without a follow-up run: refetch it when the item counts
     // move, not only when a continuation appears.
-    const usage = query.data
+    const usage = batches
       ?.map((batch) => `${batch.id}:${JSON.stringify(batch.counts ?? null)}`)
       .join("|");
     if (usage !== undefined && usage !== observed.current.usage) {
@@ -88,7 +99,7 @@ export function useSubagentBatches(
       });
     }
     const newRuns =
-      query.data?.flatMap((batch) =>
+      batches?.flatMap((batch) =>
         batch.continuation_run_id &&
         !observed.current.runs.has(batch.continuation_run_id)
           ? [batch.continuation_run_id]
@@ -101,8 +112,8 @@ export function useSubagentBatches(
     void queryClient.invalidateQueries({
       queryKey: threadHistoryQueryKey(threadId),
     });
-  }, [fetchingUsage, query.data, queryClient, threadId]);
-  return query;
+  }, [batches, fetchingUsage, queryClient, threadId]);
+  return { ...query, data: batches };
 }
 
 export function useSubagentBatchItems(

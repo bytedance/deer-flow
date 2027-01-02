@@ -1192,7 +1192,7 @@ async def _gateway_lifespan(
                 dispatch_continuation=continuations.dispatch,
                 cancel_continuation=continuations.cancel,
                 resolve_principal=lambda batch: resolve_batch_principal(batch, load_user=app.state.agent_runs_host.load_user),
-                supports_preview_approval=not is_auth_disabled(),
+                authorize_preview=None if is_auth_disabled() else lambda submission: app.state.agent_runs_host.authorize_batch_preview(submission),
             )
             app.state.subagent_batch_service = batch_service
             if subagent_batches_config.enabled:

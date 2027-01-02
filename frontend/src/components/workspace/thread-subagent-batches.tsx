@@ -118,7 +118,7 @@ export function ThreadSubagentBatches({ threadId }: { threadId: string }) {
               <LoaderCircleIcon className="size-4 animate-spin" />
               {t.common.loading}
             </div>
-          ) : batchesQuery.isError ? (
+          ) : batchesQuery.isError && batches.length === 0 ? (
             <div className="border-destructive/30 bg-destructive/5 rounded-xl border p-4 text-sm">
               <p className="text-destructive font-medium">
                 {t.subagentBatches.loadFailed}
@@ -151,6 +151,24 @@ export function ThreadSubagentBatches({ threadId }: { threadId: string }) {
                   }
                 />
               ))}
+              {batchesQuery.isFetchNextPageError && (
+                <p role="alert" className="text-destructive text-sm">
+                  {t.subagentBatches.loadFailed}
+                </p>
+              )}
+              {batchesQuery.hasNextPage && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={batchesQuery.isFetching}
+                  onClick={() => void batchesQuery.fetchNextPage()}
+                >
+                  {batchesQuery.isFetchingNextPage
+                    ? t.common.loading
+                    : t.common.loadMore}
+                </Button>
+              )}
             </div>
           )}
         </div>
