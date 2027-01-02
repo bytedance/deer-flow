@@ -243,6 +243,10 @@ in the same run, can reuse an ID without replacing earlier work or escaping the
 per-run delegation cap. A `task` call that needs approval keeps its ledger entry
 across the pause: the approved call records its result there, and a rejected or
 denied call is recorded as cancelled.
+If a checkpoint contains a missing, blank, or non-text task description or
+sub-agent type, the model sees `Delegated task` or `unknown sub-agent` for that
+field. Rendering leaves the stored delegation unchanged.
+The model receives a result brief when the stored value is a non-empty string.
 
 After summarization, the lead can still see an excerpt of a completed task
 whose original tool message has left the conversation window. The ledger
