@@ -32,6 +32,7 @@ def load_script(name, skill_root=SKILL_ROOT):
         ("'Write the user''s report'", "Write the user's report"),
         ("Research papers # maintainer note", "Research papers"),
         ("|-\n  First line\n  Second line", "First line\nSecond line"),
+        ("|-\n  Prepare a report.\n  ---\n  Only for invoices.", "Prepare a report.\n---\nOnly for invoices."),
         (">-\n  First paragraph\n\n  Second paragraph", "First paragraph\nSecond paragraph"),
         ("|2-\n  Keep this line\n  And this one", "Keep this line\nAnd this one"),
         ("Plain description", "Plain description"),
@@ -53,6 +54,28 @@ def test_optimizer_rejects_invalid_metadata(tmp_path, frontmatter):
     (tmp_path / "SKILL.md").write_text("---\n" + frontmatter + "\n---\nbody", encoding="utf-8")
     with pytest.raises(ValueError):
         load_script("utils").parse_skill_md(tmp_path)
+
+
+@pytest.mark.parametrize("opening", ["  ---", " ---", "\t---"])
+def test_optimizer_rejects_indented_opening_delimiter(tmp_path, opening):
+    content = opening + "\nname: example\ndescription: text\n---\n# Body\n"
+    (tmp_path / "SKILL.md").write_text(content, encoding="utf-8")
+    valid, message = load_script("quick_validate").validate_skill(tmp_path)
+    assert valid is False
+    assert message == "No YAML frontmatter found"
+    with pytest.raises(ValueError, match="missing frontmatter \\(no opening ---\\)"):
+        load_script("utils").parse_skill_md(tmp_path)
+
+
+@pytest.mark.parametrize("opening", ["---", "---  ", "---\t", "--- \t"])
+def test_optimizer_accepts_opening_delimiter_trailing_whitespace(tmp_path, opening):
+    content = opening + "\nname: example\ndescription: text\n---\n# Body\n"
+    (tmp_path / "SKILL.md").write_text(content, encoding="utf-8")
+    assert load_script("quick_validate").validate_skill(tmp_path)[0]
+    name, description, body = load_script("utils").parse_skill_md(tmp_path)
+    assert name == "example"
+    assert description == "text"
+    assert body == content
 
 
 # PyYAML's timestamp constructor raises ValueError/AttributeError, not a
