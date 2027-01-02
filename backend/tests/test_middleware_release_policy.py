@@ -132,6 +132,7 @@ def test_loop_result_aware_policy_changes_release_identity():
     assert parameters["frequency_action"] == "observe_only"
     legacy = {"LoopDetectionMiddleware": {**parameters, "repetition_key": "call_and_result_v2"}}
     assert canonical_hash(policies) != canonical_hash(legacy)
+    assert parameters["pingpong_read_scope"] == "normalized_range"
 
 
 def _make_subagent_limit_middleware():

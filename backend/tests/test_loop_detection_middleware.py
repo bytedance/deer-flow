@@ -17,6 +17,8 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import Runnable
 from langchain_core.tools import tool as as_tool
 from pydantic import PrivateAttr
+from support.str_replace import TEST_PATH, edit_agent
+from support.str_replace import batch_file as batch_file
 
 from deerflow.agents.middlewares import loop_detection_middleware as loop_detection_module
 from deerflow.agents.middlewares.loop_detection_middleware import (
@@ -2092,6 +2094,80 @@ class TestWarningLetsAgentSaveResultsFirst:
 
 class TestStagnationCycleAndJitterDetection:
     """Module B2 tests: period-k ping-pong cycles, argument-jitter stagnation, and edit-boundary error progress."""
+
+    @pytest.mark.parametrize(
+        "pairs, window, can_recover",
+        [
+            (2, {"start_line": 2, "end_line": 2}, True),
+            (3, {"start_line": 2, "end_line": 2}, True),
+            (3, {"start_line": 1, "end_line": 1, "start_column": 3}, True),
+            (3, {"end_line": 1}, False),
+            (3, {"start_line": 1, "end_line": 1, "start_column": 1}, False),
+            (3, {"path": TEST_PATH.replace("/test.txt", "/./test.txt"), "end_line": 1}, False),
+        ],
+    )
+    def test_pingpong_edit_retry_can_inspect_a_different_window(self, batch_file, pairs, window, can_recover):
+        from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        target, _, writes, state = batch_file
+        original = b"# WAITING\npending\n"
+        target.write_bytes(original)
+        responses = []
+
+        def step(name, **args):
+            responses.append(AIMessage(content="", tool_calls=[{"id": f"call-{len(responses)}", "name": name, "args": {"path": TEST_PATH, **args}}]))
+
+        for _ in range(pairs):
+            step("read_file", end_line=1)
+            step("str_replace", old_str="missing", new_str="done")
+        step("read_file", **window)
+        expected = "pending" if window["end_line"] == 2 else "WAITING"
+        step("str_replace", old_str=expected, new_str="done")
+        model = _CapturingFakeMessagesListChatModel(responses=[*responses, AIMessage(content="Done.")])
+        graph = edit_agent(model, ReadBeforeWriteMiddleware(), ToolErrorHandlingMiddleware(), LoopDetectionMiddleware())
+        context = {"thread_id": "batch-test", "run_id": "retry"}
+
+        result = graph.invoke(state, context=context)
+
+        reads = [m.content for m in result["messages"] if isinstance(m, ToolMessage) and m.name == "read_file"]
+        if can_recover:
+            assert context.get("stop_reason") is None
+            assert len(reads) == pairs + 1 and expected in reads[-1]
+            assert writes.call_count == 1
+            assert target.read_bytes() == original.replace(expected.encode(), b"done")
+            assert not any(m.name == "loop_warning" for m in model.seen_messages[2 * pairs + 1])
+        else:
+            assert context["stop_reason"] == "loop_capped"
+            assert len(reads) == pairs
+            writes.assert_not_called()
+
+    @pytest.mark.parametrize("next_line, capped", [(1, True), (2, False)])
+    def test_pingpong_checks_all_read_windows_in_a_parallel_step(self, next_line, capped):
+        loop = LoopDetectionMiddleware()
+        runtime = _make_runtime()
+        messages = []
+
+        def reads(end_line):
+            return [
+                {"name": "read_file", "id": "a", "args": {"path": "/a"}},
+                {"name": "read_file", "id": "b", "args": {"path": "/b", "end_line": end_line}},
+            ]
+
+        for index in range(3):
+            messages.append(AIMessage(id=f"read-{index}", content="", tool_calls=reads(1)))
+            loop._track_and_check({"messages": messages}, runtime)
+            messages.extend(ToolMessage(name="read_file", content="text", tool_call_id=key) for key in ("a", "b"))
+            messages.append(AIMessage(id=f"test-{index}", content="", tool_calls=[_bash_call("pytest")]))
+            loop._track_and_check({"messages": messages}, runtime)
+            messages.append(ToolMessage(name="bash", content="ValueError", tool_call_id="call_pytest", status="error"))
+
+        messages.append(AIMessage(id="next", content="", tool_calls=reads(next_line)[::-1]))
+        decision = loop._track_and_check({"messages": messages}, runtime)
+        if capped:
+            assert decision and decision.hard_stop and decision.detection_layer == "pingpong_cycle"
+        else:
+            assert decision is None
 
     def test_pingpong_edit_test_same_error_warns_and_hard_stops_early(self):
         from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware

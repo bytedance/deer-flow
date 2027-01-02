@@ -404,12 +404,23 @@ def _extract_jitter_feature(tool_calls: Sequence[dict]) -> tuple[str, frozenset[
 
 def _extract_target_signature(tool_calls: Sequence[dict]) -> str | None:
     """Summarize the target file/command/url for semantic ping-pong cycle matching."""
+    if tool_calls and all(call.get("name") == "read_file" for call in tool_calls):
+        # Paging within a file can break a stalled read/edit cycle. Compare the
+        # whole set of windows so reordering parallel reads still counts.
+        windows = []
+        for call in tool_calls:
+            path = _tool_file_path(call)
+            if not path:
+                return None
+            args, _ = _normalize_tool_call_args(call.get("args", {}))
+            windows.append(f"{path}:{_normalized_read_range(args)}")
+        return _stable_args_key(sorted(windows))
     if len(tool_calls) != 1:
         return None
     tc = tool_calls[0]
     name = str(tc.get("name") or "")
     args, _ = _normalize_tool_call_args(tc.get("args", {}))
-    if name in _FILE_WRITE_TOOLS or name == "read_file":
+    if name in _FILE_WRITE_TOOLS:
         path = _tool_file_path(tc)
         return f"{name}:{path}" if path else None
     if name in _BASH_TOOL_NAMES:
@@ -995,6 +1006,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             "tool_freq_overrides": self._tool_freq_overrides,
             "frequency_action": "observe_only",
             "stagnation_detection_enabled": self.stagnation_detection_enabled,
+            "pingpong_read_scope": "normalized_range",
             "pingpong_warn_cycles": self.pingpong_warn_cycles,
             "pingpong_hard_cycles": self.pingpong_hard_cycles,
             "jitter_warn_threshold": self.jitter_warn_threshold,
