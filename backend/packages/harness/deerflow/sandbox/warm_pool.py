@@ -1,5 +1,7 @@
 """Compatibility re-export shim for ``deerflow_sandbox_api.warm_pool``."""
 
+import threading as threading  # Preserve ``warm_pool.threading`` monkeypatch target.
+
 from deerflow_sandbox_api.warm_pool import (
     DEFAULT_IDLE_TIMEOUT as DEFAULT_IDLE_TIMEOUT,
 )
