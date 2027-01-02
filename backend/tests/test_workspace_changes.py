@@ -114,6 +114,93 @@ def test_cached_crlf_text_round_trips_byte_exactly_into_diffs(tmp_path):
     assert (change.additions, change.deletions) == (1, 1), change.diff
 
 
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (b"alpha\x0cvalue\n", b"alpha\x0cother\n"),
+        ("alpha\u2028value\n".encode(), "alpha\u2028other\n".encode()),
+        (b"alpha\x0bvalue\n", b"alpha\x0bother\n"),
+    ],
+)
+def test_diff_breaks_lines_only_at_lf(tmp_path, before, after):
+    """Only LF ends a line: form feed/U+2028/vertical tab are ordinary content.
+
+    ``str.splitlines()`` also breaks on those characters, so one changed line
+    became two ("alpha" and "value") and the hunk declared a line count the
+    file does not have.
+    """
+    roots = _roots(tmp_path)
+    target = roots[0].host_path / "notes.txt"
+    target.write_bytes(before)
+    snapshot_before = scan_workspace_roots(roots)
+
+    target.write_bytes(after)
+    snapshot_after = scan_workspace_roots(roots)
+
+    result = compare_snapshots(snapshot_before, snapshot_after)
+
+    change = result.files[0]
+    assert "@@ -1 +1 @@" in change.diff, change.diff
+    assert (change.additions, change.deletions) == (1, 1), change.diff
+    # The whole changed line stays one diff line, terminator included.
+    assert change.diff.endswith(f"-{before.decode().rstrip(chr(10))}\n+{after.decode().rstrip(chr(10))}")
+
+
+def test_diff_reports_a_line_ending_only_change(tmp_path):
+    """CRLF vs LF is a byte change: it reads as changed, so its diff is not empty."""
+    roots = _roots(tmp_path)
+    target = roots[0].host_path / "notes.txt"
+    target.write_bytes(b"first\r\nsecond\r\n")
+    snapshot_before = scan_workspace_roots(roots)
+
+    target.write_bytes(b"first\nsecond\n")
+    snapshot_after = scan_workspace_roots(roots)
+
+    result = compare_snapshots(snapshot_before, snapshot_after)
+
+    change = result.files[0]
+    assert change.status == "modified"
+    assert (change.additions, change.deletions) == (2, 2), change.diff
+    assert "-first\r\n" in change.diff and "+first\n" in change.diff
+
+
+def test_diff_marks_a_file_losing_its_final_newline(tmp_path):
+    """A final-newline edit is a change, flagged the way diff(1) does."""
+    roots = _roots(tmp_path)
+    target = roots[0].host_path / "notes.txt"
+    target.write_bytes(b"alpha\nbeta\n")
+    snapshot_before = scan_workspace_roots(roots)
+
+    target.write_bytes(b"alpha\nbeta")
+    snapshot_after = scan_workspace_roots(roots)
+
+    result = compare_snapshots(snapshot_before, snapshot_after)
+
+    change = result.files[0]
+    assert (change.additions, change.deletions) == (1, 1), change.diff
+    assert "-beta\n" in change.diff
+    assert change.diff.endswith("+beta\n\\ No newline at end of file"), change.diff
+
+
+def test_diff_of_an_lf_edit_keeps_the_legacy_wire_format(tmp_path):
+    """An ordinary LF-only edit renders byte-identically to the pre-fix diff.
+
+    One diff per file without a trailing newline: ``WorkspaceDiff`` renders
+    rows with ``diff.split("\\n")``, so a trailing newline would show up as an
+    extra blank row.
+    """
+    roots = _roots(tmp_path)
+    target = roots[0].host_path / "notes.txt"
+    target.write_bytes(b"alpha\nbeta\n")
+    snapshot_before = scan_workspace_roots(roots)
+
+    target.write_bytes(b"alpha\ngamma\n")
+    snapshot_after = scan_workspace_roots(roots)
+
+    change = compare_snapshots(snapshot_before, snapshot_after).files[0]
+    assert change.diff == ("--- a/mnt/user-data/workspace/notes.txt\n+++ b/mnt/user-data/workspace/notes.txt\n@@ -1,2 +1,2 @@\n alpha\n-beta\n+gamma")
+
+
 @pytest.mark.parametrize("include_text", [False, True])
 @pytest.mark.parametrize("size", [16, SAMPLE_BYTES + 1])
 def test_scan_keeps_other_files_when_a_file_disappears_before_hashing(tmp_path, monkeypatch, include_text, size):
