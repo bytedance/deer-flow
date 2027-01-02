@@ -166,21 +166,62 @@ must be unique across deployment and personal entries, including disabled ones.
 A deployment server takes precedence over a personal server with the same runtime name.
 
 Before reusing a graph, the client rechecks explicit installation IDs even
-for anonymous callers. During personal discovery, it checks the selection
-again against the latest personal configuration. Editing an excluded
-connection leaves discovery and reuse unaffected unless it changes the
-selection. A duplicate discovered on the second read also removes an
-ambiguous deployment tool from that turn. The client pairs deployment
-tools with their published configuration and refreshes a cached graph when
-a selected deployment endpoint changes, even under the same name.
-If a selected deployment server fails discovery, the client can still use
-healthy tools immediately. Later turns retry only selected missing servers.
-Readers share a retry and recheck installation IDs after waiting. If an edit
-interrupts discovery, only tools with matching configurations and session
-bindings remain available for that turn. An unselected failure
-does not prevent graph reuse. Selected personal connection changes and
-retries after incomplete discovery take effect on the next turn. A successful empty tool
-list and a connection omitted by policy both allow reuse. For privileged
+for anonymous callers. The client and Gateway recheck explicit IDs after
+personal discovery and after per-user stdio discovery, even when only the
+personal file changed. A duplicate found before per-user discovery prevents
+the affected process from starting. A duplicate found during discovery
+excludes the ambiguous tool from that turn. If the personal file cannot be
+read again, the selection cannot expand, even across a shared discovery
+retry, and the graph stays uncached.
+Editing an excluded connection leaves discovery and reuse unaffected
+unless it changes the selection.
+
+The client pairs deployment tools with their published configuration and
+refreshes a cached graph when a selected deployment endpoint changes,
+even under the same name. Removing and re-adding a selected stdio server
+through the Gateway or another `DeerFlowClient` also refreshes the graph
+on the next turn, even if the connection settings are identical. This
+includes servers that default to stdio because `type` is empty or omitted
+and `transport` is unset.
+
+Before per-user stdio discovery, the client and Gateway reconcile the local
+pool with the deployment generation. Reinstalling a server in another worker
+therefore replaces its old session even if the shared tools are unchanged.
+Only the caller's credential mapping affects that check. Both callers check
+stdio bindings before returning tools. The client checks again before graph
+reuse. After a local pool reset, the client rediscovers selected shared
+stdio tools on the next turn even when the file is unchanged. Healthy
+HTTP and SSE tools remain reusable. When the last deployment server is
+already disabled, the client and Gateway retire stale deployment state
+before acquiring personal stdio bindings.
+
+If a shared server's configuration or stdio generation changes between
+successful discovery and graph assembly, the client tries once to rediscover
+the affected tools in the same turn. Only servers still selected and eligible
+for shared discovery participate. Readers of the same catalog share that
+attempt even if it fails, and recheck installation IDs after waiting.
+The client checks again after personal and per-user discovery. It can
+still refresh a change first detected at either point if it has not
+already retried this turn. The client never replays a tool call.
+
+Refreshing changed tools takes priority over retrying an earlier discovery
+failure. If discovery fails or another edit interrupts it, the client keeps
+only tools with matching configurations and session bindings. An incomplete
+graph stays uncached so the next turn can retry missing selected servers.
+An unselected failure does not prevent graph reuse. An invalid deployment
+`mcpLifecycle` record leaves independently verified personal tools available.
+If the agent also selected deployment servers, the client omits the
+unverified deployment tools and leaves the graph uncached.
+
+If the deployment file becomes unreadable while discovering personal or
+per-user tools, the client and Gateway omit deployment tools for that turn.
+Without an explicit plugin filter, independently verified personal tools
+remain available. Explicit installation IDs require both files to verify
+uniqueness. The client leaves the graph uncached in either case.
+
+Selected personal connection changes and retries after incomplete
+discovery take effect on the next turn. A successful empty tool list
+and a connection omitted by policy both allow reuse. For privileged
 connections the client checks current access before reuse and rebuilds
 when the authorized catalog changes. Tool calls still check access.
 
@@ -221,9 +262,14 @@ For backward compatibility, an older stdio `user_auth` block without `env_var`
 does not enable per-user authentication and remains ignored by this feature.
 
 Selected servers are discovered with the authenticated user's credential during
-Agent assembly. Each run gets its own catalog. An empty MCP selection launches
-zero user-authenticated discovery processes. A server without a mapped credential
-is skipped while other selected servers remain available.
+agent assembly. A server that defaults to stdio follows the same credential
+rules as an explicit stdio server. If a shared server switches to per-user
+authentication, its tools stay out of the shared cache even during a refresh.
+An invalid deployment `mcpLifecycle` record blocks credentialed stdio discovery
+until the record is repaired. Each run gets its own catalog. An empty MCP
+selection launches zero user-authenticated discovery processes. A server
+without a mapped credential is skipped while other selected servers remain
+available.
 
 Tool calls reload the credential configuration before acquiring a session. They
 replace every case-insensitive spelling of the mapped variable in the static

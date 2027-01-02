@@ -130,7 +130,7 @@ def normalize_mcp_transport_alias(data: Any) -> Any:
         # so a malformed alias next to it cannot turn into a validation error.
         if transport and not blank_transport and (isinstance(transport, str) or not blank_type):
             transport_type = transport
-        elif blank_type or blank_transport:
+        elif raw_type == "" or blank_type or blank_transport:
             # Neither field names a transport, so this is the stdio default.
             # Return the canonical value: checks such as
             # ``uses_user_scoped_stdio_auth`` compare against ``"stdio"``.

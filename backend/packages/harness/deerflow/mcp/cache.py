@@ -19,6 +19,7 @@ from deerflow.mcp.config_normalization import normalize_mcp_interceptor_paths, n
 from deerflow.mcp.lifecycle import (
     InvalidMcpLifecycle,
     _stdio_fingerprints,
+    catalog_lifecycle_tokens,
     effective_tokens,
     lifecycle_delta,
     parse_mcp_lifecycle,
@@ -27,7 +28,8 @@ from deerflow.mcp.tools import ServerDiscoveryResult
 
 if TYPE_CHECKING:
     from deerflow.config.extensions_config import ExtensionsConfig
-    from deerflow.mcp.session_pool import MCPSessionPool
+    from deerflow.mcp.session_pool import MCPSessionPool, ServerBinding
+    from deerflow.mcp.user_config import McpDiscoveryStatus
 
 logger = logging.getLogger(__name__)
 
@@ -119,14 +121,22 @@ class _ServerToolCacheEntry:
 _RetrySelection = Callable[["ExtensionsConfig"], frozenset[str] | None]
 
 
+def _shared_server_names(config: "ExtensionsConfig") -> list[str]:
+    """Keep declaration order and leave per-user discovery to its own path."""
+    return [name for name, server in config.get_discoverable_mcp_servers().items() if not server.uses_user_scoped_stdio_auth]
+
+
 class _PublishedTools(list[BaseTool]):
     """Keep the source revision with the list even after cache replacement."""
 
     def __init__(self, tools: list[BaseTool], config: "ExtensionsConfig", groups: Mapping[str, ServerDiscoveryResult]) -> None:
         super().__init__(tools)
-        # A successful empty group still covers its server. Keep only digests,
-        # not connection details, on the list returned to callers.
+        # A successful empty group still covers its server. Keep only opaque
+        # bindings, generations and digests, never connection details.
+        self._generations = catalog_lifecycle_tokens(config)
+        self.bindings = tuple(group.binding for group in groups.values() if group.binding is not None)
         self._servers = {name: self._revision(config, name) for name in groups}
+        self._refresh_attempts: set[str] = set()
         # Readers that observed the same failure share one retry per server.
         self.failures: dict[str, object] = {}
 
@@ -135,8 +145,30 @@ class _PublishedTools(list[BaseTool]):
         snapshot = _server_config_snapshot(config.mcp_servers[name])
         return hashlib.sha256((_interceptors_snapshot(config) + snapshot).encode()).digest()
 
-    def covers(self, config: "ExtensionsConfig", name: str) -> bool:
-        return self._servers.get(name) == self._revision(config, name)
+    def changed_servers(self, config: "ExtensionsConfig") -> frozenset[str]:
+        candidates = self._servers.keys() & _shared_server_names(config)
+        return frozenset(candidates - self.covered_servers(config, candidates))
+
+    def claim_refresh(self, names: frozenset[str]) -> frozenset[str]:
+        # A total failure publishes nothing. Readers holding the same old
+        # catalog must still share that attempt, even after the owner exits.
+        with _init_condition:
+            pending = names - self._refresh_attempts
+            self._refresh_attempts.update(pending)
+            return pending
+
+    def covered_servers(self, config: "ExtensionsConfig", names: set[str]) -> set[str]:
+        if not names:
+            return set()
+        try:
+            generations = catalog_lifecycle_tokens(config)
+        except InvalidMcpLifecycle:
+            # The ledger can become unreadable after discovery, before selection.
+            logger.warning("Cannot verify published MCP tools because mcpLifecycle is invalid")
+            return set()
+        # The pool can be reset independently of both the file and the cache.
+        live = names - stale_stdio_servers(self.bindings)
+        return {name for name in live if self._generations.get(name) == generations.get(name) and self._servers.get(name) == self._revision(config, name)}
 
 
 _mcp_tools_cache: list[BaseTool] | None = None
@@ -1119,7 +1151,9 @@ async def _initialize_mcp_tools(retry: Mapping[str, object] | None = None, retry
             if retired_before_claim is not None:
                 retired_before_claim.close_all_sync()
 
-        enabled_names = [name for name, server in loaded_config.get_discoverable_mcp_servers().items() if not server.uses_user_scoped_stdio_auth]
+        enabled_names = _shared_server_names(loaded_config)
+        if retry is None:
+            pending = set(enabled_names)
         if retry_selection is not None:
             # Disabled duplicates and personal edits can change the selection
             # while queued without changing the deployment revision.
@@ -1129,7 +1163,7 @@ async def _initialize_mcp_tools(retry: Mapping[str, object] | None = None, retry
             if not pending:
                 await asyncio.to_thread(refresh_mcp_cache_if_active)
                 return []
-        missing_names = [name for name in enabled_names if name not in reusable_entries and (retry is None or name in pending)]
+        missing_names = [name for name in enabled_names if name not in reusable_entries and name in pending]
         discovered_groups: dict[str, ServerDiscoveryResult] = {}
         try:
             if missing_names:
@@ -1249,6 +1283,13 @@ async def _initialize_mcp_tools(retry: Mapping[str, object] | None = None, retry
                     retired_pool = _apply_mcp_reconciliation_locked(plan)
             else:
                 _server_tool_cache = pending_entries
+                if retry_selection is not None and any(name not in pending and name not in candidate_groups and name not in failures for name in enabled_names):
+                    # A scoped retry can skip a retired binding. It was never
+                    # attempted, so keep the usable entries but let the next
+                    # caller discover it, including callers that don't retry.
+                    if retry is not None:
+                        _invalidate_published_tools_locked()
+                    return []
                 published = _PublishedTools(loaded_tools, loaded_config, candidate_groups)
                 untried = {name: token for name, token in failures.items() if name not in pending}
                 published.failures = {name: untried.get(name, object()) for name in enabled_names if name not in candidate_groups}
@@ -1359,6 +1400,9 @@ def _get_cached_mcp_tools(retry: Mapping[str, object] | None = None, retry_selec
                 return []
             if _cache_initialized:
                 return _mcp_tools_cache if _mcp_tools_cache is not None else []
+            if retry_selection is not None:
+                # A second edit during a same-turn refresh exhausts the attempt.
+                return []
 
 
 def _retained_tools(config: "ExtensionsConfig") -> list[BaseTool]:
@@ -1375,41 +1419,156 @@ def _retained_tools(config: "ExtensionsConfig") -> list[BaseTool]:
         return _PublishedTools(_flatten_server_tool_groups(groups.keys(), groups), config, groups)
 
 
-def get_deployment_catalog(config: "ExtensionsConfig", *, retry_selection: _RetrySelection | None = None) -> tuple["ExtensionsConfig", list[BaseTool]]:
-    """Finish shared discovery before resolving the final installation IDs."""
+class McpDeploymentReadError(RuntimeError):
+    """The deployment could not be verified after a discovery wait."""
+
+
+def _read_assembly_config() -> "ExtensionsConfig":
+    """Recheck the deployment without exposing resolved values on a failed reload."""
     from deerflow.config.extensions_config import ExtensionsConfig
 
-    # Snapshot failures before discovery, so a cold miss isn't retried twice.
-    with _init_condition:
-        failures = _mcp_tools_cache.failures if isinstance(_mcp_tools_cache, _PublishedTools) else {}
-    tools = get_cached_mcp_tools()
-    if isinstance(tools, _PublishedTools):
-        if failures and retry_selection is not None:
-            selected = retry_selection(config)
-            retry = {name: token for name, token in failures.items() if (selected is None or name in selected) and tools.failures.get(name) is token}
-            if retry:
-                tools = _get_cached_mcp_tools(retry, retry_selection)
-        try:
-            config = ExtensionsConfig.from_file()
-        except Exception:
-            raise RuntimeError("Could not verify MCP deployment during assembly") from None
-        if not isinstance(tools, _PublishedTools):
-            tools = _retained_tools(config)
+    try:
+        return ExtensionsConfig.from_file()
+    except Exception:
+        raise McpDeploymentReadError("Could not verify MCP deployment during assembly") from None
+
+
+def get_deployment_catalog(
+    config: "ExtensionsConfig",
+    *,
+    retry_selection: _RetrySelection | None = None,
+    discovery_status: "McpDiscoveryStatus | None" = None,
+    previous_tools: list[BaseTool] | None = None,
+) -> tuple["ExtensionsConfig", list[BaseTool]]:
+    """Read or recheck one turn's catalog, with one recovery attempt across all reads."""
+    if previous_tools is None:
+        # Snapshot failures before discovery, so a cold miss isn't retried twice.
+        with _init_condition:
+            failures = _mcp_tools_cache.failures if isinstance(_mcp_tools_cache, _PublishedTools) else {}
+        tools = get_cached_mcp_tools()
+    else:
+        # After per-user discovery only a newly changed server can need a refresh.
+        failures = {}
+        tools = previous_tools
+    # Even a failed discovery may have observed a newer credential policy or
+    # an invalid ledger. Never authorize user tools from the pre-discovery read.
+    config = _read_assembly_config()
+    if not isinstance(tools, _PublishedTools) or retry_selection is None or (discovery_status is not None and discovery_status.get("deployment_retry_attempted")):
+        return config, tools
+
+    try:
+        parse_mcp_lifecycle(config.model_extra)
+    except InvalidMcpLifecycle:
+        # An unverifiable catalog cannot be refreshed. Starting discovery
+        # would retire the pool, including independently verified personal tools.
+        return config, []
+
+    published = tools
+
+    def refresh_selection(current: "ExtensionsConfig") -> frozenset[str]:
+        changed = published.changed_servers(current)
+        if not changed:
+            return changed
+        selected = retry_selection(current)
+        return changed if selected is None else changed & selected
+
+    # An ordinary failure retry can discard a publication on an edit. Check
+    # successful servers first and claim the refresh only after waiting.
+    if refresh_selection(config):
+        # A pool-only reset leaves no file change to invalidate the cache hit.
+        # Keep per-server entries for reuse and never evict a newer publication.
+        with _init_condition:
+            if published is _mcp_tools_cache and stale_stdio_servers(published.bindings):
+                _invalidate_published_tools_locked()
+        tools = _get_cached_mcp_tools(retry_selection=lambda current: published.claim_refresh(refresh_selection(current)))
+    elif failures:
+        selected = retry_selection(config)
+        retry = {name: token for name, token in failures.items() if (selected is None or name in selected) and published.failures.get(name) is token}
+        if not retry:
+            return config, tools
+        tools = _get_cached_mcp_tools(retry, retry_selection)
+    else:
+        return config, tools
+
+    if discovery_status is not None:
+        discovery_status["deployment_retry_attempted"] = True
+    config = _read_assembly_config()
+    if not isinstance(tools, _PublishedTools):
+        tools = _retained_tools(config)
     return config, tools
 
 
-def select_deployment_tools(tools: list[BaseTool], config: "ExtensionsConfig", selected: frozenset[str] | None, *, retry_missing: bool) -> tuple[list[BaseTool], bool]:
+def reconcile_user_stdio_servers(config: "ExtensionsConfig", names: set[str], user_id: str) -> set[str]:
+    """Only launch per-user discovery against the deployment epochs in the local pool."""
+    from deerflow.mcp.session_pool import current_session_pool
+    from deerflow.mcp.user_scoped_auth import server_config_for_user
+
+    generations = effective_tokens(config, parse_mcp_lifecycle(config.model_extra))
+    with _init_condition:
+        # Unlike shared tools, per-user tools have no publication to refresh.
+        # A peer can reinstall one after the shared cache read. Reconcile from
+        # disk under the same lock as other readers, never from our older copy.
+        plan = _plan_mcp_reconciliation_locked()
+        if plan is not None:
+            if plan.kind != _RECONCILE_SELECTIVE:
+                # Leave a full reset to the next lookup. It would retire the
+                # independent personal bindings already collected this turn.
+                return set()
+            _apply_mcp_reconciliation_locked(plan)
+        applied = _applied_mcp_revision
+        if applied is None:
+            # Without a baseline only fresh bindings are safe. A retained
+            # session for an unrelated server cannot be reused by these names.
+            pool = current_session_pool()
+            return names.difference(pool.retained_server_names(domain="deployment")) if pool else names
+
+    if applied.interceptors != _interceptors_snapshot(config):
+        return set()
+    active = names.intersection(applied.stdio_connections)
+    changed = lifecycle_delta(applied.lifecycle_tokens, generations, active)
+    verified = set()
+    for name in active - changed:
+        installed = json.loads(applied.server_snapshots[name])
+        observed = normalize_mcp_server_config(config.mcp_servers[name])
+        if server_config_for_user(installed, user_id) == server_config_for_user(observed, user_id):
+            verified.add(name)
+    return verified
+
+
+def stale_stdio_servers(bindings: tuple["ServerBinding", ...]) -> set[str]:
+    """A local pool reset can retire wrappers without changing the on-disk ledger."""
+    from deerflow.mcp.session_pool import current_session_pool
+
+    if not bindings:
+        return set()
+    pool = current_session_pool()
+    return {binding.server_name for binding in bindings if pool is None or not pool._binding_is_current(binding)}
+
+
+def select_deployment_tools(
+    tools: list[BaseTool],
+    config: "ExtensionsConfig",
+    selected: frozenset[str] | None,
+    *,
+    retry_missing: bool,
+    discovery_status: "McpDiscoveryStatus | None" = None,
+) -> tuple[list[BaseTool], bool]:
     """Match only the requested shared servers against the exact publication."""
     from deerflow.capabilities.runtime import filter_mcp_server_names
 
-    expected = {name for name, server in config.get_discoverable_mcp_servers().items() if not server.uses_user_scoped_stdio_auth and (selected is None or name in selected)}
+    expected = set(_shared_server_names(config))
+    if selected is not None:
+        expected.intersection_update(selected)
     if not isinstance(tools, _PublishedTools):
         # Lazy initialization returns a plain empty list on total failure.
         return list(tools), bool(tools) or not expected
 
-    ready = {name for name in expected if tools.covers(config, name)}
+    ready = tools.covered_servers(config, expected)
+    if discovery_status is not None:
+        discovery_status["stdio_bindings"] = discovery_status.get("stdio_bindings", ()) + tuple(binding for binding in tools.bindings if binding.server_name in ready)
     complete = ready == expected
-    if retry_missing and expected - ready - tools.failures.keys():
+    missing = expected - ready - tools.failures.keys()
+    if missing and (retry_missing or missing.intersection(stale_stdio_servers(tools.bindings))):
         with _init_condition:
             if tools is _mcp_tools_cache:
                 _invalidate_published_tools_locked()

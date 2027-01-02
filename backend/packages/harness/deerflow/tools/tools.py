@@ -301,8 +301,11 @@ def get_available_tools(
     mcp_tools = []
     if include_mcp:
         try:
+            from deerflow.capabilities.runtime import filter_mcp_server_names
             from deerflow.config.extensions_config import ExtensionsConfig
-            from deerflow.mcp.cache import get_deployment_catalog, refresh_mcp_cache_if_active, select_deployment_tools
+            from deerflow.mcp.cache import McpDeploymentReadError, get_deployment_catalog, reconcile_user_stdio_servers, refresh_mcp_cache_if_active, select_deployment_tools, stale_stdio_servers
+            from deerflow.mcp.lifecycle import InvalidMcpLifecycle, parse_mcp_lifecycle
+            from deerflow.mcp.user_scoped_auth import deployment_catalog_revision
             from deerflow.mcp.user_tools import get_user_mcp_tools, resolve_mcp_selection
 
             try:
@@ -317,22 +320,41 @@ def get_available_tools(
             else:
                 owner = resolve_runtime_owner(None) if isinstance(mcp_user_id, _AutoSentinel) else mcp_user_id
                 personal_owner = owner if isinstance(personal_mcp_user_id, _AutoSentinel) else personal_mcp_user_id
+                personal_status: McpDiscoveryStatus = {}
+                if mcp_discovery_status is not None and "selected_installations" in mcp_discovery_status:
+                    personal_status["selected_installations"] = mcp_discovery_status.pop("selected_installations")
 
                 def resolve_selection(deployment: ExtensionsConfig):
                     try:
-                        return resolve_mcp_selection(personal_owner, deployment, mcp_plugins), True
+                        resolved = resolve_mcp_selection(personal_owner, deployment, mcp_plugins)
+                        loaded = True
                     except Exception as exc:
                         logger.warning("Could not load personal MCP config (%s)", type(exc).__name__)
-                        return resolve_mcp_selection(None, deployment, mcp_plugins), False
+                        resolved = resolve_mcp_selection(None, deployment, mcp_plugins)
+                        loaded = False
+                    resolved.record_deployment(personal_status, personal_loaded=loaded)
+                    return resolved, loaded
 
                 def retry_selection(deployment: ExtensionsConfig):
-                    return None if mcp_plugins is None else resolve_selection(deployment)[0].deployment_names
+                    if mcp_plugins is not None:
+                        resolve_selection(deployment)
+                    return personal_status.get("selected_deployment")
 
+                # Gateway callers need binding checks too. Only embedded callers
+                # requesting cache metadata opt in to shared discovery retries.
+                status: McpDiscoveryStatus = mcp_discovery_status if mcp_discovery_status is not None else {}
+                retry = retry_selection if mcp_discovery_status is not None else None
                 shared_tools = []
                 if extensions_config.get_discoverable_mcp_servers():
-                    extensions_config, shared_tools = get_deployment_catalog(extensions_config, retry_selection=retry_selection if mcp_discovery_status is not None else None)
+                    # Cold discovery can wait on tools/list just like a retry.
+                    if personal_owner and mcp_plugins and "selected_installations" not in personal_status:
+                        resolve_selection(extensions_config)
+                    extensions_config, shared_tools = get_deployment_catalog(extensions_config, retry_selection=retry, discovery_status=mcp_discovery_status)
+                if not extensions_config.get_discoverable_mcp_servers():
+                    # A full reset also retires personal bindings. Finish it
+                    # before discovering tools against the replacement pool.
+                    refresh_mcp_cache_if_active()
                 personal_tools = []
-                personal_status: McpDiscoveryStatus = {}
                 selection, personal_loaded = resolve_selection(extensions_config)
                 if personal_loaded:
                     try:
@@ -342,72 +364,120 @@ def get_available_tools(
                         personal_status.pop("personal_servers", None)
                 # A second personal read can invalidate a deployment ID, even
                 # when the personal connection itself failed to load.
-                selected = personal_status.get("selected_deployment", selection.deployment_names)
-                deployment_tools, shared_complete = select_deployment_tools(shared_tools, extensions_config, selected, retry_missing=mcp_discovery_status is not None)
-                if extensions_config.get_discoverable_mcp_servers():
-                    if owner and mcp_discovery_status is not None:
-                        expected_user_servers = [
-                            name for name, server in extensions_config.get_discoverable_mcp_servers().items() if server.uses_user_scoped_stdio_auth and (selected is None or name in selected) and server.user_auth.users.get(owner, "")
-                        ]
-                        mcp_discovery_status["complete"] = not expected_user_servers
+                selected = personal_status.get("selected_deployment")
 
+                def recheck_selection() -> None:
+                    # A peer can edit deployment endpoints or introduce duplicate
+                    # installation IDs while we wait for a user's tools/list.
+                    nonlocal extensions_config, shared_tools, selected, personal_tools
+                    previous = extensions_config
+                    previous_tools = shared_tools
+                    extensions_config, shared_tools = get_deployment_catalog(
+                        previous,
+                        retry_selection=retry,
+                        discovery_status=mcp_discovery_status,
+                        previous_tools=shared_tools,
+                    )
+                    if not extensions_config.get_discoverable_mcp_servers():
+                        refresh_mcp_cache_if_active()
+                    # A personal edit alone can make an explicit installation
+                    # ID ambiguous while either discovery is waiting.
+                    if not (personal_owner and mcp_plugins) and shared_tools is previous_tools and extensions_config == previous:
+                        return
+                    updated, loaded = resolve_selection(extensions_config)
+                    selected = personal_status.get("selected_deployment")
+                    names = updated.selected_personal.mcp_servers.keys()
+                    if not loaded or names != selection.selected_personal.mcp_servers.keys():
+                        personal_tools = filter_mcp_server_names(personal_tools, set(names))
+                        personal_status.pop("personal_servers", None)
+
+                def mapped_stdio_servers() -> set[str]:
+                    servers = extensions_config.get_discoverable_mcp_servers()
+                    return {name for name, server in servers.items() if server.uses_user_scoped_stdio_auth and (selected is None or name in selected) and server.user_auth.users.get(owner, "")}
+
+                try:
+                    if selection.selected_personal.mcp_servers:
+                        recheck_selection()
+                    user_stdio_tools = []
+                    if owner and (expected := mapped_stdio_servers()):
+                        from deerflow.mcp.tools import get_user_scoped_stdio_mcp_tools
+
+                        # Verify before launching a process with a user's credential.
+                        verified = reconcile_user_stdio_servers(extensions_config, expected, owner)
+                        source = extensions_config
+                        source_selection = selected
+                        status["complete"] = False
+                        try:
+                            discover = make_sync_tool_wrapper(get_user_scoped_stdio_mcp_tools, "user-scoped stdio MCP discovery")
+                            user_stdio_tools = discover(source, owner, selected if verified == expected else verified, status)
+                        except Exception as exc:
+                            logger.warning("Could not discover user-scoped stdio MCP tools (%s)", type(exc).__name__)
+                        recheck_selection()
+                        parse_mcp_lifecycle(extensions_config.model_extra)
+                        if verified != expected or extensions_config != source or selected != source_selection:
+                            # Check only the caller's mapping. A peer's credential
+                            # rotation should not discard this user's tools.
+                            current = mapped_stdio_servers()
+                            ready = set()
+                            for name in verified & current:
+                                server = frozenset({name})
+                                if deployment_catalog_revision(source, owner, server) == deployment_catalog_revision(extensions_config, owner, server):
+                                    ready.add(name)
+                            user_stdio_tools = filter_mcp_server_names(user_stdio_tools, ready)
+                            if ready != current:
+                                status["complete"] = False
+                    if mcp_discovery_status is not None:
+                        mcp_discovery_status["deployment_revision"] = deployment_catalog_revision(extensions_config, owner, selected)
+                    deployment_tools, shared_complete = select_deployment_tools(
+                        shared_tools,
+                        extensions_config,
+                        selected,
+                        retry_missing=mcp_discovery_status is not None,
+                        discovery_status=status,
+                    )
                     if deployment_tools:
                         logger.info(f"Using {len(deployment_tools)} cached MCP tool(s)")
-
-                        # Tag MCP-sourced tools so deferred-tool assembly at each
-                        # agent construction site can identify them. Lead agents
-                        # assemble their full configured MCP catalog; subagents
-                        # may pass an already filtered list reflecting their own
-                        # tool configuration and authorization.
-                        for t in deployment_tools:
-                            tag_mcp_tool(t)
-                else:
-                    # A change that disables the last MCP server must still retire
-                    # the previously initialized cache and its pooled sessions.
-                    # This never initializes tools: a process that never initialized
-                    # MCP pays no config-hashing or discovery cost, while one that
-                    # did still checks the existing cache for staleness.
-                    refresh_mcp_cache_if_active()
-                if owner and any(server.uses_user_scoped_stdio_auth for server in extensions_config.get_discoverable_mcp_servers().values()):
-                    from deerflow.mcp.tools import get_user_scoped_stdio_mcp_tools
-
-                    if mcp_discovery_status is not None:
-                        mcp_discovery_status["complete"] = False
-                    try:
-                        user_stdio_tools = make_sync_tool_wrapper(
-                            get_user_scoped_stdio_mcp_tools,
-                            "user-scoped stdio MCP discovery",
-                        )(
-                            extensions_config,
-                            owner,
-                            selected,
-                            mcp_discovery_status,
-                        )
-                    except Exception as exc:
-                        logger.warning("Could not discover user-scoped stdio MCP tools (%s)", type(exc).__name__)
-                        user_stdio_tools = []
+                        for tool in deployment_tools:
+                            tag_mcp_tool(tool)
                     deployment_tools.extend(user_stdio_tools)
+                except McpDeploymentReadError:
+                    # Explicit IDs need both files to prove uniqueness. With
+                    # no filter, personal discovery verified its own connections.
+                    extensions_config = None
+                    deployment_tools = []
+                    shared_complete = False
+                    if mcp_plugins is not None:
+                        personal_tools = []
+                    logger.warning("Could not recheck the deployment MCP catalog")
+                except InvalidMcpLifecycle:
+                    # Personal tools were verified independently of this deployment.
+                    deployment_tools = []
+                    shared_complete = False
+                    logger.exception("Could not verify the deployment MCP catalog")
                 if mcp_discovery_status is not None:
                     # Deployment and personal discovery must both have completed.
-                    if not shared_complete:
-                        mcp_discovery_status["complete"] = False
+                    mcp_discovery_status["complete"] = shared_complete and mcp_discovery_status.get("complete", True) and "personal_servers" in personal_status
                     if "personal_servers" in personal_status:
                         mcp_discovery_status["personal_servers"] = personal_status["personal_servers"]
-                    else:
-                        mcp_discovery_status["complete"] = False
-                    from deerflow.mcp.user_scoped_auth import deployment_catalog_revision
-
-                    mcp_discovery_status["deployment_revision"] = deployment_catalog_revision(extensions_config, owner, selected)
                 if selected is not None:
-                    from deerflow.capabilities.runtime import filter_mcp_server_names
-
                     deployment_tools = filter_mcp_server_names(deployment_tools, selected)
                 mcp_tools = deployment_tools
                 mcp_tools.extend(personal_tools)
-                if mcp_browser_user and any(server.uses_browser_oauth for server in extensions_config.get_enabled_mcp_servers().values()):
-                    from deerflow.mcp.tools import get_browser_mcp_tools
+                bindings = status.get("stdio_bindings", ()) + personal_status.get("stdio_bindings", ())
+                status["stdio_bindings"] = bindings
+                try:
+                    if mcp_browser_user and extensions_config is not None and any(server.uses_browser_oauth for server in extensions_config.get_enabled_mcp_servers().values()):
+                        from deerflow.mcp.tools import get_browser_mcp_tools
 
-                    mcp_tools.extend(make_sync_tool_wrapper(get_browser_mcp_tools, "browser MCP discovery")(extensions_config, mcp_browser_user, selected))
+                        mcp_tools.extend(make_sync_tool_wrapper(get_browser_mcp_tools, "browser MCP discovery")(extensions_config, mcp_browser_user, selected))
+                finally:
+                    # The caller can still receive partial results if browser discovery fails.
+                    if stale := stale_stdio_servers(bindings):
+                        from deerflow.tools.mcp_metadata import get_mcp_source
+
+                        # A new HTTP connection may already have replaced the retired stdio server.
+                        mcp_tools = [tool for tool in mcp_tools if not ((origin := get_mcp_source(tool)) and origin["transport"] == "stdio" and origin["server_name"] in stale)]
+                        status["complete"] = False
         except ImportError:
             if mcp_discovery_status is not None:
                 mcp_discovery_status["complete"] = False

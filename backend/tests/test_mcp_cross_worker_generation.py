@@ -25,14 +25,19 @@ is used to make these pass.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from langchain_core.messages import AIMessage
+from support.mcp_cache import discovery_session as discovery_session
+from support.mcp_cache import tool_graph
 
 # Reuse the process-local harness (config writer, recording sessions, fake
 # discovery) so reader state is built exactly like the sibling suite.
@@ -219,6 +224,58 @@ def _run_peer_worker(config_path: Path) -> dict:
 def _run_gateway_writer(config_path: Path) -> dict:
     """Commit delete(A) + identical re-add(A) through the real Gateway routes."""
     return _run_worker(_GATEWAY_WRITER_PROGRAM, config_path)
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("reconciler")
+@pytest.mark.parametrize("report_status", [True, False], ids=["embedded", "gateway"])
+async def test_per_user_reinstall_after_cache_read_replaces_the_call_session(discovery_session, monkeypatch, tmp_path, report_status):
+    from deerflow.tools.tools import get_available_tools
+
+    cfg = tmp_path / "extensions_config.json"
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    auth = {"env_var": "SERVICE_TOKEN", "users": {"alice": "fixture-alice"}}
+    _write_config(cfg, {"A": _stdio("cmd-A", user_auth=auth), "B": _stdio("cmd-B")})
+
+    async def call():
+        status = {}
+        options = {"mcp_discovery_status": status} if report_status else {}
+        tools = await asyncio.to_thread(get_available_tools, app_config=SimpleNamespace(tools=[], models=[]), mcp_user_id="alice", **options)
+        if report_status:
+            assert status["complete"]
+        graph = tool_graph([tool for tool in tools if tool.name == "A_search"])
+        message = AIMessage(content="", tool_calls=[{"name": "A_search", "args": {}, "id": "call-1"}])
+        context = {"user_id": "alice", "thread_id": "same-thread", "thread_incarnation": "one"}
+        result = await graph.ainvoke({"messages": [message]}, context=context)
+        assert result["messages"][-1].status == "success"
+        return discovery_session.callers[-1]
+
+    read_cache = cache_module.get_cached_mcp_tools
+    peer = {}
+
+    def reinstall_after_read():
+        tools = read_cache()
+        if not peer:
+            peer.update(_run_peer_worker(cfg))
+        return tools
+
+    try:
+        original = await call()
+        pool = session_pool_module.get_session_pool()
+        other = _binding(pool, "B")
+        with monkeypatch.context() as edit:
+            edit.setattr(cache_module, "get_cached_mcp_tools", reinstall_after_read)
+            current = await call()
+        assert peer["a_epoch_after_readd"] > peer["a_epoch_baseline"]
+        assert current is not original
+        assert await call() is current
+        assert _binding(pool, "B") is other
+        assert discovery_session.calls == [("search", "fixture-alice")] * 3
+    finally:
+        await session_pool_module.get_session_pool().close_all()
 
 
 @pytest.mark.asyncio

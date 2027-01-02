@@ -57,6 +57,7 @@ from deerflow.config.extensions_config import (
 from deerflow.config.paths import get_paths
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.mcp.lifecycle import LIFECYCLE_KEY, plan_mcp_lifecycle
+from deerflow.mcp.session_pool import ServerBinding
 from deerflow.mcp.user_config import McpDiscoveryStatus
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.models import create_chat_model
@@ -198,8 +199,9 @@ class _CachedAgent:
     # tuple means discovery ran and must still detect the first addition.
     personal_servers: tuple[str, ...] | None = None
     deployment_revision: str | None = None
+    stdio_bindings: tuple[ServerBinding, ...] = field(default=(), repr=False)
 
-    def matches_mcp_catalog(self, owner: str | None, plugins: list[str] | None) -> bool:
+    def matches_mcp_catalog(self, owner: str | None, plugins: list[str] | None, status: McpDiscoveryStatus | None = None) -> bool:
         if self.personal_servers is None:
             return True
         if plugins == []:
@@ -207,18 +209,22 @@ class _CachedAgent:
         try:
             # Runtime names include the owner and a digest of the literal
             # connection definition, even across equal-size, same-mtime edits.
+            from deerflow.mcp.cache import stale_stdio_servers
             from deerflow.mcp.personal_access import authorized_personal_config, requires_admin
             from deerflow.mcp.user_scoped_auth import deployment_catalog_revision
             from deerflow.mcp.user_tools import resolve_mcp_selection
             from deerflow.tools.sync import make_sync_tool_wrapper
 
             selection = resolve_mcp_selection(owner, ExtensionsConfig.from_file(), plugins)
+            if status is not None:
+                # A rebuild may lose access to the personal file after this read.
+                selection.record_deployment(status)
             if deployment_catalog_revision(selection.deployment, owner, selection.deployment_names) != self.deployment_revision:
                 return False
             config = selection.selected_personal
             if any(requires_admin(server) for server in config.get_enabled_mcp_servers().values()):
                 config = make_sync_tool_wrapper(authorized_personal_config, "personal MCP access")(owner, config)
-            return self.personal_servers == tuple(config.get_enabled_mcp_servers())
+            return self.personal_servers == tuple(config.get_enabled_mcp_servers()) and not stale_stdio_servers(self.stdio_bindings)
         except Exception:
             # Let normal discovery handle an unreadable or invalid file.
             return False
@@ -519,7 +525,8 @@ class DeerFlowClient:
         # Snapshot the key and graph together; another turn may replace the
         # cache entry without affecting the graph this turn has selected.
         cached = self._agent_cache
-        if cached is not None and cached.key == key and cached.matches_mcp_catalog(owner, mcp_plugins):
+        mcp_discovery_status: McpDiscoveryStatus = {"complete": True}
+        if cached is not None and cached.key == key and cached.matches_mcp_catalog(owner, mcp_plugins, mcp_discovery_status):
             return cached.graph, cached.model_name
 
         thinking_enabled = cfg.get("thinking_enabled", True)
@@ -606,7 +613,6 @@ class DeerFlowClient:
         # produces one trace with correct session_id / user_id propagation.
         # Attaching them again on the model would emit duplicate spans.
         chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, app_config=self._app_config, attach_tracing=False, model_overrides=agent_model_overrides)
-        mcp_discovery_status: McpDiscoveryStatus = {"complete": True}
         tools = self._get_tools(
             model_name=model_name,
             subagent_enabled=subagent_enabled,
@@ -720,7 +726,14 @@ class DeerFlowClient:
 
         graph = create_agent(**kwargs)
         if mcp_discovery_status["complete"]:
-            self._agent_cache = _CachedAgent(key, graph, model_name, mcp_discovery_status.get("personal_servers"), mcp_discovery_status.get("deployment_revision"))
+            self._agent_cache = _CachedAgent(
+                key,
+                graph,
+                model_name,
+                personal_servers=mcp_discovery_status.get("personal_servers"),
+                deployment_revision=mcp_discovery_status.get("deployment_revision"),
+                stdio_bindings=mcp_discovery_status.get("stdio_bindings", ()),
+            )
         else:
             # A partial per-user catalog must not become sticky. Leave the
             # graph available for this invocation, then retry discovery on the

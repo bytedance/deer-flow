@@ -29,6 +29,11 @@ def stdio_binding_fingerprint(connection: dict[str, Any], env_var: str | None = 
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
+def effective_transport(config: McpServerConfig) -> str:
+    """An empty transport uses the same stdio default as an omitted one."""
+    return config.type or "stdio"
+
+
 def build_server_params(server_name: str, config: McpServerConfig) -> dict[str, Any]:
     """Build server parameters for MultiServerMCPClient.
 
@@ -39,7 +44,7 @@ def build_server_params(server_name: str, config: McpServerConfig) -> dict[str, 
     Returns:
         Dictionary of server parameters for langchain-mcp-adapters.
     """
-    transport_type = config.type or "stdio"
+    transport_type = effective_transport(config)
     params: dict[str, Any] = {"transport": transport_type}
 
     if transport_type == "stdio":

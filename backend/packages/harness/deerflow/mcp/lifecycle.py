@@ -101,8 +101,23 @@ def parse_mcp_lifecycle(raw_config: Mapping[str, Any] | None) -> McpLifecycleLed
         return None
     try:
         return McpLifecycleLedger.model_validate(raw_config[LIFECYCLE_KEY])
-    except Exception as exc:  # noqa: BLE001 - any parse failure is unverifiable
-        raise InvalidMcpLifecycle("mcpLifecycle is present but invalid") from exc
+    except Exception:  # noqa: BLE001 - any parse failure is unverifiable
+        # Validation errors can include resolved environment values in the traceback.
+        raise InvalidMcpLifecycle("mcpLifecycle is present but invalid") from None
+
+
+def catalog_lifecycle_tokens(config) -> dict[str, str]:
+    """Return the stdio generations that can change independently of a catalog snapshot.
+
+    The snapshot already identifies legacy connections. Only explicitly recorded
+    generations distinguish an identical reinstall, and only stdio tools bind sessions.
+    """
+    from deerflow.mcp.client import effective_transport
+
+    ledger = parse_mcp_lifecycle(config.model_extra)
+    if ledger is None:
+        return {}
+    return {name: ledger.servers[name] for name, server in config.get_enabled_mcp_servers().items() if effective_transport(server) == "stdio" and name in ledger.servers}
 
 
 def _stdio_fingerprints(config) -> dict[str, str]:
