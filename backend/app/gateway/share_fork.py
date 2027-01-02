@@ -29,6 +29,7 @@ from deerflow.runtime.context_keys import checkpoint_agent_binding_metadata
 from deerflow.runtime.events.store.db import DbRunEventStore
 from deerflow.runtime.goal import goal_thread_lock
 from deerflow.runtime.journal import build_branch_history_seed_events
+from deerflow.runtime.langgraph_thread_state_store import thread_state_store_for_accessor
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.sandbox.artifact_snapshot import publish_snapshot
 from deerflow.utils.file_io import run_file_io
@@ -163,7 +164,7 @@ async def fork_share(request: Request, repo: ThreadShareRepository, token: str, 
         return {"thread_id": thread_id}
 
 
-async def _imported_message_ids(request: Request, accessor, config: dict) -> set[str] | None:
+async def _imported_message_ids(accessor, config: dict) -> set[str] | None:
     """IDs of the history the import wrote as the thread's root checkpoint.
 
     ``None`` when the root is gone or unreadable, including a failed read:
@@ -171,11 +172,17 @@ async def _imported_message_ids(request: Request, accessor, config: dict) -> set
     someone else's.
     """
     try:
-        tuples = [item async for item in get_checkpointer(request).alist(config)]
-        if not tuples or tuples[-1].parent_config is not None:
+        store = thread_state_store_for_accessor(accessor)
+        if store is None:
             return None
-        root_id = tuples[-1].config["configurable"]["checkpoint_id"]
-        snapshot = await accessor.aget({**config, "configurable": {**config["configurable"], "checkpoint_id": root_id}})
+        # The import may predate the approval window. Keep only the oldest
+        # record and materialize its messages with the same bound schema.
+        root = None
+        async for record in store.acheckpoint_history(config, limit=None):
+            root = record
+        if root is None or root.parent_config is not None or not root.checkpoint_id:
+            return None
+        snapshot = await accessor.aget({**config, "configurable": {**config["configurable"], "checkpoint_id": root.checkpoint_id}})
     except Exception:
         logger.warning("Could not read the import checkpoint of thread %s", sanitize_log_param(config["configurable"].get("thread_id")), exc_info=True)
         return None
@@ -217,7 +224,7 @@ async def _read_metadata(threads: ThreadMetaStore, thread_id: str, metadata_time
     return metadata if isinstance(metadata, Mapping) else {}
 
 
-async def _store_share_provenance(request: Request, thread_id: str, threads: ThreadMetaStore, accessor, config: dict, *, as_node: str = "branch") -> bool:
+async def _store_share_provenance(thread_id: str, threads: ThreadMetaStore, accessor, config: dict, *, as_node: str = "branch") -> bool:
     """Mark the copied history and set the state channel at the head.
 
     The caller holds a checkpoint-write reservation. Returns ``True`` once the
@@ -232,7 +239,7 @@ async def _store_share_provenance(request: Request, thread_id: str, threads: Thr
         return False
     # Keep the head's agent binding: without it, memory writes for the thread fail closed.
     update_config = {**config, "metadata": checkpoint_agent_binding_metadata(getattr(head, "metadata", None))}
-    imported = await _imported_message_ids(request, accessor, config)
+    imported = await _imported_message_ids(accessor, config)
     if imported is None:
         logger.warning("Share copy %s has no readable import checkpoint; memory capture skips it until its copied history can be marked", sanitize_log_param(thread_id))
         if _share_provenance(head.values) != IMPORTED_HISTORY_UNRESOLVED:
@@ -273,7 +280,7 @@ async def ensure_share_import_history_marked(request: Request, thread_id: str, *
         if _has_share_provenance((await accessor.aget(config)).values):
             return
         async with get_run_manager(request).reserve_thread_operation(thread_id, kind=ThreadOperationKind.checkpoint_write, user_id=get_trusted_internal_owner_user_id(request)):
-            await _store_share_provenance(request, thread_id, threads, accessor, config)
+            await _store_share_provenance(thread_id, threads, accessor, config)
     except ConflictError:
         logger.info("Share copy %s is busy; marking its copied history on a later run", sanitize_log_param(thread_id))
     except Exception as exc:
@@ -306,13 +313,13 @@ async def prepare_share_copy_compaction(request: Request, thread_id: str, access
         metadata = await _read_metadata(threads, thread_id, metadata_timeout)
         if not is_share_copy_metadata(metadata) or _has_share_provenance((await accessor.aget(config)).values):
             return True
-        return await _store_share_provenance(request, thread_id, threads, accessor, config, as_node=as_node)
+        return await _store_share_provenance(thread_id, threads, accessor, config, as_node=as_node)
     except Exception:
         logger.warning("Could not establish the share provenance of thread %s; compacting without a memory flush", sanitize_log_param(thread_id), exc_info=True)
         return False
 
 
-async def branch_share_provenance(request: Request, source_metadata: object, source_values: object, source_accessor, source_config: dict) -> tuple[str, set[str]] | None:
+async def branch_share_provenance(source_metadata: object, source_values: object, source_accessor, source_config: dict) -> tuple[str, set[str]] | None:
     """Channel value and copied-message IDs for a branch of a copy that has not been migrated.
 
     ``None`` means the branch inherits the source state unchanged: the source
@@ -323,5 +330,5 @@ async def branch_share_provenance(request: Request, source_metadata: object, sou
     """
     if _has_share_provenance(source_values) or not is_share_copy_metadata(source_metadata):
         return None
-    imported = await _imported_message_ids(request, source_accessor, source_config)
+    imported = await _imported_message_ids(source_accessor, source_config)
     return (IMPORTED_HISTORY_UNRESOLVED, set()) if imported is None else ("share", imported)

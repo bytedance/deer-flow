@@ -2897,6 +2897,29 @@ async def test_seeded_checkpoint_messages_precede_the_first_new_run_messages():
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["full", "delta"])
+async def test_history_seed_probes_and_materializes_the_active_saver(_stub_app_config, monkeypatch, mode):
+    from langchain_core.messages import HumanMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from app.gateway import services
+    from deerflow.runtime import LangGraphThreadStateStore, build_state_mutation_graph
+
+    request = _make_start_run_request(None)
+    state = request.app.state
+    state.checkpoint_channel_mode = mode
+    state.thread_state_store = LangGraphThreadStateStore(InMemorySaver(), mode)
+    monkeypatch.setattr(services, "resolve_agent_factory", lambda assistant_id: lambda config: build_state_mutation_graph("seed", mode))
+    writer, config = services.build_checkpoint_state_mutation_accessor(request, thread_id="legacy", as_node="seed")
+    await writer.aupdate(config, {"messages": [HumanMessage(id="original", content="legacy question")]}, as_node="seed")
+    assert not await state.thread_state_store.aexists(config)
+
+    await services.ensure_checkpoint_history_seeded(request, thread_id="legacy", assistant_id=None)
+    rows = await state.run_event_store.list_messages("legacy", user_id=None)
+    assert [row["content"]["id"] for row in rows] == ["original"]
+
+
+@pytest.mark.anyio
 async def test_checkpoint_history_seed_skips_new_thread_without_checkpoint():
     from unittest.mock import AsyncMock, MagicMock, patch
 

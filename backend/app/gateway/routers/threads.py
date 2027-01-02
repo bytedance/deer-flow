@@ -74,7 +74,7 @@ from deerflow.config.paths import Paths, get_paths
 from deerflow.config.summarization_config import ContextSize
 from deerflow.persistence.coordination.model import TaskStatus
 from deerflow.persistence.thread_meta import PROJECT_FILTER_UNSET, THREAD_ARCHIVED_METADATA_KEY, THREAD_PINNED_METADATA_KEY, THREAD_PROJECT_METADATA_KEY, ThreadMetaStore, ThreadOwnershipConflictError
-from deerflow.runtime import ThreadOperationKind, serialize_channel_values_for_api
+from deerflow.runtime import LangGraphThreadStateStore, ThreadOperationKind, serialize_channel_values_for_api
 from deerflow.runtime.checkpoint_state import graph_reducer_channels, graph_state_schema, graph_writable_channels, validate_state_mutation_node
 from deerflow.runtime.checkpointer.seed import delete_thread_checkpoints
 from deerflow.runtime.context_compaction import (
@@ -1131,7 +1131,9 @@ async def _create_thread_locked(body: ThreadCreateRequest, request: Request, thr
     from app.gateway.deps import get_thread_store
 
     checkpointer = get_checkpointer(request)
-    state_store = get_thread_state_store(request)
+    # Both probes must see the saver that will receive the seed. A reservation
+    # excludes competing writers but cannot make a lagging reader current.
+    state_store = LangGraphThreadStateStore(checkpointer, getattr(request.app.state, "checkpoint_channel_mode", "full"))
     thread_store = get_thread_store(request)
     thread_owner_user_id = get_trusted_internal_owner_user_id(request)
     thread_owner_kwargs = {"user_id": thread_owner_user_id} if thread_owner_user_id else {}
@@ -1306,7 +1308,7 @@ async def _branch_thread_with_reservation(
     )
     # A copy imported before share provenance moved into state has nothing for
     # the branch to inherit, so the branch gets it from the source's import.
-    branch_provenance = await branch_share_provenance(request, source_metadata, snapshot.values, source_accessor, source_config)
+    branch_provenance = await branch_share_provenance(source_metadata, snapshot.values, source_accessor, source_config)
 
     # Workspace files are not checkpointed, so they only reflect the *current* thread
     # state. Cloning them onto a branch from an older turn would leak files created

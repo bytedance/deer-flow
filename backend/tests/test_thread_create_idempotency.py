@@ -25,7 +25,7 @@ from deerflow.persistence.run import RunRepository
 from deerflow.persistence.run.model import RunRow
 from deerflow.persistence.thread_meta import ThreadMetaRepository
 from deerflow.persistence.thread_meta.memory import MemoryThreadMetaStore
-from deerflow.runtime import RunManager, ThreadOperationKind, goal
+from deerflow.runtime import LangGraphThreadStateStore, RunManager, ThreadOperationKind, goal
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
 from deerflow.runtime.runs.store.memory import MemoryRunStore
 
@@ -278,6 +278,26 @@ async def test_seed_repair_respects_other_workers(thread_store):
             complete = await client.post("/api/threads", json={"thread_id": thread_id})
             assert complete.status_code == 200
         assert (await saver.aget_tuple(config)).config == head
+
+
+@pytest.mark.anyio
+async def test_create_retry_preserves_saved_goal_with_a_stale_reader(thread_store):
+    thread_id = "stale-reader"
+    config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+    saver = InMemorySaver()
+    app = app_for(thread_store, saver)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.post("/api/threads", json={"thread_id": thread_id})).status_code == 200
+        saved_goal = goal.build_goal_state("Keep the saved objective")
+        await goal.write_thread_goal(saver, thread_id, saved_goal)
+        before = await saver.aget_tuple(config)
+        app.state.thread_state_store = LangGraphThreadStateStore(InMemorySaver())
+        assert not await app.state.thread_state_store.aexists(config)
+
+        retry = await client.post("/api/threads", json={"thread_id": thread_id})
+    assert retry.status_code == 200, retry.text
+    assert await goal.read_thread_goal(saver, thread_id) == saved_goal
+    assert await saver.aget_tuple(config) == before
 
 
 @pytest.mark.anyio

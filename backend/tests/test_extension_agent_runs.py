@@ -2319,15 +2319,15 @@ async def test_worker_recovers_delta_approval_on_shutdown(worker_gateway, monkey
 
 
 @pytest.mark.asyncio
-async def test_coordination_approval_uses_installed_thread_state_store(host):
+async def test_coordination_approval_uses_the_active_saver(host):
     control, request, _ = host
     state = request.app.state
     state.thread_store = SimpleNamespace(check_access=AsyncMock(return_value=True))
-    state.thread_state_store = SimpleNamespace(aget_checkpoint=AsyncMock(return_value=None))
+    state.checkpointer = SimpleNamespace(aget_tuple=AsyncMock(return_value=None))
     runs = control.bind(request)
 
     assert not await runs.coordination_approval_pending(thread_id="worker", checkpoint_id="pause", frozen_input={})
-    state.thread_state_store.aget_checkpoint.assert_awaited_once_with({"configurable": {"thread_id": "worker", "checkpoint_ns": ""}})
+    state.checkpointer.aget_tuple.assert_awaited_once_with({"configurable": {"thread_id": "worker", "checkpoint_ns": ""}})
 
 
 @pytest.mark.asyncio

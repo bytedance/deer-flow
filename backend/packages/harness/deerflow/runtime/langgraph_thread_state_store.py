@@ -103,16 +103,13 @@ class LangGraphThreadStateStore:
         saved = await self.checkpointer.aget_tuple(config)
         return _record(saved) if saved is not None else None
 
-    async def aget_tuple(self, config: dict[str, Any]) -> ThreadCheckpointRecord | None:
-        """Compatibility for checkpoint_lineage's lazy channel-version lookup."""
-        if self.graph is None:
-            return None  # Degraded snapshots already carry their persisted versions.
-        saved = await self._accessor.aget_tuple(config)
-        return _record(saved) if saved is not None else None
-
-    async def acheckpoint_history(self, config: dict[str, Any], *, start_config: dict[str, Any] | None = None) -> AsyncIterator[ThreadCheckpointRecord]:
+    async def acheckpoint_history(self, config: dict[str, Any], *, start_config: dict[str, Any] | None = None, limit: int | None = 20) -> AsyncIterator[ThreadCheckpointRecord]:
+        if limit is not None and limit <= 0:
+            return
         if start_config is None:
-            async for saved in recent_checkpoint_history(self.checkpointer, config):
+            # Only bounded approval searches may degrade to a head-only read.
+            history = self.checkpointer.alist(config, limit=None) if limit is None else recent_checkpoint_history(self.checkpointer, config, limit=limit)
+            async for saved in history:
                 yield _record(saved)
             return
 
@@ -121,7 +118,7 @@ class LangGraphThreadStateStore:
         visited = set()
         base = config.get("configurable", {})
         current = start_config
-        for _ in range(20):
+        while limit is None or len(visited) < limit:
             if not isinstance(current, Mapping):
                 return
             selector = current.get("configurable")

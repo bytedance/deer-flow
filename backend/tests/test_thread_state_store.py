@@ -16,6 +16,7 @@ from langgraph.types import interrupt
 from app.gateway.deps import get_thread_state_store
 from app.gateway.hitl_approval import find_pending_interrupts, worker_approval_checkpoint
 from app.gateway.routers.threads import get_thread_goal
+from app.gateway.share_fork import _imported_message_ids
 from app.subagent_batches.continuation import BatchContinuations
 from deerflow.runtime import CheckpointStateRead, CheckpointStateUnavailable, LangGraphThreadStateStore, ThreadCheckpointRecord, ThreadStateRead, ThreadStateSnapshot, ThreadStateStore, build_state_mutation_graph
 from deerflow.runtime.checkpoint_mode import CHECKPOINT_MODE_METADATA_KEY, CheckpointModeMismatchError
@@ -126,6 +127,20 @@ async def test_approval_history_keeps_the_selected_branch_and_stops_at_a_cycle()
 
 
 @pytest.mark.asyncio
+async def test_import_cannot_treat_a_head_only_history_fallback_as_the_root():
+    class HeadOnly:
+        def alist(self, *args, **kwargs):
+            raise NotImplementedError
+
+        async def aget_tuple(self, config):
+            return SimpleNamespace(config=_config("head"), checkpoint={"id": "head", "channel_values": {"messages": [HumanMessage(id="own", content="my turn")]}})
+
+    store = LangGraphThreadStateStore(HeadOnly())
+    assert [record.checkpoint_id async for record in store.acheckpoint_history(_config())] == ["head"]
+    assert await _imported_message_ids(store, _config()) is None
+
+
+@pytest.mark.asyncio
 async def test_resume_reads_only_the_selected_loop_head_off_loop():
     loop_thread = threading.get_ident()
     marker = object()
@@ -146,17 +161,12 @@ async def test_resume_reads_only_the_selected_loop_head_off_loop():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("installed", [False, True])
-async def test_goal_reads_and_continuation_share_the_app_store(installed):
+async def test_goal_reads_and_continuation_share_the_active_saver():
     saver = InMemorySaver()
     goal = build_goal_state("Ship it")
     await write_thread_goal(saver, "thread", goal, create_if_missing=True)
     repo = SimpleNamespace(list_continuation_batches_for_run=AsyncMock(return_value=[]), suppress_thread_continuations=AsyncMock())
-    state = SimpleNamespace(subagent_batch_repo=repo)
-    if installed:
-        state.thread_state_store = LangGraphThreadStateStore(saver)
-    else:
-        state.checkpointer = saver
+    state = SimpleNamespace(subagent_batch_repo=repo, checkpointer=saver, thread_state_store=LangGraphThreadStateStore(InMemorySaver()))
     app = SimpleNamespace(state=state)
     request = SimpleNamespace(app=app)
     store = get_thread_state_store(request)
@@ -168,11 +178,22 @@ async def test_goal_reads_and_continuation_share_the_app_store(installed):
     loaded["objective"] = "Changed"
     assert await store.aread_goal("thread") == goal
     assert await store.aread_goal("missing") is None
-    await BatchContinuations(app).source_finished(SimpleNamespace(run_id="run", thread_id="thread", status="cancelled", stop_reason=None))
+    await BatchContinuations(app).source_finished(SimpleNamespace(run_id="run", thread_id="thread", status="interrupted", stop_reason=None))
     repo.suppress_thread_continuations.assert_awaited_once_with("thread", goal_created_at=goal["created_at"])
 
 
-@pytest.mark.parametrize("module", ["gateway/services.py", "gateway/routers/threads.py", "gateway/hitl_approval.py", "gateway/extension_agent_runs.py", "subagent_batches/continuation.py"])
+@pytest.mark.parametrize(
+    "module",
+    [
+        "gateway/services.py",
+        "gateway/routers/threads.py",
+        "gateway/hitl_approval.py",
+        "gateway/extension_agent_runs.py",
+        "gateway/checkpoint_lineage.py",
+        "gateway/share_fork.py",
+        "subagent_batches/continuation.py",
+    ],
+)
 def test_gateway_reads_go_through_thread_state_store(module):
     path = Path(__file__).parents[1] / "app" / module
     tree = ast.parse(path.read_text(encoding="utf-8"))

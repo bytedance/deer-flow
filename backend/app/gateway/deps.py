@@ -1735,10 +1735,7 @@ def get_store(request: Request):
 
 
 def get_app_thread_state_store(app: FastAPI) -> ThreadStateStore:
-    """Resolve the same reader for requests and background continuations."""
-    store = getattr(app.state, "thread_state_store", None)
-    if store is not None:
-        return store
+    """Use the same saver as schema-bound snapshots and checkpoint writes."""
     checkpointer = getattr(app.state, "checkpointer", None)
     if checkpointer is None:
         raise HTTPException(status_code=503, detail="Checkpointer not available")
