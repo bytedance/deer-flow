@@ -10,6 +10,7 @@ import httpx
 from langchain.tools import tool
 
 from deerflow.community.provider_credentials import resolve_api_key
+from deerflow.community.search_filters import domain_list, matches_domain_scope
 from deerflow.community.url_safety import safe_public_result_url
 from deerflow.config import get_app_config
 
@@ -154,7 +155,7 @@ def _search(api_key: str, payload: dict[str, object], query: str) -> tuple[dict[
     return data, None
 
 
-def _get_response(data: dict[str, Any], query: str) -> tuple[dict[str, Any] | None, str | None, str | None]:
+def _get_response(data: dict[str, Any], query: str, *, filters_active: bool) -> tuple[dict[str, Any] | None, str | None, str | None]:
     response = data.get("Response")
     if not isinstance(response, dict):
         logger.error("Tencent Cloud WSA response did not contain a Response object")
@@ -167,19 +168,19 @@ def _get_response(data: dict[str, Any], query: str) -> tuple[dict[str, Any] | No
         code = code if isinstance(code, str) and code else "UnknownError"
         logger.error("Tencent Cloud WSA API returned error code %s (request_id=%s)", code, request_id)
         return None, request_id, _error(f"Tencent Cloud WSA API error: {code}", query, request_id=request_id)
+    # A filtered search can succeed with no pages. Never mistake a malformed error for that case.
+    if filters_active and api_error is not None:
+        logger.error("Tencent Cloud WSA returned non-object Error of type %s", type(api_error).__name__)
+        return None, request_id, _error("Tencent Cloud WSA returned an unexpected response format", query, request_id=request_id)
     return response, request_id, None
 
 
-def _parse_results(response: dict[str, Any], *, max_results: int) -> list[dict[str, Any]] | None:
-    """Return the result rows of a WSA response, or None if malformed.
+def _parse_results(response: dict[str, Any], *, max_results: int, domain_scope: tuple[list[str], list[str]] | None) -> list[dict[str, Any]] | None:
+    """Return up to ``max_results`` matching pages, or None for a malformed response.
 
-    A missing or null ``Pages`` is an empty search. A non-list container, or a
-    non-empty container holding no usable page, is malformed: the caller
-    reports the provider's format error rather than "No results found", which
-    would tell the agent the query legitimately matched nothing — the
-    containment rule the sibling providers already apply (brave, groundroute,
-    tavily, sofya). Individual malformed entries in an otherwise valid
-    container are still skipped so the valid rows survive.
+    Missing or null ``Pages`` counts as an empty search. A non-list value or a
+    non-empty list without a page object is malformed. A valid page still
+    counts toward format validation even when its domain is filtered out.
     """
     pages = response.get("Pages")
     if pages is None:
@@ -189,11 +190,12 @@ def _parse_results(response: dict[str, Any], *, max_results: int) -> list[dict[s
         return None
 
     results: list[dict[str, Any]] = []
+    saw_page_object = False
     for page in pages:
         if isinstance(page, str):
             try:
                 page_data = json.loads(page)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 logger.warning("Skipping malformed Tencent Cloud WSA page entry")
                 continue
         elif isinstance(page, dict):
@@ -209,8 +211,13 @@ def _parse_results(response: dict[str, Any], *, max_results: int) -> list[dict[s
             logger.warning("Skipping Tencent Cloud WSA page entry that is not an object")
             continue
 
-        title = page_data.get("title")
+        saw_page_object = True
         url = page_data.get("url")
+        # Match the original URL before safe_public_result_url strips whitespace.
+        if domain_scope is not None and not matches_domain_scope(url, *domain_scope):
+            continue
+
+        title = page_data.get("title")
         content = page_data.get("content") or page_data.get("passage") or ""
         result = {
             "title": title if isinstance(title, str) else "",
@@ -224,7 +231,7 @@ def _parse_results(response: dict[str, Any], *, max_results: int) -> list[dict[s
         results.append(result)
         if len(results) >= max_results:
             break
-    if pages and not results:
+    if pages and not saw_page_object:
         logger.error("Tencent Cloud WSA returned 'Pages' with no usable page objects")
         return None
     return results
@@ -247,6 +254,13 @@ def web_search_tool(query: str, max_results: int = _DEFAULT_MAX_RESULTS) -> str:
     if not query:
         return _error("Search query must not be empty", query)
 
+    try:
+        include = domain_list(extras, "include_domains")
+        exclude = domain_list(extras, "exclude_domains")
+    except ValueError as exc:
+        logger.error("Invalid Tencent Cloud WSA domain filters: %s", exc)
+        return _error(str(exc), query)
+
     api_key = _get_api_key("web_search", extras=extras)
     if not api_key:
         return _missing_key_error(query, "web_search")
@@ -264,15 +278,16 @@ def web_search_tool(query: str, max_results: int = _DEFAULT_MAX_RESULTS) -> str:
         return error_json
     assert data is not None
 
-    response, request_id, error_json = _get_response(data, query)
+    domain_scope = (include, exclude) if include or exclude else None
+    response, request_id, error_json = _get_response(data, query, filters_active=domain_scope is not None)
     if error_json is not None:
         return error_json
     assert response is not None
 
-    results = _parse_results(response, max_results=max_results)
+    results = _parse_results(response, max_results=max_results, domain_scope=domain_scope)
     if results is None:
         return _error("Tencent Cloud WSA returned an unexpected response format", query, request_id=request_id)
-    if not results:
+    if not results and domain_scope is None:
         return _error("No results found", query, request_id=request_id)
 
     output: dict[str, object] = {

@@ -1119,6 +1119,8 @@ tools:
   #   max_results: 5                 # 1-50; values above 10 request Tencent's Cnt option
   #                                    # (requires a Tencent plan that supports Cnt)
   #   # mode: 0                      # Optional: 0=web, 1=VR, 2=mixed
+  #   # include_domains: [example.com]     # Optional local filters, up to 10 domains per list
+  #   # exclude_domains: [ads.example.com] # Exclusions take priority and cover subdomains
   #   # api_key: $TENCENTCLOUD_WSA_APIKEY  # Optional explicit env-var reference
 
   # Web search tool (DeepSeek server-side search, requires DEEPSEEK_API_KEY)
