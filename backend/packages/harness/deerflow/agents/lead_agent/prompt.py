@@ -29,6 +29,7 @@ from deerflow.tools.builtins.tool_search import get_deferred_tools_prompt_sectio
 
 if TYPE_CHECKING:
     from deerflow.config.app_config import AppConfig
+    from deerflow.extensions import LoadedExtensions
     from deerflow.skills.storage.skill_storage import SkillStorage
 
 logger = logging.getLogger(__name__)
@@ -826,6 +827,7 @@ def _get_memory_context(
     app_config: AppConfig | None = None,
     user_id: str | None = None,
     query: str | None = None,
+    extensions: LoadedExtensions | None = None,
 ) -> str:
     """Get memory context for injection into system prompt.
 
@@ -861,7 +863,12 @@ def _get_memory_context(
         if not config.enabled or not config.injection_enabled:
             return ""
 
-        manager = get_memory_manager()
+        if extensions is not None:
+            from deerflow.extensions import get_agent_build_extensions
+
+            manager = get_memory_manager(extensions=extensions) if extensions is not get_agent_build_extensions() else get_memory_manager()
+        else:
+            manager = get_memory_manager()
         memory_content = manager.get_context(
             user_id=user_id or resolve_runtime_user_id(None),
             agent_name=agent_name,
