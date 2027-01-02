@@ -35,6 +35,12 @@ describe("subagent batch API", () => {
     );
 
     mockedFetch.mockResolvedValueOnce(jsonResponse([]));
+    await fetchSubagentBatches("thread / 1", "batch / 1");
+    expect(mockedFetch).toHaveBeenLastCalledWith(
+      "/api/threads/thread%20%2F%201/subagent-batches?limit=20&before=batch+%2F+1",
+    );
+
+    mockedFetch.mockResolvedValueOnce(jsonResponse([]));
     await fetchSubagentBatchItems("thread / 1", "batch / 1", {
       offset: 100,
       limit: 50,
@@ -54,11 +60,18 @@ describe("subagent batch API", () => {
   it("posts control and failed-item retry actions", async () => {
     mockedFetch
       .mockResolvedValueOnce(jsonResponse({}))
+      .mockResolvedValueOnce(jsonResponse({}))
       .mockResolvedValueOnce(jsonResponse({}));
 
     await controlSubagentBatch("thread-1", "batch-1", "pause");
     expect(mockedFetch).toHaveBeenLastCalledWith(
       "/api/threads/thread-1/subagent-batches/batch-1/pause",
+      { method: "POST" },
+    );
+
+    await controlSubagentBatch("thread / 1", "batch / 1", "approve-preview");
+    expect(mockedFetch).toHaveBeenLastCalledWith(
+      "/api/threads/thread%20%2F%201/subagent-batches/batch%20%2F%201/approve-preview",
       { method: "POST" },
     );
 

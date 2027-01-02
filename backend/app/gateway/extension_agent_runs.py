@@ -19,7 +19,7 @@ from pydantic import TypeAdapter, ValidationError
 from app.gateway.auth_disabled import AUTH_SOURCE_AUTH_DISABLED, AUTH_SOURCE_SESSION, get_auth_disabled_user, is_auth_disabled
 from app.gateway.authz import AuthContext, resolve_route_permissions
 from deerflow.runtime.run_origin import DEERFLOW_ORIGIN_KEY, make_origin
-from deerflow.runtime.user_context import reset_current_user, set_current_user
+from deerflow.runtime.user_context import get_authenticated_user_id, reset_current_user, set_current_user
 from deerflow.utils.thread_id import ThreadId
 
 _THREAD_ID = TypeAdapter(ThreadId)
@@ -105,6 +105,33 @@ class GatewayAgentRunsHost:
         if not isinstance(runs, _BoundAgentRuns) or runs._host is not self or runs._user_id != user_id:
             raise AgentRunError(403, "Cancellation requires the caller's Agent run authority")
         await runs._require_permissions(required_permissions)
+
+    async def authorize_batch_preview(self, submission) -> None:
+        """Require an authenticated owner who can review and resolve the preview."""
+        from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
+
+        runs = submission.preview_authority
+        if isinstance(runs, _BoundAgentRuns) and runs._host is self and runs._user_id == submission.user_id and runs._source == AUTH_SOURCE_SESSION:
+            _, permissions = await runs._resolve_live_permissions()
+        elif runs is None and get_authenticated_user_id() == submission.user_id:
+            # The PAT's scopes already authorized the originating run. The
+            # account's current permissions decide what it can do in the Web UI.
+            user = await self.load_user(submission.user_id) if self.load_user is not None else None
+            if user is None or str(user.id) != submission.user_id or user.needs_setup or getattr(user, "disabled", False):
+                raise AgentRunError(403, "Batch preview approval requires an active Gateway account.")
+            permissions = await resolve_route_permissions(user, is_internal=False)
+        else:
+            raise AgentRunError(403, "Batch preview approval requires a signed-in Gateway account.")
+
+        for permission in ("threads:read", "threads:write"):
+            if permission not in permissions:
+                raise AgentRunError(403, f"Permission denied: {permission}")
+        if not self.active:
+            raise AgentRunError(503, "Agent run host unavailable")
+        thread = await self.app.state.thread_store.get(submission.thread_id, user_id=submission.user_id)
+        incarnation = submission.execution_spec.get(THREAD_INCARNATION_CONTEXT_KEY)
+        if thread is None or not incarnation or incarnation != thread.get("incarnation"):
+            raise AgentRunError(404, "Batch preview approval requires an existing thread owned by the signed-in account.")
 
     async def restore_batch_authority(self, *, user_id: str, grant: dict):
         """Restore a persisted native batch grant with its original permission ceiling."""

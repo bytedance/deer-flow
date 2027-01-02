@@ -24,6 +24,7 @@ rs.mock("@/core/features", () => ({
 
 rs.mock("@/core/i18n/hooks", () => ({
   useI18n: () => ({
+    locale: "en-US",
     t: {
       common: { loading: "Loading", loadMore: "Load more" },
       subagentBatches: {
@@ -38,6 +39,12 @@ rs.mock("@/core/i18n/hooks", () => ({
         pause: "Pause",
         resume: "Resume",
         cancel: "Cancel",
+        heldItem: "Awaiting approval",
+        previewProgress: (succeeded: number, samples: number, held: number) =>
+          `${succeeded} of ${samples} samples succeeded · ${held} awaiting approval`,
+        approvePreview: (held: number) => `Approve remaining ${held} items`,
+        cancelPreview: "Cancel batch",
+        previewTokens: (tokens: string) => `${tokens} recorded tokens`,
         retryItem: "Retry",
         exportResults: "Export JSONL",
         viewResult: "Review result",
@@ -145,6 +152,64 @@ afterEach(() => {
 });
 
 describe("ThreadSubagentBatches capability gating", () => {
+  it.each([
+    { workerRunning: true, succeeded: 5, canApprove: true },
+    { workerRunning: true, succeeded: 4, canApprove: false },
+    { workerRunning: false, succeeded: 5, canApprove: false },
+  ])(
+    "gates preview approval on successful samples and the worker ($canApprove)",
+    async ({ workerRunning, succeeded, canApprove }) => {
+      featureState.workerRunning = workerRunning;
+      batchState.batches = [
+        {
+          ...HISTORICAL_BATCH,
+          total_items: 1000,
+          preview_count: 5,
+          preview_approved_at: null,
+          counts: { ...HISTORICAL_BATCH.counts, succeeded, held: 995 },
+        },
+      ];
+      batchState.itemPages = [
+        [
+          {
+            id: "sample-1",
+            item_key: "record-1",
+            position: 0,
+            status: "succeeded",
+            result_preview: "Stored sample report",
+            token_usage: { total_tokens: 1250 },
+          },
+        ],
+      ];
+      render(<ThreadSubagentBatches threadId="thread-1" />);
+
+      fireEvent.click(screen.getByRole("button", { name: "Batches" }));
+      expect(
+        screen.getByText(
+          `${succeeded} of 5 samples succeeded · 995 awaiting approval`,
+        ),
+      ).toBeDefined();
+      expect(batchState.control).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "View items" }));
+      expect(await screen.findByText("1,250 recorded tokens")).toBeDefined();
+      expect(
+        screen.getByRole("button", { name: "Review result" }),
+      ).toBeDefined();
+
+      const approve = screen.getByRole("button", {
+        name: "Approve remaining 995 items",
+      });
+      expect(approve).toHaveProperty("disabled", !canApprove);
+      if (canApprove) {
+        fireEvent.click(approve);
+        expect(batchState.control).toHaveBeenCalledExactlyOnceWith({
+          batchId: "batch-1",
+          action: "approve-preview",
+        });
+      }
+    },
+  );
+
   it("keeps historical batches readable when the worker is stopped", async () => {
     batchState.batches = [HISTORICAL_BATCH];
     render(<ThreadSubagentBatches threadId="thread-1" />);

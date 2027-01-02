@@ -1057,6 +1057,15 @@ export interface Translations {
     label: string;
     title: string;
     description: string;
+    heldItem: string;
+    previewProgress: (
+      succeeded: number,
+      samples: number,
+      held: number,
+    ) => string;
+    approvePreview: (held: number) => string;
+    cancelPreview: string;
+    previewTokens: (tokens: string) => string;
     followUpPending: string;
     followUpUnknown: string;
     outcomeUnknown: string;

@@ -26,6 +26,8 @@ class SubagentBatchRow(Base):
     max_running_items: Mapped[int] = mapped_column(Integer)
     max_attempts: Mapped[int] = mapped_column(Integer)
     recovery_policy: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    preview_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    preview_approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     execution_spec: Mapped[dict[str, Any]] = mapped_column(JSON)
     continuation_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     continuation_status: Mapped[str | None] = mapped_column(String(24), nullable=True, index=True)

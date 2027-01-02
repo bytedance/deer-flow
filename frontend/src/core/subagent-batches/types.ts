@@ -7,6 +7,7 @@ export type SubagentBatchStatus =
   | "cancelled";
 
 export type SubagentBatchItemStatus =
+  | "held"
   | "pending"
   | "queued"
   | "leased"
@@ -17,9 +18,15 @@ export type SubagentBatchItemStatus =
   | "cancelled";
 
 export type SubagentBatchCounts = Record<
-  Exclude<SubagentBatchItemStatus, "outcome_unknown">,
+  Exclude<SubagentBatchItemStatus, "held" | "outcome_unknown">,
   number
-> & { outcome_unknown?: number };
+> & { held?: number; outcome_unknown?: number };
+
+export type SubagentBatchControlAction =
+  | "pause"
+  | "resume"
+  | "cancel"
+  | "approve-preview";
 
 export type SubagentBatch = {
   id: string;
@@ -31,6 +38,8 @@ export type SubagentBatch = {
   max_running_items: number;
   max_attempts: number;
   recovery_policy?: "retry" | "conservative";
+  preview_count?: number;
+  preview_approved_at?: string | null;
   counts: SubagentBatchCounts;
   created_at: string;
   updated_at: string;
