@@ -18,6 +18,7 @@ import errno
 import hashlib
 import logging
 import math
+import re
 import signal
 import threading
 import time
@@ -25,6 +26,7 @@ import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from pathlib import PureWindowsPath
 from types import SimpleNamespace
 from typing import Any, NoReturn, cast
 
@@ -50,6 +52,7 @@ from deerflow.integrations.lark_cli import (
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.sandbox.acquire_serialization import AcquireSerializer
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError, SandboxRecoveryDeferredError, SandboxRuntimeError
+from deerflow.sandbox.file_operation_lock import canonicalize_local_lock_path
 from deerflow.sandbox.identity import derive_sandbox_scope_token
 from deerflow.sandbox.lease import discard_sandbox_lease_manager, get_sandbox_lease_manager, run_sync_lifecycle_operation
 from deerflow.sandbox.ownership import (
@@ -64,6 +67,7 @@ from deerflow.sandbox.ownership import (
 from deerflow.sandbox.recovery import SandboxFailureEvidence, SandboxInstanceRef, SandboxRecoveryDrainRequired
 from deerflow.sandbox.sandbox import Sandbox
 from deerflow.sandbox.sandbox_provider import SandboxProvider, host_owns_sandbox_shutdown
+from deerflow.sandbox.search import normalize_sandbox_path
 from deerflow.sandbox.warm_pool import (
     DEFAULT_IDLE_TIMEOUT,
     DEFAULT_REPLICAS,
@@ -2160,6 +2164,153 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             on_failure=self._on_client_failure,
         )
 
+    @staticmethod
+    def _normalize_host_lock_path(raw_host: str) -> str:
+        if re.match(r"^[A-Za-z]:[\\/]", raw_host) or raw_host.startswith("\\\\") or "\\" in raw_host:
+            return str(PureWindowsPath(raw_host)).lower()
+        try:
+            return canonicalize_local_lock_path(raw_host)
+        except (OSError, ValueError):
+            return raw_host.rstrip("/") or "/"
+
+    def _shares_thread_data_volume(self) -> bool:
+        """Whether sibling sandboxes for a thread mount the same `/mnt/user-data` volume.
+
+        Unlike ``uses_thread_data_mounts`` (which controls whether the Gateway
+        can see thread files directly on disk), both ``LocalContainerBackend``
+        and ``RemoteSandboxBackend`` mount per-thread ``/mnt/user-data`` storage
+        into each pod for the same ``(user_id, thread_id)``.
+        """
+        return isinstance(self._backend, (LocalContainerBackend, RemoteSandboxBackend)) or self.uses_thread_data_mounts
+
+    def _shared_writable_mounts(
+        self,
+        *,
+        thread_id: str | None = None,
+        user_id: str | None = None,
+        lark_cli_broker: bool | None = None,
+    ) -> tuple[tuple[str, str], ...]:
+        is_remote = isinstance(self._backend, RemoteSandboxBackend)
+        shared_by_container: dict[str, str] = {}
+        effective_user_id = self._effective_acquire_user_id(user_id)
+        if not is_remote:
+            mounts = self._config.get("mounts") or ()
+            built_in_thread_children = (
+                {
+                    f"{VIRTUAL_PATH_PREFIX}/workspace",
+                    f"{VIRTUAL_PATH_PREFIX}/uploads",
+                    f"{VIRTUAL_PATH_PREFIX}/outputs",
+                }
+                if self._shares_thread_data_volume()
+                else set()
+            )
+            for mount in mounts:
+                if isinstance(mount, dict):
+                    read_only = bool(mount.get("read_only", False))
+                    host_path = mount.get("host_path")
+                    container_path = mount.get("container_path")
+                else:
+                    read_only = bool(getattr(mount, "read_only", False))
+                    host_path = getattr(mount, "host_path", None)
+                    container_path = getattr(mount, "container_path", None)
+                if read_only or not host_path or not container_path:
+                    continue
+                normalized_container = normalize_sandbox_path(str(container_path)).rstrip("/") or "/"
+                if normalized_container in built_in_thread_children:
+                    continue
+                shared_by_container[normalized_container] = self._normalize_host_lock_path(str(host_path))
+
+            # For local containers where the backing host directories of built-in
+            # thread-data mounts are known, register them in the same host-path
+            # mount map so a configured writable bind pointing to the same host
+            # directory (e.g. /mnt/project -> host workspace dir) unifies on the
+            # same ("aio-mount", host_path) lock key. Remote backends keep the
+            # thread-scoped fallback since host directories are not local.
+            if thread_id and self.uses_thread_data_mounts:
+                try:
+                    paths = get_paths()
+                    data_thread_id = sandbox_data_thread_id(thread_id)
+                    built_in_host_mounts = (
+                        (f"{VIRTUAL_PATH_PREFIX}/workspace", paths.host_sandbox_work_dir(data_thread_id, user_id=effective_user_id)),
+                        (f"{VIRTUAL_PATH_PREFIX}/uploads", paths.host_sandbox_uploads_dir(data_thread_id, user_id=effective_user_id)),
+                        (f"{VIRTUAL_PATH_PREFIX}/outputs", paths.host_sandbox_outputs_dir(data_thread_id, user_id=effective_user_id)),
+                    )
+                    for container_root, host_dir in built_in_host_mounts:
+                        shared_by_container[container_root] = self._normalize_host_lock_path(str(host_dir))
+                except Exception:
+                    pass
+
+        # Include provider-generated writable per-user mounts (Lark CLI data/locks)
+        # without creating directories on disk during lock wiring. Remote
+        # provisioner-backed sandboxes mount these into the sandbox in Pattern A
+        # (broker mode off) and into the sidecar in Pattern B (lark_cli_broker=True).
+        if not (is_remote and lark_cli_broker is True):
+            try:
+                paths = get_paths()
+                config_dir = paths.host_user_integration_config_dir(effective_user_id, LARK_CLI_INTEGRATION_ID)
+                generated_writable_mounts = (
+                    (join_host_path(config_dir, "locks"), LARK_CLI_SANDBOX_LOCKS_DIR),
+                    (paths.host_user_integration_data_dir(effective_user_id, LARK_CLI_INTEGRATION_ID), LARK_CLI_SANDBOX_DATA_DIR),
+                )
+                for host_path, container_path in generated_writable_mounts:
+                    normalized_container = normalize_sandbox_path(str(container_path)).rstrip("/") or "/"
+                    shared_by_container[normalized_container] = self._normalize_host_lock_path(str(host_path))
+            except Exception:
+                pass
+
+        return tuple(shared_by_container.items())
+
+    def _local_canonicalization_mounts(
+        self,
+        *,
+        thread_id: str | None = None,
+        user_id: str | None = None,
+        shared_mounts: tuple[tuple[str, str], ...] = (),
+    ) -> tuple[tuple[str, str], ...]:
+        """Return Gateway-local container->host mount pairs for symlink canonicalization."""
+        if isinstance(self._backend, RemoteSandboxBackend):
+            return ()
+        local_by_container: dict[str, str] = {}
+        for container_root, host_root in shared_mounts:
+            if "\\" in host_root or re.match(r"^[A-Za-z]:[\\/]", host_root):
+                continue
+            local_by_container[container_root] = host_root
+        if thread_id and self.uses_thread_data_mounts:
+            try:
+                paths = get_paths()
+                effective_user_id = self._effective_acquire_user_id(user_id)
+                data_thread_id = sandbox_data_thread_id(thread_id)
+                thread_local_mounts = (
+                    (f"{VIRTUAL_PATH_PREFIX}/workspace", str(paths.sandbox_work_dir(data_thread_id, user_id=effective_user_id))),
+                    (f"{VIRTUAL_PATH_PREFIX}/uploads", str(paths.sandbox_uploads_dir(data_thread_id, user_id=effective_user_id))),
+                    (f"{VIRTUAL_PATH_PREFIX}/outputs", str(paths.sandbox_outputs_dir(data_thread_id, user_id=effective_user_id))),
+                )
+                for container_root, local_dir in thread_local_mounts:
+                    local_by_container[container_root] = self._normalize_host_lock_path(local_dir)
+            except Exception:
+                pass
+        return tuple(local_by_container.items())
+
+    def _attach_shared_data_scope(self, sandbox: AioSandbox, thread_id: str | None, user_id: str) -> None:
+        if not (isinstance(AioSandbox, type) and isinstance(sandbox, AioSandbox)):
+            return
+        effective_user_id = self._effective_acquire_user_id(user_id)
+        scope = f"thread:{len(effective_user_id)}:{effective_user_id}:{sandbox_data_thread_id(thread_id)}" if thread_id and self._shares_thread_data_volume() else None
+        shared_mounts = self._shared_writable_mounts(
+            thread_id=thread_id,
+            user_id=effective_user_id,
+            lark_cli_broker=sandbox.lark_cli_broker,
+        )
+        sandbox.set_shared_data_scope(
+            scope,
+            shared_mounts=shared_mounts,
+            local_mounts=self._local_canonicalization_mounts(
+                thread_id=thread_id,
+                user_id=effective_user_id,
+                shared_mounts=shared_mounts,
+            ),
+        )
+
     def _reclaim_warm_pool_sandbox(
         self,
         thread_id: str | None,
@@ -2218,6 +2369,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             raise SandboxPolicyReplacementDeferredError(sandbox_id)
         with contextlib.ExitStack() as rollback:
             sandbox = self._new_client(info)
+            self._attach_shared_data_scope(sandbox, thread_id, effective_user_id)
             rollback.callback(sandbox.close_transport)
             with self._lock:
                 if self._being_torn_down_locally(sandbox_id):
@@ -2306,6 +2458,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         if remote is not None:
             remote.probe_discovered(info)
         sandbox = self._new_client(info)
+        self._attach_shared_data_scope(sandbox, thread_id, user_id)
         epoch = None
         try:
             # A previous owner's idle reaper can finish and release its
@@ -2367,11 +2520,13 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         # Creation can return an existing Pod, so cleanup must still respect
         # peer ownership and this provider's active/warm reservations.
         try:
-            self._check_sandbox_reuse_policy(info, self._effective_acquire_user_id(user_id))
+            effective_user_id = self._effective_acquire_user_id(user_id)
+            self._check_sandbox_reuse_policy(info, effective_user_id)
             if info.requires_replacement:
                 raise SandboxPolicyReplacementDeferredError(sandbox_id)
             sandbox = self._new_client(info)
-            key = self._thread_key(thread_id, self._effective_acquire_user_id(user_id)) if thread_id else None
+            self._attach_shared_data_scope(sandbox, thread_id, effective_user_id)
+            key = self._thread_key(thread_id, effective_user_id) if thread_id else None
             if key is not None:
                 with self._lock:
                     self._assert_active_identity_available_locked(sandbox_id, key)

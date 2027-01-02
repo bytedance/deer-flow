@@ -202,6 +202,18 @@ class Sandbox(ABC):
         """
         return path
 
+    def file_operation_lock_key(self, path: str) -> tuple[str, str]:
+        """Return the process-wide lock key serializing mutating file tools on ``path``.
+
+        Defaults to ``(self.id, path)`` so isolated sandboxes that share the
+        same virtual path layout never contend. Subclasses whose distinct
+        sandbox IDs operate on shared underlying files (for example per-skill
+        sandboxes over one thread's workspace or shared host mounts) override
+        this so concurrent agents synchronize on the same backing resource.
+        """
+        sandbox_id = self.id or f"instance:{id(self)}"
+        return sandbox_id, path
+
     @abstractmethod
     def read_file(
         self,

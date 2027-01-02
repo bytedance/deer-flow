@@ -3,6 +3,8 @@ import errno
 import json
 import logging
 import math
+import os
+import posixpath
 import threading
 import time
 import uuid
@@ -16,7 +18,7 @@ from agent_sandbox import Sandbox as AioSandboxClient
 from agent_sandbox.core.api_error import ApiError
 from pydantic import ValidationError
 
-from deerflow.config.paths import VIRTUAL_PATH_PREFIX
+from deerflow.config.paths import VIRTUAL_PATH_PREFIX, join_host_path
 from deerflow.sandbox.command_scope import (
     COMMAND_OWNER_ENV,
     CommandScopeCancelled,
@@ -218,6 +220,147 @@ class AioSandbox(Sandbox):
         self._session_creation_state_lock = threading.Lock()
         self._shell_session_creation_state = _SessionCreationState()
         self._bash_session_creation_state = _SessionCreationState()
+        self._shared_data_scope: str | None = None
+        self._shared_mounts: tuple[tuple[str, str], ...] = ()
+        self._local_mounts: tuple[tuple[str, str], ...] = ()
+
+    def set_shared_data_scope(
+        self,
+        scope: str | None,
+        *,
+        shared_mounts: tuple[tuple[str, str], ...] = (),
+        local_mounts: tuple[tuple[str, str], ...] = (),
+    ) -> None:
+        """Bind this client to shared thread-data and writable host-mount scopes."""
+        self._shared_data_scope = scope
+        self._shared_mounts = tuple(sorted(shared_mounts, key=lambda item: len(item[0]), reverse=True))
+        self._local_mounts = tuple(sorted(local_mounts, key=lambda item: len(item[0]), reverse=True))
+
+    _THREAD_DATA_MOUNT_ROOTS: tuple[str, ...] = (
+        f"{VIRTUAL_PATH_PREFIX}/workspace",
+        f"{VIRTUAL_PATH_PREFIX}/uploads",
+        f"{VIRTUAL_PATH_PREFIX}/outputs",
+    )
+
+    @staticmethod
+    def _match_mount_prefix(norm_path: str, mounts: tuple[tuple[str, str], ...]) -> tuple[str, str, str] | None:
+        for container_root, host_root in mounts:
+            if container_root == "/":
+                return container_root, host_root, norm_path.lstrip("/")
+            if norm_path == container_root:
+                return container_root, host_root, ""
+            if norm_path.startswith(container_root + "/"):
+                return container_root, host_root, norm_path[len(container_root) + 1 :]
+        return None
+
+    def _host_path_to_container_path(self, host_path: str) -> str | None:
+        normalized_host = os.path.normcase(os.path.normpath(host_path))
+        best_match: tuple[int, str] | None = None
+        for container_root, local_root in self._local_mounts:
+            try:
+                real_root = os.path.normcase(os.path.realpath(local_root))
+            except (OSError, ValueError):
+                real_root = os.path.normcase(os.path.normpath(local_root))
+            if normalized_host == real_root:
+                candidate = container_root
+            elif normalized_host.startswith(real_root + os.sep):
+                rel = normalized_host[len(real_root) + 1 :].replace(os.sep, "/")
+                candidate = normalize_sandbox_path(posixpath.join(container_root, rel))
+            else:
+                continue
+            if best_match is None or len(real_root) > best_match[0]:
+                best_match = (len(real_root), candidate)
+        return best_match[1] if best_match is not None else None
+
+    def _canonicalize_lock_path(self, norm_path: str) -> str:
+        """Resolve symlink aliases visible through Gateway-local mounts in container path space."""
+        if not norm_path or not self._local_mounts:
+            return norm_path
+        current = norm_path
+        for _ in range(40):
+            matched = self._match_mount_prefix(current, self._local_mounts)
+            if matched is None:
+                return current
+            container_root, local_root, relative = matched
+            parts = [part for part in relative.split("/") if part]
+            if not parts:
+                return current
+            try:
+                cur_host = os.path.realpath(local_root)
+            except (OSError, ValueError):
+                return current
+            followed = False
+            for idx, part in enumerate(parts):
+                candidate_host = os.path.join(cur_host, part)
+                try:
+                    is_link = os.path.islink(candidate_host)
+                except OSError:
+                    return current
+                if not is_link:
+                    cur_host = candidate_host
+                    continue
+                try:
+                    link_target = os.readlink(candidate_host)
+                except OSError:
+                    return current
+                remaining = parts[idx + 1 :]
+                if link_target.startswith("/"):
+                    next_container = normalize_sandbox_path(posixpath.join(link_target, *remaining))
+                    if self._match_mount_prefix(next_container, self._local_mounts) is None:
+                        mapped = self._host_path_to_container_path(os.path.join(link_target, *remaining))
+                        if mapped is not None:
+                            next_container = mapped
+                else:
+                    cur_container_dir = posixpath.join(container_root, *parts[:idx]) if idx else container_root
+                    next_container = normalize_sandbox_path(posixpath.join(cur_container_dir, link_target, *remaining))
+                current = next_container
+                followed = True
+                break
+            if not followed:
+                return current
+        return norm_path
+
+    def file_operation_lock_key(self, path: str) -> tuple[str, str]:
+        """Share locks on mounted host paths across sandboxes sharing the same backing files.
+
+        - Symlink aliases visible on Gateway-local mounts are canonicalized in
+          container path space before selecting the lock scope so an alias and
+          its backing target serialize on the same lock.
+        - Writable host mounts (configured ``sandbox.mounts`` and provider-generated
+          writable mounts) share ``("aio-mount", backing_path)`` across every
+          container mounting that host directory.
+        - Built-in per-thread ``/mnt/user-data/{workspace,uploads,outputs}``
+          mounts share ``self._shared_data_scope`` across skill-scoped containers
+          of one thread and take precedence over a broader ``/mnt/user-data`` mount
+          (while more-specific nested custom mounts still win by longest prefix).
+        - Container-private paths remain scoped to ``self.id`` so distinct
+          containers never contend on unrelated files.
+        """
+        norm_path = normalize_sandbox_path(path) if path else path
+        if norm_path:
+            norm_path = self._canonicalize_lock_path(norm_path)
+            matched_mount: tuple[str, str] | None = None
+            mount_hit = self._match_mount_prefix(norm_path, self._shared_mounts)
+            if mount_hit is not None:
+                container_root, host_root, relative = mount_hit
+                backing_path = join_host_path(host_root, *relative.split("/")) if relative else host_root
+                if "\\" in host_root:
+                    backing_path = backing_path.lower()
+                matched_mount = (container_root, backing_path)
+
+            matched_thread_root_len = 0
+            if self._shared_data_scope:
+                for thread_root in self._THREAD_DATA_MOUNT_ROOTS:
+                    if norm_path == thread_root or norm_path.startswith(thread_root + "/"):
+                        matched_thread_root_len = len(thread_root)
+                        break
+
+            if matched_mount is not None and len(matched_mount[0]) >= matched_thread_root_len:
+                return ("aio-mount", matched_mount[1])
+            if self._shared_data_scope and (matched_thread_root_len > 0 or is_user_data_path(norm_path)):
+                return (self._shared_data_scope, norm_path)
+        sandbox_id = self.id or f"instance:{id(self)}"
+        return (sandbox_id, norm_path)
 
     @contextmanager
     def _admit_operation(self):

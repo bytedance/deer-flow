@@ -95,8 +95,9 @@ run; portable string assertions do not replace it.
   On e2b and Tenki, searching `/mnt/user-data` treats the whole backing home
   (including nested skills) as user data. Searching the home path directly
   keeps the repository filter.
-- Same-path write serialization is scoped to `(sandbox.id, path)`. Two isolated
-  sandboxes use the same virtual paths and must not contend.
+- Write locks use `Sandbox.file_operation_lock_key()`: `(sandbox.id, path)` for
+  isolated sandboxes, canonical host path for local, shared thread scope for AIO
+  `/mnt/user-data` mounts.
 
 ## Adding a provider
 

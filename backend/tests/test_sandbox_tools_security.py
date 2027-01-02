@@ -2254,6 +2254,227 @@ def test_file_operation_lock_memory_cleanup() -> None:
     assert lock_key not in _FILE_OPERATION_LOCKS
 
 
+def test_str_replace_serializes_concurrent_edits_across_skill_scoped_local_sandboxes(tmp_path, monkeypatch) -> None:
+    """Concurrent str_replace edits across distinct skill-scoped sandboxes must not lose updates."""
+    import threading
+
+    from deerflow.sandbox import tools as tools_module
+    from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
+
+    workspace = tmp_path / "threads" / "t1" / "user-data" / "workspace"
+    uploads = tmp_path / "threads" / "t1" / "user-data" / "uploads"
+    outputs = tmp_path / "threads" / "t1" / "user-data" / "outputs"
+    for directory in (workspace, uploads, outputs):
+        directory.mkdir(parents=True)
+
+    shared_file = workspace / "shared.txt"
+    shared_file.write_text("alpha=0\nbeta=0\n", encoding="utf-8", newline="\n")
+
+    mappings = [
+        PathMapping(container_path="/mnt/user-data/workspace", local_path=str(workspace)),
+        PathMapping(container_path="/mnt/user-data/uploads", local_path=str(uploads)),
+        PathMapping(container_path="/mnt/user-data/outputs", local_path=str(outputs)),
+    ]
+    sandbox_a = LocalSandbox("local:alice:skill.alpha", path_mappings=mappings)
+    sandbox_b = LocalSandbox("local:alice:skill.beta", path_mappings=mappings)
+    sandboxes = {sandbox_a.id: sandbox_a, sandbox_b.id: sandbox_b}
+
+    a_read_started = threading.Event()
+    b_reached_lock = threading.Event()
+    b_read_entered = threading.Event()
+    release_a = threading.Event()
+
+    orig_read_a = sandbox_a.read_file
+    orig_read_b = sandbox_b.read_file
+
+    def tracked_read_a(path: str, start_line: int | None = None, end_line: int | None = None) -> str:
+        content = orig_read_a(path, start_line=start_line, end_line=end_line)
+        a_read_started.set()
+        assert release_a.wait(timeout=5), "timed out waiting to release agent A"
+        return content
+
+    def tracked_read_b(path: str, start_line: int | None = None, end_line: int | None = None) -> str:
+        b_read_entered.set()
+        return orig_read_b(path, start_line=start_line, end_line=end_line)
+
+    sandbox_a.read_file = tracked_read_a  # type: ignore[method-assign]
+    sandbox_b.read_file = tracked_read_b  # type: ignore[method-assign]
+
+    orig_get_lock = tools_module.get_file_operation_lock
+    observed_locks: dict[str, threading.Lock] = {}
+
+    def observe_lock(sandbox, path: str):
+        lock = orig_get_lock(sandbox, path)
+        observed_locks[sandbox.id] = lock
+        if sandbox is sandbox_b:
+            b_reached_lock.set()
+        return lock
+
+    monkeypatch.setattr(tools_module, "get_file_operation_lock", observe_lock)
+    monkeypatch.setattr(tools_module, "ensure_sandbox_initialized", lambda rt: sandboxes[rt.state["sandbox"]["sandbox_id"]])
+    monkeypatch.setattr(tools_module, "ensure_thread_directories_exist", lambda rt: None)
+
+    thread_data = {
+        "workspace_path": str(workspace),
+        "uploads_path": str(uploads),
+        "outputs_path": str(outputs),
+    }
+    runtime_a = SimpleNamespace(
+        state={"sandbox": {"sandbox_id": sandbox_a.id}, "thread_data": thread_data},
+        context={"thread_id": "t1"},
+        config={},
+        tool_call_id="call-a",
+    )
+    runtime_b = SimpleNamespace(
+        state={"sandbox": {"sandbox_id": sandbox_b.id}, "thread_data": thread_data},
+        context={"thread_id": "t1"},
+        config={},
+        tool_call_id="call-b",
+    )
+
+    results: dict[str, object] = {}
+    errors: list[BaseException] = []
+
+    def run_edit(key: str, runtime, old_str: str, new_str: str) -> None:
+        try:
+            results[key] = str_replace_tool.func(
+                runtime=runtime,
+                path="/mnt/user-data/workspace/shared.txt",
+                old_str=old_str,
+                new_str=new_str,
+                description=f"edit {key}",
+            )
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    thread_a = threading.Thread(target=run_edit, args=("a", runtime_a, "alpha=0", "alpha=1"))
+    thread_b = threading.Thread(target=run_edit, args=("b", runtime_b, "beta=0", "beta=1"))
+    thread_a.start()
+    try:
+        assert a_read_started.wait(timeout=5), "agent A did not enter read_file"
+        thread_b.start()
+        assert b_reached_lock.wait(timeout=5), "agent B did not reach file operation lock"
+        assert observed_locks[sandbox_b.id] is observed_locks[sandbox_a.id]
+        assert observed_locks[sandbox_a.id].locked()
+        assert not b_read_entered.is_set()
+    finally:
+        release_a.set()
+        thread_a.join(timeout=5)
+        if thread_b.is_alive():
+            thread_b.join(timeout=5)
+
+    assert not errors
+    assert results == {"a": "OK", "b": "OK"}
+    assert shared_file.read_text(encoding="utf-8") == "alpha=1\nbeta=1\n"
+
+
+def test_local_sandbox_file_operation_lock_keys_share_backing_file_and_isolate_threads(tmp_path) -> None:
+    """LocalSandbox locks align on canonical host paths across skill scopes and custom mounts."""
+    from deerflow.sandbox.file_operation_lock import get_file_operation_lock
+    from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
+
+    ws_t1 = tmp_path / "t1" / "workspace"
+    ws_t2 = tmp_path / "t2" / "workspace"
+    shared_mount = tmp_path / "project"
+    for directory in (ws_t1, ws_t2, shared_mount):
+        directory.mkdir(parents=True)
+
+    sb_t1_a = LocalSandbox(
+        "local:alice:skill.alpha",
+        path_mappings=[
+            PathMapping(container_path="/mnt/user-data/workspace", local_path=str(ws_t1)),
+            PathMapping(container_path="/mnt/project", local_path=str(shared_mount)),
+        ],
+    )
+    sb_t1_b = LocalSandbox(
+        "local:alice:skill.beta",
+        path_mappings=[
+            PathMapping(container_path="/mnt/user-data/workspace", local_path=str(ws_t1)),
+            PathMapping(container_path="/mnt/project", local_path=str(shared_mount)),
+        ],
+    )
+    sb_t2 = LocalSandbox(
+        "local:alice:t2",
+        path_mappings=[
+            PathMapping(container_path="/mnt/user-data/workspace", local_path=str(ws_t2)),
+            PathMapping(container_path="/mnt/project", local_path=str(shared_mount)),
+        ],
+    )
+
+    lock_virtual_a = get_file_operation_lock(sb_t1_a, "/mnt/user-data/workspace/shared.txt")
+    lock_virtual_b = get_file_operation_lock(sb_t1_b, "/mnt/user-data/workspace/./shared.txt")
+    lock_host_b = get_file_operation_lock(sb_t1_b, str(ws_t1 / "shared.txt"))
+    lock_other_thread = get_file_operation_lock(sb_t2, "/mnt/user-data/workspace/shared.txt")
+
+    assert lock_virtual_a is lock_virtual_b
+    assert lock_virtual_a is lock_host_b
+    assert lock_virtual_a is not lock_other_thread
+
+    lock_mount_t1 = get_file_operation_lock(sb_t1_a, "/mnt/project/app.py")
+    lock_mount_t2 = get_file_operation_lock(sb_t2, "/mnt/project/./app.py")
+    assert lock_mount_t1 is lock_mount_t2
+
+
+def test_local_sandbox_file_operation_lock_respects_filesystem_case_sensitivity(tmp_path) -> None:
+    """Local file locks unify case aliases on case-insensitive volumes and separate distinct files on case-sensitive ones."""
+    from deerflow.sandbox.file_operation_lock import get_file_operation_lock
+    from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    lower_file = ws / "shared.txt"
+    upper_file = ws / "SHARED.TXT"
+    lower_file.write_text("alpha=0\nbeta=0\n", encoding="utf-8")
+
+    try:
+        is_case_insensitive = os.path.samefile(lower_file, upper_file)
+    except OSError:
+        is_case_insensitive = False
+
+    sb_a = LocalSandbox(
+        "local:alice:skill.alpha",
+        path_mappings=[PathMapping(container_path="/mnt/user-data/workspace", local_path=str(ws))],
+    )
+    sb_b = LocalSandbox(
+        "local:alice:skill.beta",
+        path_mappings=[PathMapping(container_path="/mnt/user-data/workspace", local_path=str(ws))],
+    )
+
+    lock_lower = get_file_operation_lock(sb_a, "/mnt/user-data/workspace/shared.txt")
+    lock_upper = get_file_operation_lock(sb_b, "/mnt/user-data/workspace/SHARED.TXT")
+    lock_new_lower = get_file_operation_lock(sb_a, "/mnt/user-data/workspace/new.txt")
+    lock_new_upper = get_file_operation_lock(sb_b, "/mnt/user-data/workspace/NEW.TXT")
+
+    if is_case_insensitive:
+        assert lock_lower is lock_upper
+        assert lock_new_lower is lock_new_upper
+    else:
+        upper_file.write_text("distinct\n", encoding="utf-8")
+        assert not os.path.samefile(lower_file, upper_file)
+        assert lock_lower is not lock_upper
+        assert lock_new_lower is not lock_new_upper
+
+
+def test_local_sandbox_file_operation_lock_case_sensitivity_branches(tmp_path, monkeypatch) -> None:
+    """Exercise both case-insensitive and case-sensitive canonicalization branches regardless of host FS."""
+    from deerflow.sandbox import file_operation_lock as lock_mod
+    from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "shared.txt").write_text("data", encoding="utf-8")
+    sb = LocalSandbox(
+        "local:alice:skill.alpha",
+        path_mappings=[PathMapping(container_path="/mnt/user-data/workspace", local_path=str(ws))],
+    )
+
+    monkeypatch.setattr(lock_mod.os.path, "samefile", lambda _a, _b: True)
+    assert sb.file_operation_lock_key("/mnt/user-data/workspace/shared.txt") == sb.file_operation_lock_key("/mnt/user-data/workspace/SHARED.TXT")
+
+    monkeypatch.setattr(lock_mod.os.path, "samefile", lambda _a, _b: False)
+    assert sb.file_operation_lock_key("/mnt/user-data/workspace/shared.txt") != sb.file_operation_lock_key("/mnt/user-data/workspace/SHARED.TXT")
+
+
 @pytest.mark.parametrize(
     "path",
     [

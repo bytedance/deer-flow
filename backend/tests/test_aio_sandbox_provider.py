@@ -790,6 +790,171 @@ def test_subagent_skill_scope_keeps_aio_data_mounts_on_the_parent_thread(tmp_pat
     assert set(provider._get_skills_mounts(scope, user_id=user_id)) == {(str(root / category), f"/mnt/skills/{category}", True) for category in categories}
 
 
+def test_subagent_skill_scope_shares_aio_file_operation_lock_for_thread_data(tmp_path, monkeypatch):
+    import threading
+
+    from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
+    from deerflow.sandbox.file_operation_lock import get_file_operation_lock
+
+    def _build_provider(*, thread_data_mounts: bool | None, mounts=(), remote_backend: bool = False):
+        from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
+
+        p = _make_provider(tmp_path)
+        p._config["thread_data_mounts"] = thread_data_mounts
+        p._config["mounts"] = list(mounts)
+        if remote_backend:
+            p._backend = RemoteSandboxBackend.__new__(RemoteSandboxBackend)
+        p._lock = threading.Lock()
+        p._sandbox_infos = {}
+        p._warm_pool = {}
+        p._thread_sandboxes = {}
+        p._last_activity = {}
+        p._acquire_inflight = {}
+        monkeypatch.setattr(p, "_check_sandbox_reuse_policy", lambda info, user_id: None)
+        monkeypatch.setattr(p, "_publish_ownership", lambda sandbox_id: 1)
+        return p
+
+    shared_host_dir = tmp_path / "shared-project"
+    shared_user_data_root = tmp_path / "shared-user-data-root"
+    shared_user_data_dir = tmp_path / "shared-user-data"
+    readonly_host_dir = tmp_path / "readonly-data"
+    shared_host_dir.mkdir()
+    shared_user_data_root.mkdir()
+    shared_user_data_dir.mkdir()
+    readonly_host_dir.mkdir()
+    configured_mounts = [
+        SimpleNamespace(host_path=str(shared_host_dir), container_path="/mnt/project", read_only=False),
+        SimpleNamespace(host_path=str(shared_user_data_root), container_path="/mnt/user-data", read_only=False),
+        SimpleNamespace(host_path=str(shared_user_data_dir), container_path="/mnt/user-data/shared", read_only=False),
+        SimpleNamespace(host_path=str(readonly_host_dir), container_path="/mnt/readonly", read_only=True),
+    ]
+    provider = _build_provider(thread_data_mounts=True, mounts=configured_mounts)
+
+    thread_id = "thread-shared"
+    scope_b = SkillSandboxScope(thread_id, {"specialist"})
+
+    id_a = provider._register_created_sandbox(
+        thread_id,
+        "aio-lead-1",
+        SandboxInfo(sandbox_id="aio-lead-1", sandbox_url="http://127.0.0.1:8081"),
+        user_id="alice",
+    )
+    id_b = provider._register_created_sandbox(
+        scope_b,
+        "aio-sub-1",
+        SandboxInfo(sandbox_id="aio-sub-1", sandbox_url="http://127.0.0.1:8082"),
+        user_id="alice",
+    )
+    id_other_thread = provider._register_created_sandbox(
+        "thread-other",
+        "aio-other-thread",
+        SandboxInfo(sandbox_id="aio-other-thread", sandbox_url="http://127.0.0.1:8083"),
+        user_id="alice",
+    )
+    id_other_user = provider._register_created_sandbox(
+        thread_id,
+        "aio-other-user",
+        SandboxInfo(sandbox_id="aio-other-user", sandbox_url="http://127.0.0.1:8084"),
+        user_id="bob",
+    )
+
+    sandbox_a = provider.get(id_a)
+    sandbox_b = provider.get(id_b)
+    sandbox_other_thread = provider.get(id_other_thread)
+    sandbox_other_user = provider.get(id_other_user)
+    assert sandbox_a is not None
+    assert sandbox_b is not None
+    assert sandbox_other_thread is not None
+    assert sandbox_other_user is not None
+
+    lock_a = get_file_operation_lock(sandbox_a, "/mnt/user-data/workspace/shared.txt")
+    lock_b = get_file_operation_lock(sandbox_b, "//mnt/user-data/workspace/./shared.txt")
+    assert lock_a is lock_b
+    assert lock_a is not get_file_operation_lock(sandbox_other_thread, "/mnt/user-data/workspace/shared.txt")
+    assert lock_a is not get_file_operation_lock(sandbox_other_user, "/mnt/user-data/workspace/shared.txt")
+    # Writable shared host mounts synchronize across skill-scoped and cross-thread containers,
+    # including exact /mnt/user-data mounts (for paths outside built-in workspace/uploads/outputs)
+    # and custom mounts nested below /mnt/user-data.
+    mount_lock_a = get_file_operation_lock(sandbox_a, "/mnt/project/app.py")
+    assert mount_lock_a is get_file_operation_lock(sandbox_b, "//mnt/project/./app.py")
+    assert mount_lock_a is get_file_operation_lock(sandbox_other_thread, "/mnt/project/app.py")
+    exact_root_lock = get_file_operation_lock(sandbox_a, "/mnt/user-data/extra.txt")
+    assert exact_root_lock is get_file_operation_lock(sandbox_other_thread, "//mnt/user-data/./extra.txt")
+    assert exact_root_lock is get_file_operation_lock(sandbox_other_user, "/mnt/user-data/extra.txt")
+    user_data_mount_lock = get_file_operation_lock(sandbox_a, "/mnt/user-data/shared/notes.md")
+    assert user_data_mount_lock is get_file_operation_lock(sandbox_other_thread, "//mnt/user-data/shared/./notes.md")
+    assert user_data_mount_lock is get_file_operation_lock(sandbox_other_user, "/mnt/user-data/shared/notes.md")
+    assert user_data_mount_lock is not exact_root_lock
+    # Provider-generated writable per-user mounts (Lark CLI data/locks) synchronize
+    # across same-user containers and stay isolated across users.
+    lark_lock_a = get_file_operation_lock(sandbox_a, "/mnt/integrations/lark-cli/data/tokens.json")
+    assert lark_lock_a is get_file_operation_lock(sandbox_b, "/mnt/integrations/lark-cli/data/tokens.json")
+    assert lark_lock_a is get_file_operation_lock(sandbox_other_thread, "/mnt/integrations/lark-cli/data/tokens.json")
+    assert lark_lock_a is not get_file_operation_lock(sandbox_other_user, "/mnt/integrations/lark-cli/data/tokens.json")
+    # Read-only mounts and container-private files stay isolated per sandbox container.
+    assert get_file_operation_lock(sandbox_a, "/mnt/readonly/data.txt") is not get_file_operation_lock(sandbox_b, "/mnt/readonly/data.txt")
+    assert get_file_operation_lock(sandbox_a, "/tmp/scratch.txt") is not get_file_operation_lock(sandbox_b, "/tmp/scratch.txt")
+
+    # On a remote provisioner backend with default thread_data_mounts=None
+    # (uses_thread_data_mounts=False), sibling pods for the same thread still
+    # mount the shared per-thread /mnt/user-data volume and Pattern A Lark CLI
+    # mounts, while local config.mounts and Pattern B broker mounts stay isolated.
+    remote_provider = _build_provider(thread_data_mounts=None, mounts=configured_mounts, remote_backend=True)
+    assert remote_provider.uses_thread_data_mounts is False
+    rid_a = remote_provider._register_created_sandbox(
+        thread_id,
+        "aio-remote-1",
+        SandboxInfo(sandbox_id="aio-remote-1", sandbox_url="http://127.0.0.1:8091", lark_cli_broker=False),
+        user_id="alice",
+    )
+    rid_b = remote_provider._register_created_sandbox(
+        scope_b,
+        "aio-remote-2",
+        SandboxInfo(sandbox_id="aio-remote-2", sandbox_url="http://127.0.0.1:8092", lark_cli_broker=False),
+        user_id="alice",
+    )
+    rid_other = remote_provider._register_created_sandbox(
+        "thread-broker",
+        "aio-remote-broker",
+        SandboxInfo(sandbox_id="aio-remote-broker", sandbox_url="http://127.0.0.1:8093", lark_cli_broker=True),
+        user_id="alice",
+    )
+    remote_a = remote_provider.get(rid_a)
+    remote_b = remote_provider.get(rid_b)
+    remote_broker = remote_provider.get(rid_other)
+    assert remote_a is not None
+    assert remote_b is not None
+    assert remote_broker is not None
+    remote_thread_lock = get_file_operation_lock(remote_a, "/mnt/user-data/workspace/shared.txt")
+    assert remote_thread_lock is get_file_operation_lock(remote_b, "//mnt/user-data/workspace/./shared.txt")
+    assert remote_thread_lock is not get_file_operation_lock(remote_broker, "/mnt/user-data/workspace/shared.txt")
+    assert get_file_operation_lock(remote_a, "/mnt/project/app.py") is not get_file_operation_lock(remote_b, "/mnt/project/app.py")
+    remote_lark_lock = get_file_operation_lock(remote_a, "/mnt/integrations/lark-cli/data/tokens.json")
+    assert remote_lark_lock is get_file_operation_lock(remote_b, "/mnt/integrations/lark-cli/data/tokens.json")
+    assert remote_lark_lock is not get_file_operation_lock(remote_broker, "/mnt/integrations/lark-cli/data/tokens.json")
+
+    # Non-local/non-remote custom backends with thread_data_mounts=False stay isolated.
+    isolated_provider = _build_provider(thread_data_mounts=False, mounts=())
+    isolated_provider._backend = SimpleNamespace()
+    iso_a_id = isolated_provider._register_created_sandbox(
+        thread_id,
+        "aio-iso-1",
+        SandboxInfo(sandbox_id="aio-iso-1", sandbox_url="http://127.0.0.1:8094"),
+        user_id="alice",
+    )
+    iso_b_id = isolated_provider._register_created_sandbox(
+        scope_b,
+        "aio-iso-2",
+        SandboxInfo(sandbox_id="aio-iso-2", sandbox_url="http://127.0.0.1:8095"),
+        user_id="alice",
+    )
+    iso_a = isolated_provider.get(iso_a_id)
+    iso_b = isolated_provider.get(iso_b_id)
+    assert iso_a is not None
+    assert iso_b is not None
+    assert get_file_operation_lock(iso_a, "/mnt/user-data/workspace/shared.txt") is not get_file_operation_lock(iso_b, "/mnt/user-data/workspace/shared.txt")
+
+
 def test_policy_scoped_sandbox_identity_changes_with_skills_container_root(
     tmp_path,
     monkeypatch,
@@ -5889,3 +6054,133 @@ def test_deterministic_sandbox_id_matches_shared_identity():
 
     aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
     assert aio_mod.AioSandboxProvider._deterministic_sandbox_id("t-1", "u-1") == derive_sandbox_scope_token(user_id="u-1", thread_id="t-1")
+
+
+def test_aio_sandbox_file_operation_lock_key_canonicalizes_symlink_aliases(tmp_path):
+    """Symlink aliases inside local AIO mounts resolve to their target's lock key."""
+    from deerflow.community.aio_sandbox.aio_sandbox import AioSandbox
+    from deerflow.sandbox.file_operation_lock import get_file_operation_lock
+
+    work_dir = tmp_path / "user-data" / "workspace"
+    uploads_dir = tmp_path / "user-data" / "uploads"
+    custom_dir = tmp_path / "shared-custom"
+    work_dir.mkdir(parents=True)
+    uploads_dir.mkdir(parents=True)
+    custom_dir.mkdir(parents=True)
+
+    target_upload = uploads_dir / "doc.txt"
+    target_upload.write_text("hello")
+    target_custom = custom_dir / "team.txt"
+    target_custom.write_text("shared")
+
+    # Container-absolute symlink, relative symlink, custom-mount symlink, escape symlink, and cycle.
+    (work_dir / "abs-alias.txt").symlink_to("/mnt/user-data/uploads/doc.txt")
+    (work_dir / "rel-alias.txt").symlink_to("../uploads/doc.txt")
+    (work_dir / "uploads-dir").symlink_to("/mnt/user-data/uploads")
+    (work_dir / "custom-alias.txt").symlink_to("/shared/team.txt")
+    (work_dir / "escape-alias.txt").symlink_to("/tmp/private.txt")
+    (work_dir / "loop-a").symlink_to("loop-b")
+    (work_dir / "loop-b").symlink_to("loop-a")
+
+    shared_mounts = (("/shared", str(custom_dir.resolve())),)
+    local_mounts = (
+        ("/shared", str(custom_dir.resolve())),
+        ("/mnt/user-data/workspace", str(work_dir.resolve())),
+        ("/mnt/user-data/uploads", str(uploads_dir.resolve())),
+    )
+
+    lead = AioSandbox(id="sb-lead", base_url="http://localhost:8080")
+    sub = AioSandbox(id="sb-sub", base_url="http://localhost:8081")
+    for sb in (lead, sub):
+        sb.set_shared_data_scope("thread:2:u1:t1", shared_mounts=shared_mounts, local_mounts=local_mounts)
+
+    direct_key = lead.file_operation_lock_key("/mnt/user-data/uploads/doc.txt")
+    assert lead.file_operation_lock_key("/mnt/user-data/workspace/abs-alias.txt") == direct_key
+    assert sub.file_operation_lock_key("/mnt/user-data/workspace/rel-alias.txt") == direct_key
+    assert sub.file_operation_lock_key("/mnt/user-data/workspace/uploads-dir/doc.txt") == direct_key
+    assert get_file_operation_lock(lead, "/mnt/user-data/workspace/abs-alias.txt") is get_file_operation_lock(sub, "/mnt/user-data/uploads/doc.txt")
+
+    # Symlink into a custom writable mount selects the shared aio-mount lock key.
+    assert lead.file_operation_lock_key("/mnt/user-data/workspace/custom-alias.txt") == sub.file_operation_lock_key("/shared/team.txt")
+    assert lead.file_operation_lock_key("/mnt/user-data/workspace/custom-alias.txt")[0] == "aio-mount"
+
+    # Symlink to a container-private path isolates the lock to each sandbox.
+    assert lead.file_operation_lock_key("/mnt/user-data/workspace/escape-alias.txt") == ("sb-lead", "/tmp/private.txt")
+    assert sub.file_operation_lock_key("/mnt/user-data/workspace/escape-alias.txt") == ("sb-sub", "/tmp/private.txt")
+
+    # Symlink loops terminate gracefully and fall back to the normalized virtual path.
+    assert lead.file_operation_lock_key("/mnt/user-data/workspace/loop-a") == ("thread:2:u1:t1", "/mnt/user-data/workspace/loop-a")
+
+
+def test_aio_sandbox_unifies_builtin_thread_mount_and_configured_local_bind_lock_keys(tmp_path, monkeypatch):
+    """Local AIO built-in thread mounts and configured binds to the same host dir share one lock; remote keeps thread fallback."""
+    from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
+    from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
+    from deerflow.sandbox.file_operation_lock import get_file_operation_lock
+
+    thread_id = "thread-unified"
+    user_id = "alice"
+    provider = _make_provider(tmp_path)
+    provider._config["thread_data_mounts"] = True
+    workspace_host_dir = next(host_dir for host_dir, container_path, _ro in provider._get_thread_mounts(thread_id, user_id=user_id) if container_path == "/mnt/user-data/workspace")
+    provider._config["mounts"] = [
+        SimpleNamespace(host_path=workspace_host_dir, container_path="/mnt/project", read_only=False),
+    ]
+    provider._lock = threading.Lock()
+    provider._sandbox_infos = {}
+    provider._warm_pool = {}
+    provider._thread_sandboxes = {}
+    provider._last_activity = {}
+    provider._acquire_inflight = {}
+    monkeypatch.setattr(provider, "_check_sandbox_reuse_policy", lambda info, uid: None)
+    monkeypatch.setattr(provider, "_publish_ownership", lambda sandbox_id: 1)
+
+    sb_a_id = provider._register_created_sandbox(
+        thread_id,
+        "aio-local-a",
+        SandboxInfo(sandbox_id="aio-local-a", sandbox_url="http://127.0.0.1:8101"),
+        user_id=user_id,
+    )
+    sb_b_id = provider._register_created_sandbox(
+        SkillSandboxScope(thread_id, {"specialist"}),
+        "aio-local-b",
+        SandboxInfo(sandbox_id="aio-local-b", sandbox_url="http://127.0.0.1:8102"),
+        user_id=user_id,
+    )
+    sb_a = provider.get(sb_a_id)
+    sb_b = provider.get(sb_b_id)
+    assert sb_a is not None and sb_b is not None
+
+    ws_key = sb_a.file_operation_lock_key("/mnt/user-data/workspace/a.txt")
+    bind_key = sb_b.file_operation_lock_key("/mnt/project/a.txt")
+    assert ws_key[0] == "aio-mount"
+    assert ws_key == bind_key
+    ws_lock = get_file_operation_lock(sb_a, "/mnt/user-data/workspace/a.txt")
+    bind_lock = get_file_operation_lock(sb_b, "/mnt/project/a.txt")
+    assert ws_lock is bind_lock
+    with ws_lock:
+        assert not bind_lock.acquire(blocking=False)
+
+    # Remote backends cannot see host paths and keep the thread-scoped fallback.
+    remote_provider = _make_provider(tmp_path)
+    remote_provider._config["thread_data_mounts"] = None
+    remote_provider._config["mounts"] = provider._config["mounts"]
+    remote_provider._backend = RemoteSandboxBackend.__new__(RemoteSandboxBackend)
+    remote_provider._lock = threading.Lock()
+    remote_provider._sandbox_infos = {}
+    remote_provider._warm_pool = {}
+    remote_provider._thread_sandboxes = {}
+    remote_provider._last_activity = {}
+    remote_provider._acquire_inflight = {}
+    monkeypatch.setattr(remote_provider, "_check_sandbox_reuse_policy", lambda info, uid: None)
+    monkeypatch.setattr(remote_provider, "_publish_ownership", lambda sandbox_id: 1)
+
+    remote_id = remote_provider._register_created_sandbox(
+        thread_id,
+        "aio-remote-u",
+        SandboxInfo(sandbox_id="aio-remote-u", sandbox_url="http://127.0.0.1:8103"),
+        user_id=user_id,
+    )
+    remote_sb = remote_provider.get(remote_id)
+    assert remote_sb is not None
+    assert remote_sb.file_operation_lock_key("/mnt/user-data/workspace/a.txt")[0].startswith("thread:")
