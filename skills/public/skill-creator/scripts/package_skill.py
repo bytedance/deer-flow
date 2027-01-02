@@ -11,6 +11,7 @@ Example:
 """
 
 import fnmatch
+import io
 import stat
 import sys
 import tempfile
@@ -178,4 +179,12 @@ def main():
 
 
 if __name__ == "__main__":
+    # Windows pipes may not support progress symbols or filenames.
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if callable(reconfigure):
+        try:
+            reconfigure(errors="backslashreplace")
+        except (io.UnsupportedOperation, NotImplementedError, TypeError):
+            # Some writable streams have fixed settings or reject the errors keyword.
+            pass
     main()
