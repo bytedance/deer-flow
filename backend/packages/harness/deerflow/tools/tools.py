@@ -179,6 +179,7 @@ def get_available_tools(
     mcp_browser_user: str | None = None,
     mcp_user_id: str | None | _AutoSentinel = AUTO,
     mcp_discovery_status: McpDiscoveryStatus | None = None,
+    mcp_installations: dict[str, str] | None = None,
     include_computer_tools: bool = False,
     personal_mcp_user_id: str | None | _AutoSentinel = AUTO,
 ) -> list[BaseTool]:
@@ -299,8 +300,11 @@ def get_available_tools(
     # made through the Gateway API (which runs in a separate process) are immediately
     # reflected when loading MCP tools.
     mcp_tools = []
-    if include_mcp:
+    if mcp_discovery_status is not None and mcp_plugins == []:
+        mcp_discovery_status["complete"] = True
+    if include_mcp and mcp_plugins != []:
         try:
+            from deerflow.capabilities.runtime import combined_mcp_config, installation_id
             from deerflow.config.extensions_config import ExtensionsConfig
             from deerflow.mcp.cache import get_deployment_catalog, refresh_mcp_cache_if_active, select_deployment_tools
             from deerflow.mcp.user_tools import get_user_mcp_tools, resolve_mcp_selection
@@ -408,16 +412,27 @@ def get_available_tools(
                     from deerflow.mcp.tools import get_browser_mcp_tools
 
                     mcp_tools.extend(make_sync_tool_wrapper(get_browser_mcp_tools, "browser MCP discovery")(extensions_config, mcp_browser_user, selected))
+                if mcp_installations is not None:
+                    from deerflow.tools.mcp_metadata import get_mcp_source
+
+                    servers = combined_mcp_config(extensions_config, selection.personal).mcp_servers
+                    for tool in mcp_tools:
+                        if (source := get_mcp_source(tool)) and (name := source["server_name"]) in servers:
+                            mcp_installations[name] = installation_id(name, servers[name].model_dump())
         except ImportError:
             if mcp_discovery_status is not None:
                 mcp_discovery_status["complete"] = False
             logger.warning("MCP module not available. Install 'langchain-mcp-adapters' package to enable MCP tools.")
+            if mcp_plugins is not None:
+                mcp_tools = []
         except Exception:
             if mcp_discovery_status is not None:
                 mcp_discovery_status["complete"] = False
             # Tool caching, pool cleanup and plugin filtering raise ordinary
             # exceptions whose messages are safe and needed for debugging.
             logger.exception("Failed to get cached MCP tools")
+            if mcp_plugins is not None:
+                mcp_tools = []
 
     # Add invoke_acp_agent tool if any ACP agents are configured
     acp_tools: list[BaseTool] = []

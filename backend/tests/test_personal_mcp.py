@@ -205,20 +205,62 @@ def test_catalog_listing_and_installation_respect_owner(personal_client, monkeyp
         assert "Bearer alice" not in response.text
 
 
+def test_same_name_legacy_mcp_connections_have_distinct_selectable_ids(personal_client, monkeypatch, tmp_path):
+    from app.gateway.deps import get_config
+    from app.gateway.routers import capabilities
+    from deerflow.capabilities.runtime import combined_mcp_config, installation_id, selected_mcp_server_names
+
+    personal_client.app.include_router(capabilities.router)
+    personal_client.app.dependency_overrides[get_config] = lambda: SimpleNamespace()
+    raw_config = {"mcpServers": {"fixture": {"type": "http", "url": "https://example.com/mcp"}}}
+    deployment_path = tmp_path / "deployment.json"
+    deployment_path.write_text(json.dumps(raw_config), encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(deployment_path))
+    for owner in ("alice", "bob"):
+        file_path = user_mcp_config_path(owner)
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_text(json.dumps(raw_config), encoding="utf-8")
+
+    personal_ids = set()
+    for owner in ("alice", "bob"):
+        response = personal_client.get("/api/capabilities/installations/mcp?scope=all", headers={"test-user": owner})
+        assert response.status_code == 200, response.text
+        by_scope = {item["scope"]: item for item in response.json()["items"]}
+        deployment = by_scope["deployment"]
+        personal = by_scope["user"]
+        assert deployment["selectable"] and personal["selectable"]
+        assert deployment["id"] == installation_id("fixture", {})
+        assert deployment["id"] != personal["id"]
+        personal_ids.add(personal["id"])
+
+        personal_config = load_user_mcp_config(owner)
+        combined = combined_mcp_config(ExtensionsConfig.from_file(), personal_config)
+        assert selected_mcp_server_names([deployment["id"]], combined) == {"fixture"}
+        assert selected_mcp_server_names([personal["id"]], combined) == set(personal_config.mcp_servers)
+    assert len(personal_ids) == 2
+
+
 def test_tool_assembly_combines_platform_and_only_current_owner(personal_client, monkeypatch, tmp_path):
     from langchain_core.tools import StructuredTool
 
+    from app.gateway.deps import get_config
+    from app.gateway.routers import capabilities
     from deerflow.tools.mcp_metadata import tag_mcp_tool
     from deerflow.tools.tools import get_available_tools
 
+    personal_client.app.include_router(capabilities.router)
+    personal_client.app.dependency_overrides[get_config] = lambda: SimpleNamespace()
     path = tmp_path / "deployment.json"
     path.write_text(json.dumps({"mcpServers": {"shared": {"type": "http", "url": "https://example.com/mcp"}}}))
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
     shared = tag_mcp_tool(StructuredTool.from_function(lambda: "platform", name="shared_test", description="Shared tool"), server_name="shared")
     monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda: [shared])
 
+    discovered = []
+
     async def discover(config, **kwargs):
         name = next(iter(config.mcp_servers))
+        discovered.append(name)
 
         async def echo():
             return config.mcp_servers[name].headers["Authorization"]
@@ -239,7 +281,18 @@ def test_tool_assembly_combines_platform_and_only_current_owner(personal_client,
             # Selecting the peer's installation cannot add that peer's tools.
             peer = "bob" if user == "alice" else "alice"
             peer_id = next(iter(read_user_mcp_config(peer)["mcpServers"].values()), {}).get("capability", {}).get("id", "not-owned")
+            before = list(discovered)
             assert not any(tool.name.startswith("personal_") for tool in get_available_tools(app_config=config, mcp_plugins=[peer_id]))
+            assert not any(tool.name.startswith("personal_") for tool in get_available_tools(app_config=config, mcp_plugins=[]))
+            assert discovered == before
+
+            catalog = personal_client.get("/api/capabilities/installations/mcp?scope=user", headers={"test-user": user})
+            assert catalog.status_code == 200, catalog.text
+            personal_id = catalog.json()["items"][0]["id"]
+            selected = get_available_tools(app_config=config, mcp_plugins=[personal_id])
+            assert shared not in selected
+            tool = next(tool for tool in selected if tool.name.startswith("personal_"))
+            assert tool.invoke({}) == f"Bearer {user}"
         finally:
             reset_current_user(identity)
 

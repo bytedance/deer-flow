@@ -1222,7 +1222,11 @@ async def _delegate_task(
     if KNOWLEDGE_SCOPE_RUNTIME_KEY in parent_context:
         knowledge_scope = execution_scope(parent_context[KNOWLEDGE_SCOPE_RUNTIME_KEY])
 
-    resolved_skills = resolve_subagent_skills(config, metadata.get("available_skills"))
+    resolved_skills = resolve_subagent_skills(
+        config,
+        metadata.get("available_skills"),
+        restrict_to_parent=metadata.get("thread_restricts_skills") is True,
+    )
     if resolved_skills != config.skills:
         overrides["skills"] = resolved_skills
 

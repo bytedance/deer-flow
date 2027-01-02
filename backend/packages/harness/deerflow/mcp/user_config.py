@@ -65,11 +65,19 @@ def personal_server_name_variants(user_id: str, name: str, configuration: dict[s
 
 def load_user_mcp_config(user_id: str) -> ExtensionsConfig:
     """Read literal user values; personal files cannot resolve host $ENV secrets."""
+    # Importing capabilities initializes tools, which imports McpDiscoveryStatus.
+    from deerflow.capabilities.runtime import installation_id
+
     raw = read_user_mcp_config(user_id)
     servers = {}
     for name, definition in raw.get("mcpServers", {}).items():
         runtime_name = personal_server_name(user_id, name, definition)
-        servers[runtime_name] = {**definition, "tool_name_prefix": True}
+        # Catalog references use the saved name. Runtime names incorporate the
+        # credentials revision and therefore cannot serve as installation IDs.
+        metadata = definition.get("capability")
+        capability = dict(metadata) if isinstance(metadata, dict) else {}
+        capability["id"] = installation_id(name, definition, personal_owner_id=user_id)
+        servers[runtime_name] = {**definition, "capability": capability, "tool_name_prefix": True}
     config = ExtensionsConfig.model_validate({"mcpServers": servers})
     if any(server.agent_auth or server.uses_browser_oauth for server in config.mcp_servers.values()):
         raise ValueError("agent_auth and user_oauth are available only for deployment MCP servers")

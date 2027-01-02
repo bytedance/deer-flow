@@ -84,6 +84,8 @@ def resolve_subagent_model_name(config: SubagentConfig, parent_model: str | None
 def resolve_subagent_skills(
     config: SubagentConfig,
     parent_available_skills: Iterable[str] | None,
+    *,
+    restrict_to_parent: bool = False,
 ) -> list[str] | None:
     """Resolve the effective subagent skill allowlist.
 
@@ -91,9 +93,14 @@ def resolve_subagent_skills(
       keeps all enabled skills; a restricted list preserves the parent policy).
     - ``config.skills == []``: disable all skills for this subagent.
     - ``config.skills`` non-empty: apply the subagent's explicit skill list
-      independently of ``parent_available_skills``; host skill authorization
-      remains enforced when the subagent loads and activates skills.
+      within a scoped thread's effective parent list. Other callers keep explicit
+      subagent selection. Host authorization applies when loading and activating.
     """
+    if restrict_to_parent:
+        parent_names = set(parent_available_skills or ())
+        if config.skills is not None:
+            return [name for name in dict.fromkeys(config.skills) if name in parent_names]
+        return sorted(parent_names)
     if config.skills is not None:
         return list(dict.fromkeys(config.skills))
     if parent_available_skills is None:

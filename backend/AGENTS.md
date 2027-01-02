@@ -46,6 +46,9 @@ no API key.
 
 ## Rules
 
+- Read the persisted thread Skill and MCP selection from `thread_meta` at
+  Gateway admission. Pass it as `thread_capability_scope` on thread-backed
+  `run_agent` calls. Use an empty selection when metadata is unavailable.
 - **The harness never imports `app`.** `app.*` imports `deerflow.*`, and not the
   reverse, because the harness is published on its own.
   `tests/test_harness_boundary.py` enforces this in CI.

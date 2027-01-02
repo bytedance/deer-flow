@@ -2,6 +2,13 @@
 
 The runtime AGENTS.md indexes these detailed contracts. Preserve their behavior when changing the corresponding code.
 
+**Memory close is a generation fence.** Reject writes at entry and under the
+Condition. Check retired/ended before allocating IDs or appending; rejected
+writes consume no sequence. END is idempotent. Retired readers retain their
+gap while later runs drain. Overlapping closes keep the fence until all
+drains exit, including cancellation; a new generation starts after close
+returns. Redis fences publish/end and checks subscribe around cursor lookup.
+
 **Goal no-progress counting** (`runtime/goal_progress.py`): pair actual tool calls
 with their results in the current human/hidden-continuation interval. Normalize
 success/error metadata without mutating checkpoint messages. Retain only exact
