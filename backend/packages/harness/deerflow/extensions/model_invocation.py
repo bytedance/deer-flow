@@ -6,8 +6,10 @@ import asyncio
 import json
 import logging
 import math
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from deerflow_extension_api import (
     ModelInvocationError,
@@ -23,6 +25,13 @@ from deerflow_extension_api import (
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from deerflow.models import create_chat_model
+from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.trace_context import ensure_trace_context
+from deerflow.tracing import (
+    inject_langfuse_metadata,
+    langfuse_trace_attributes_scope,
+    load_langfuse_propagator,
+)
 from deerflow.utils.model_schema import validate_model_schema
 
 logger = logging.getLogger(__name__)
@@ -132,13 +141,37 @@ class HostModelInvoker:
     async def _provider_call(self, name, messages, role, purpose, call):
         # Neither to_thread construction nor a sync-backed ainvoke is cancellable.
         # The caller may leave, but the real work keeps its admission/slot until done.
-        model = await asyncio.to_thread(create_chat_model, name, app_config=self._app_config)
-        if self._closed or call.abandoned:
-            raise ModelInvocationUnavailable("Model invocation capability has stopped")
-        return await model.ainvoke(
-            messages,
-            config={"run_name": "extension_model_invocation", "metadata": {"extension_source": self._source, "extension_model_role": role, "extension_purpose": purpose}},
-        )
+        def _prepare():
+            return create_chat_model(name, app_config=self._app_config), load_langfuse_propagator()
+
+        with ensure_trace_context():
+            model, langfuse_propagator = await asyncio.to_thread(_prepare)
+            if self._closed or call.abandoned:
+                raise ModelInvocationUnavailable("Model invocation capability has stopped")
+            invoke_config: dict[str, Any] = {
+                "run_name": "extension_model_invocation",
+                "metadata": {
+                    "extension_source": self._source,
+                    "extension_model_role": role,
+                    "extension_purpose": purpose,
+                },
+            }
+            # Standalone model calls attach model-level callbacks via
+            # ``create_chat_model`` (``attach_tracing=True``) and do not enter a
+            # root chain, so Langfuse's ``on_chain_start`` propagation hook never
+            # fires. Inject the metadata and wrap ``ainvoke`` in a Langfuse
+            # propagation scope so the exported trace carries ``user.id``,
+            # ``langfuse.trace.name``, ``langfuse.trace.tags`` and trace metadata.
+            inject_langfuse_metadata(
+                invoke_config,
+                thread_id=None,
+                user_id=get_effective_user_id(),
+                assistant_id="extension_model_invocation",
+                model_name=name,
+                environment=os.environ.get("DEER_FLOW_ENV") or os.environ.get("ENVIRONMENT"),
+            )
+            with langfuse_trace_attributes_scope(invoke_config, propagator=langfuse_propagator):
+                return await model.ainvoke(messages, config=invoke_config)
 
     async def _invoke(self, request, call):
         role = request.model_role if request.model_role is not None else "default"

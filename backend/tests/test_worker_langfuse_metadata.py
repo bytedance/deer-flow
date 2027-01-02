@@ -495,3 +495,289 @@ async def test_run_agent_skips_metadata_when_langfuse_disabled(monkeypatch):
     assert "langfuse_session_id" not in metadata
     assert "langfuse_user_id" not in metadata
     assert "langfuse_trace_name" not in metadata
+
+
+@pytest.mark.asyncio
+async def test_coordinator_agent_attaches_root_tracing_callbacks_for_worker_runs(monkeypatch):
+    """Coordinator graphs pass ``attach_tracing=False`` on ``create_chat_model``
+    and therefore must attach root tracing callbacks in ``build_coordinator_factory``
+    just like ``_make_lead_agent``, so worker-injected Langfuse metadata and nested
+    planner model spans are recorded under one graph trace."""
+    from langchain_core.callbacks import BaseCallbackHandler
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+
+    from app.gateway import coordinator_agent
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.model_config import ModelConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.config.tracing_config import reset_tracing_config
+    from deerflow.tracing import factory as tracing_factory
+
+    monkeypatch.setenv("LANGFUSE_TRACING", "true")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-test")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-test")
+    reset_tracing_config()
+
+    chain_starts: list[dict] = []
+    model_starts: list[dict] = []
+
+    class _RecordingHandler(BaseCallbackHandler):
+        def on_chain_start(self, serialized, inputs, *, run_id, parent_run_id=None, metadata=None, **kwargs):
+            chain_starts.append({"run_id": run_id, "parent_run_id": parent_run_id, "metadata": dict(metadata or {})})
+
+        def on_chat_model_start(self, serialized, messages, *, run_id, parent_run_id=None, metadata=None, **kwargs):
+            model_starts.append({"run_id": run_id, "parent_run_id": parent_run_id, "metadata": dict(metadata or {})})
+
+    handler = _RecordingHandler()
+    monkeypatch.setattr(tracing_factory, "_create_langfuse_handler", lambda _cfg: handler)
+
+    class _PlannerChatModel(BaseChatModel):
+        @property
+        def _llm_type(self) -> str:
+            return "fake-planner"
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            reply = AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "submit_task_decision",
+                        "id": "call_plan_1",
+                        "args": {"tasks": [{"key": "step1", "objective": "Deliver result"}]},
+                    }
+                ],
+            )
+            return ChatResult(generations=[ChatGeneration(message=reply)])
+
+    create_calls: list[dict] = []
+
+    def _fake_create_chat_model(**kwargs):
+        create_calls.append(kwargs)
+        return _PlannerChatModel()
+
+    monkeypatch.setattr(coordinator_agent, "create_chat_model", _fake_create_chat_model)
+
+    submitted_plans: list[list[dict]] = []
+
+    class _FakeWorkers:
+        async def submit_task_decision(self, owner, task_id, execution_id, run_id, grant_id, plan):
+            submitted_plans.append(plan)
+            return ["child-task-1"]
+
+        async def view(self, owner, task_id):
+            return {"task": {"status": "running"}, "children": []}
+
+    async def _allow_model(_app_config):
+        return None
+
+    app_config = AppConfig(
+        models=[ModelConfig(name="planner-model", model="planner-model", use="langchain_openai:ChatOpenAI")],
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+    )
+    coordinator_factory = coordinator_agent.build_coordinator_factory(
+        _FakeWorkers(),
+        "test-user-autouse",
+        "task-coord-1",
+        "exec-coord-1",
+        "grant-coord-1",
+        "worker-assistant",
+        _allow_model,
+    )
+
+    record = RunRecord(
+        run_id="run-coord-1",
+        thread_id="thread-coord",
+        assistant_id="coordinator-assistant",
+        status=RunStatus.pending,
+        on_disconnect=DisconnectMode.cancel,
+        model_name="planner-model",
+    )
+    record.abort_event = asyncio.Event()
+
+    with request_trace_context("coord-trace-1"):
+        await run_agent(
+            _FakeBridge(),
+            _FakeRunManager(),
+            record,
+            ctx=RunContext(checkpointer=None, app_config=app_config),
+            agent_factory=coordinator_factory,
+            graph_input={"messages": [HumanMessage(content="Plan the task")]},
+            config={"configurable": {"thread_id": "thread-coord"}},
+        )
+
+    assert len(submitted_plans) == 1
+    assert create_calls and create_calls[0]["attach_tracing"] is False
+    root_chains = [event for event in chain_starts if event["parent_run_id"] is None]
+    assert len(root_chains) == 1
+    root_meta = root_chains[0]["metadata"]
+    assert root_meta["langfuse_session_id"] == "thread-coord"
+    assert root_meta["langfuse_user_id"] == "test-user-autouse"
+    assert root_meta["langfuse_trace_name"] == "coordinator-assistant"
+    assert root_meta[DEERFLOW_TRACE_METADATA_KEY] == "coord-trace-1"
+    assert len(model_starts) == 1
+    assert model_starts[0]["parent_run_id"] is not None
+
+
+@pytest.mark.asyncio
+async def test_coordinator_agent_redacts_pii_in_exported_langfuse_spans_and_model_request(monkeypatch):
+    """With ``pii_redaction.enabled=True``, coordinator tracing must redact copies
+    on both entry and exit so raw PII never appears in exported OpenTelemetry spans
+    (root input/output or node spans) while keeping the caller's message unmutated."""
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from langfuse import Langfuse
+    from langfuse._client.resource_manager import LangfuseResourceManager
+    from langfuse.langchain import CallbackHandler as LangfuseCallbackHandler
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from app.gateway import coordinator_agent
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.model_config import ModelConfig
+    from deerflow.config.pii_redaction_config import PiiRedactionConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.config.tracing_config import reset_tracing_config
+    from deerflow.tracing import factory as tracing_factory
+    from deerflow.tracing.sanitization import make_sanitizing_callback_class
+
+    public_key = "pk-lf-coord-pii-test"
+    monkeypatch.setenv("LANGFUSE_TRACING", "true")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", public_key)
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-coord-pii-test")
+    monkeypatch.setenv("DEER_FLOW_ENV", "staging")
+    reset_tracing_config()
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    client = Langfuse(
+        public_key=public_key,
+        secret_key="sk-lf-coord-pii-test",
+        host="http://127.0.0.1:9",
+        tracer_provider=provider,
+        span_exporter=InMemorySpanExporter(),
+    )
+    sanitized_cls = make_sanitizing_callback_class(LangfuseCallbackHandler)
+    handler = sanitized_cls(public_key=public_key)
+    monkeypatch.setattr(tracing_factory, "_create_langfuse_handler", lambda _cfg: handler)
+
+    seen_model_messages: list[list[str]] = []
+
+    class _PlannerChatModel(BaseChatModel):
+        @property
+        def _llm_type(self) -> str:
+            return "fake-planner"
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            seen_model_messages.append([str(m.content) for m in messages])
+            reply = AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "submit_task_decision",
+                        "id": "call_plan_pii_1",
+                        "args": {"tasks": [{"key": "step1", "objective": "Follow up with contact"}]},
+                    }
+                ],
+            )
+            return ChatResult(generations=[ChatGeneration(message=reply)])
+
+    monkeypatch.setattr(coordinator_agent, "create_chat_model", lambda **_kw: _PlannerChatModel())
+
+    class _FakeWorkers:
+        async def submit_task_decision(self, owner, task_id, execution_id, run_id, grant_id, plan):
+            return ["child-task-1"]
+
+        async def view(self, owner, task_id):
+            return {"task": {"status": "running"}, "children": []}
+
+    async def _allow_model(_app_config):
+        return None
+
+    app_config = AppConfig(
+        models=[ModelConfig(name="planner-model", model="planner-model", use="langchain_openai:ChatOpenAI")],
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        pii_redaction=PiiRedactionConfig(enabled=True, token_secret="coord-trace-test-secret"),
+    )
+    coordinator_factory = coordinator_agent.build_coordinator_factory(
+        _FakeWorkers(),
+        "test-user-autouse",
+        "task-coord-pii",
+        "exec-coord-pii",
+        "grant-coord-pii",
+        "worker-assistant",
+        _allow_model,
+    )
+
+    raw_email = "alice.secret@example.com"
+    raw_message = HumanMessage(content=f"Send invoice to {raw_email}")
+    record = RunRecord(
+        run_id="run-coord-pii",
+        thread_id="thread-coord-pii",
+        assistant_id="coordinator-assistant",
+        status=RunStatus.pending,
+        on_disconnect=DisconnectMode.cancel,
+        model_name="planner-model",
+    )
+    record.abort_event = asyncio.Event()
+
+    try:
+        with request_trace_context("coord-pii-trace-1"):
+            await run_agent(
+                _FakeBridge(),
+                _FakeRunManager(),
+                record,
+                ctx=RunContext(checkpointer=None, app_config=app_config),
+                agent_factory=coordinator_factory,
+                graph_input={"messages": [raw_message]},
+                config={"configurable": {"thread_id": "thread-coord-pii"}},
+            )
+        client.flush()
+    finally:
+        client.shutdown()
+        LangfuseResourceManager._instances.pop(public_key, None)
+        provider.shutdown()
+
+    # Underlying caller state stays untouched.
+    assert raw_message.content == f"Send invoice to {raw_email}"
+
+    # Planner model received the redacted placeholder instead of the raw email.
+    assert len(seen_model_messages) == 1
+    assert raw_email not in seen_model_messages[0][1]
+    assert "[EMAIL_" in seen_model_messages[0][1]
+
+    spans = exporter.get_finished_spans()
+    spans_by_name = {span.name: span for span in spans}
+    for expected_name in ("coordinator-assistant", "plan", "next_node", "submit_task_decision"):
+        assert expected_name in spans_by_name, f"missing span {expected_name}; got {sorted(spans_by_name)}"
+
+    # Every exported span must be free of the raw email, on both input and output.
+    for span in spans:
+        attrs = dict(span.attributes or {})
+        for key, value in attrs.items():
+            assert raw_email not in str(value), f"raw PII leaked in span {span.name!r} attribute {key!r}"
+
+    # Root input/output and node inputs carry the redacted placeholder.
+    root_attrs = dict(spans_by_name["coordinator-assistant"].attributes or {})
+    assert "[EMAIL_" in str(root_attrs.get("langfuse.observation.input", ""))
+    assert "[EMAIL_" in str(root_attrs.get("langfuse.observation.output", ""))
+    for node_name in ("plan", "next_node", "submit_task_decision"):
+        node_attrs = dict(spans_by_name[node_name].attributes or {})
+        assert "[EMAIL_" in str(node_attrs.get("langfuse.observation.input", "")), node_name
+
+    # Root trace attribution remains intact.
+    assert root_attrs.get("user.id") == "test-user-autouse"
+    assert root_attrs.get("session.id") == "thread-coord-pii"
+    assert root_attrs.get("langfuse.trace.name") == "coordinator-assistant"
+    assert {"model:planner-model", "env:staging"}.issubset(set(root_attrs.get("langfuse.trace.tags") or ()))
+    assert root_attrs.get(f"langfuse.trace.metadata.{DEERFLOW_TRACE_METADATA_KEY}") == "coord-pii-trace-1"

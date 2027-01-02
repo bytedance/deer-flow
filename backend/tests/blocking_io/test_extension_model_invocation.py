@@ -58,6 +58,33 @@ async def test_schema_subprocess_io_runs_off_loop(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_langfuse_metadata_injection_does_not_block_loop(monkeypatch):
+    from deerflow.config.tracing_config import reset_tracing_config
+
+    monkeypatch.setenv("LANGFUSE_TRACING", "true")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-test")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-test")
+    reset_tracing_config()
+    model = SimpleNamespace(ainvoke=AsyncMock(return_value=AIMessage(content="ok")))
+    monkeypatch.setattr(model_invocation, "create_chat_model", lambda *args, **kwargs: model)
+    invoker = model_invocation.HostModelInvoker(
+        "example:install",
+        ModelInvocationGrant(roles={"default": "host-model"}),
+        ModelInvocationBudget(1),
+        SimpleNamespace(get_model_config=lambda _: object()),
+    )
+    try:
+        result = await invoker.invoke(ModelInvocationRequest([ModelMessage("user", "hello")]))
+        assert result.content == "ok"
+        metadata = model.ainvoke.call_args.kwargs["config"]["metadata"]
+        assert metadata["langfuse_trace_name"] == "extension_model_invocation"
+        assert "model:host-model" in metadata["langfuse_tags"]
+    finally:
+        invoker.close()
+        reset_tracing_config()
+
+
+@pytest.mark.asyncio
 async def test_run_schema_checks_are_isolated_and_skip_model_for_direct_match(monkeypatch):
     from deerflow.runtime.runs import structured_output
     from deerflow.utils import model_schema

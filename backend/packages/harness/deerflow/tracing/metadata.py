@@ -16,6 +16,8 @@ right metadata without leaking Langfuse internals into the call sites.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from typing import Any
 
 from deerflow.config import get_enabled_tracing_providers
@@ -112,3 +114,94 @@ def inject_langfuse_metadata(
     for key, value in langfuse_metadata.items():
         merged_metadata.setdefault(key, value)
     config["metadata"] = merged_metadata
+
+
+_LANGFUSE_RESERVED_METADATA_KEYS = frozenset(
+    {
+        "langfuse_session_id",
+        "langfuse_user_id",
+        "langfuse_trace_name",
+        "langfuse_tags",
+        "langfuse_prompt",
+    }
+)
+
+
+def load_langfuse_propagator() -> Callable[..., Any] | None:
+    """Import and return ``langfuse.propagate_attributes`` when Langfuse is enabled.
+
+    Callers running inside an async event loop can invoke this inside
+    ``asyncio.to_thread`` alongside ``create_chat_model`` so importing
+    ``langfuse`` never performs synchronous disk I/O on the event loop.
+    """
+    if "langfuse" not in get_enabled_tracing_providers():
+        return None
+    from langfuse import propagate_attributes
+
+    return propagate_attributes
+
+
+@contextmanager
+def langfuse_trace_attributes_scope(
+    config: Mapping[str, Any] | None,
+    *,
+    propagator: Callable[..., Any] | None = None,
+) -> Iterator[None]:
+    """Propagate Langfuse trace-level attributes for standalone non-chain model calls.
+
+    ``langfuse.langchain.CallbackHandler`` only calls ``propagate_attributes``
+    from ``on_chain_start(parent_run_id=None)``. Direct ``model.ainvoke`` calls
+    fire ``on_chat_model_start`` directly, so without this scope Langfuse keeps
+    ``langfuse_user_id`` / ``langfuse_trace_name`` / ``langfuse_tags`` only as
+    observation metadata instead of propagating ``user.id``,
+    ``langfuse.trace.name``, ``langfuse.trace.tags`` and trace metadata onto the
+    exported OpenTelemetry trace.
+    """
+    if "langfuse" not in get_enabled_tracing_providers() or not config:
+        yield
+        return
+
+    propagate = propagator if propagator is not None else load_langfuse_propagator()
+    if propagate is None:
+        yield
+        return
+
+    metadata = config.get("metadata")
+    meta_dict = metadata if isinstance(metadata, Mapping) else {}
+
+    user_id = meta_dict.get("langfuse_user_id")
+    if not isinstance(user_id, str):
+        user_id = None
+
+    session_id = meta_dict.get("langfuse_session_id")
+    if not isinstance(session_id, str):
+        session_id = None
+
+    trace_name = meta_dict.get("langfuse_trace_name")
+    if not isinstance(trace_name, str):
+        trace_name = None
+
+    tags_list: list[str] = []
+    raw_langfuse_tags = meta_dict.get("langfuse_tags")
+    if isinstance(raw_langfuse_tags, list):
+        for tag in raw_langfuse_tags:
+            tag_str = str(tag)
+            if tag_str not in tags_list:
+                tags_list.append(tag_str)
+    raw_config_tags = config.get("tags")
+    if isinstance(raw_config_tags, list):
+        for tag in raw_config_tags:
+            tag_str = str(tag)
+            if tag_str not in tags_list:
+                tags_list.append(tag_str)
+
+    trace_metadata = {str(k): v for k, v in meta_dict.items() if k not in _LANGFUSE_RESERVED_METADATA_KEYS and isinstance(v, str)}
+
+    with propagate(
+        user_id=user_id,
+        session_id=session_id,
+        trace_name=trace_name,
+        tags=tags_list or None,
+        metadata=trace_metadata or None,
+    ):
+        yield

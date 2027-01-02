@@ -4,10 +4,12 @@ import asyncio
 import base64
 import json
 from collections.abc import Awaitable, Callable
-from typing import Annotated
+from typing import Annotated, Any
 
 import httpx
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.callbacks import AsyncCallbackHandler, BaseCallbackHandler
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, Generation, LLMResult
 from langchain_core.tools import StructuredTool, tool
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.runtime import Runtime
@@ -15,13 +17,15 @@ from langgraph.types import RetryPolicy
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
 
 from deerflow.agents.middlewares.input_sanitization_middleware import neutralize_untrusted_tags
-from deerflow.agents.middlewares.pii_redaction_middleware import redact_message_content
+from deerflow.agents.middlewares.pii_redaction_middleware import redact_message_content, redact_text
 from deerflow.config.app_config import get_app_config
+from deerflow.config.pii_redaction_config import PiiRedactionConfig
 from deerflow.coordination_runtime import is_coordination_worker_context
 from deerflow.models.factory import create_chat_model
 from deerflow.persistence.coordination.workers import MAX_PREREQUISITE_BYTES
 from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.tools.types import Runtime as ToolRuntime
+from deerflow.tracing import build_tracing_callbacks
 
 TaskKey = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
 TaskObjective = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16384)]
@@ -99,9 +103,272 @@ _PLANNING_PROMPT = SystemMessage(
 )
 
 
+def _redact_trace_value(value: Any, pii_config: PiiRedactionConfig) -> Any:
+    """Return a copy of *value* with PII redacted for tracing callbacks without mutating state."""
+    if isinstance(value, str):
+        return redact_text(value, pii_config)
+    if isinstance(value, BaseMessage):
+        updates: dict[str, Any] = {"content": redact_message_content(value.content, pii_config)}
+        if value.additional_kwargs:
+            updates["additional_kwargs"] = _redact_trace_value(value.additional_kwargs, pii_config)
+        if value.response_metadata:
+            updates["response_metadata"] = _redact_trace_value(value.response_metadata, pii_config)
+        if isinstance(value, AIMessage):
+            if value.tool_calls:
+                updates["tool_calls"] = _redact_trace_value(value.tool_calls, pii_config)
+            if value.invalid_tool_calls:
+                updates["invalid_tool_calls"] = _redact_trace_value(value.invalid_tool_calls, pii_config)
+        return value.model_copy(update=updates)
+    if isinstance(value, ChatGeneration):
+        updates = {"message": _redact_trace_value(value.message, pii_config)}
+        if value.text:
+            updates["text"] = redact_text(value.text, pii_config)
+        if value.generation_info:
+            updates["generation_info"] = _redact_trace_value(value.generation_info, pii_config)
+        return value.model_copy(update=updates)
+    if isinstance(value, Generation):
+        updates = {"text": redact_text(value.text, pii_config)}
+        if value.generation_info:
+            updates["generation_info"] = _redact_trace_value(value.generation_info, pii_config)
+        return value.model_copy(update=updates)
+    if isinstance(value, LLMResult):
+        return value.model_copy(
+            update={
+                "generations": [[_redact_trace_value(gen, pii_config) for gen in gen_list] for gen_list in value.generations],
+                "llm_output": _redact_trace_value(value.llm_output, pii_config),
+            }
+        )
+    if isinstance(value, dict):
+        return {(redact_text(k, pii_config) if isinstance(k, str) else k): _redact_trace_value(v, pii_config) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_trace_value(item, pii_config) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_trace_value(item, pii_config) for item in value)
+    return value
+
+
+def _redact_callback_kwargs(kwargs: dict[str, Any], pii_config: PiiRedactionConfig) -> dict[str, Any]:
+    if "inputs" not in kwargs or kwargs["inputs"] is None:
+        return kwargs
+    return {**kwargs, "inputs": _redact_trace_value(kwargs["inputs"], pii_config)}
+
+
+class _PiiRedactingCallbackHandler(BaseCallbackHandler):
+    """Wraps a sync tracing callback so coordinator state is redacted on entry and exit."""
+
+    def __init__(self, inner: BaseCallbackHandler, pii_config: PiiRedactionConfig) -> None:
+        self._inner = inner
+        self._pii_config = pii_config
+        self.raise_error = getattr(inner, "raise_error", False)
+        self.run_inline = getattr(inner, "run_inline", False)
+
+    @property
+    def ignore_llm(self) -> bool:
+        return getattr(self._inner, "ignore_llm", False)
+
+    @property
+    def ignore_retry(self) -> bool:
+        return getattr(self._inner, "ignore_retry", False)
+
+    @property
+    def ignore_chain(self) -> bool:
+        return getattr(self._inner, "ignore_chain", False)
+
+    @property
+    def ignore_agent(self) -> bool:
+        return getattr(self._inner, "ignore_agent", False)
+
+    @property
+    def ignore_retriever(self) -> bool:
+        return getattr(self._inner, "ignore_retriever", False)
+
+    @property
+    def ignore_chat_model(self) -> bool:
+        return getattr(self._inner, "ignore_chat_model", False)
+
+    @property
+    def ignore_custom_event(self) -> bool:
+        return getattr(self._inner, "ignore_custom_event", False)
+
+    def on_chain_start(self, serialized: Any, inputs: Any, **kwargs: Any) -> Any:
+        return self._inner.on_chain_start(serialized, _redact_trace_value(inputs, self._pii_config), **kwargs)
+
+    def on_chain_end(self, outputs: Any, **kwargs: Any) -> Any:
+        return self._inner.on_chain_end(_redact_trace_value(outputs, self._pii_config), **_redact_callback_kwargs(kwargs, self._pii_config))
+
+    def on_chain_error(self, error: BaseException, **kwargs: Any) -> Any:
+        return self._inner.on_chain_error(error, **_redact_callback_kwargs(kwargs, self._pii_config))
+
+    def on_chat_model_start(self, serialized: Any, messages: Any, **kwargs: Any) -> Any:
+        return self._inner.on_chat_model_start(serialized, _redact_trace_value(messages, self._pii_config), **kwargs)
+
+    def on_llm_start(self, serialized: Any, prompts: Any, **kwargs: Any) -> Any:
+        return self._inner.on_llm_start(serialized, _redact_trace_value(prompts, self._pii_config), **kwargs)
+
+    def on_llm_new_token(self, token: str, **kwargs: Any) -> Any:
+        return self._inner.on_llm_new_token(redact_text(token, self._pii_config) or "", **kwargs)
+
+    def on_llm_end(self, response: Any, **kwargs: Any) -> Any:
+        return self._inner.on_llm_end(_redact_trace_value(response, self._pii_config), **_redact_callback_kwargs(kwargs, self._pii_config))
+
+    def on_llm_error(self, error: BaseException, **kwargs: Any) -> Any:
+        return self._inner.on_llm_error(error, **_redact_callback_kwargs(kwargs, self._pii_config))
+
+    def on_tool_start(self, serialized: Any, input_str: str, **kwargs: Any) -> Any:
+        return self._inner.on_tool_start(serialized, redact_text(input_str, self._pii_config) or "", **_redact_callback_kwargs(kwargs, self._pii_config))
+
+    def on_tool_end(self, output: Any, **kwargs: Any) -> Any:
+        return self._inner.on_tool_end(_redact_trace_value(output, self._pii_config), **_redact_callback_kwargs(kwargs, self._pii_config))
+
+    def on_tool_error(self, error: BaseException, **kwargs: Any) -> Any:
+        return self._inner.on_tool_error(error, **_redact_callback_kwargs(kwargs, self._pii_config))
+
+    def on_text(self, text: str, **kwargs: Any) -> Any:
+        return self._inner.on_text(redact_text(text, self._pii_config) or "", **kwargs)
+
+    def on_retry(self, retry_state: Any, **kwargs: Any) -> Any:
+        return self._inner.on_retry(retry_state, **kwargs)
+
+    def on_agent_action(self, action: Any, **kwargs: Any) -> Any:
+        return self._inner.on_agent_action(action, **_redact_callback_kwargs(kwargs, self._pii_config))
+
+    def on_agent_finish(self, finish: Any, **kwargs: Any) -> Any:
+        return self._inner.on_agent_finish(finish, **_redact_callback_kwargs(kwargs, self._pii_config))
+
+    def on_retriever_start(self, serialized: Any, query: str, **kwargs: Any) -> Any:
+        return self._inner.on_retriever_start(serialized, redact_text(query, self._pii_config) or "", **kwargs)
+
+    def on_retriever_end(self, documents: Any, **kwargs: Any) -> Any:
+        return self._inner.on_retriever_end(documents, **_redact_callback_kwargs(kwargs, self._pii_config))
+
+    def on_retriever_error(self, error: BaseException, **kwargs: Any) -> Any:
+        return self._inner.on_retriever_error(error, **_redact_callback_kwargs(kwargs, self._pii_config))
+
+    def on_custom_event(self, name: str, data: Any, **kwargs: Any) -> Any:
+        return self._inner.on_custom_event(name, _redact_trace_value(data, self._pii_config), **kwargs)
+
+
+class _AsyncPiiRedactingCallbackHandler(AsyncCallbackHandler):
+    """Wraps an async tracing callback so coordinator state is redacted on entry and exit."""
+
+    def __init__(self, inner: AsyncCallbackHandler, pii_config: PiiRedactionConfig) -> None:
+        self._inner = inner
+        self._pii_config = pii_config
+        self.raise_error = getattr(inner, "raise_error", False)
+        self.run_inline = getattr(inner, "run_inline", False)
+
+    @property
+    def ignore_llm(self) -> bool:
+        return getattr(self._inner, "ignore_llm", False)
+
+    @property
+    def ignore_retry(self) -> bool:
+        return getattr(self._inner, "ignore_retry", False)
+
+    @property
+    def ignore_chain(self) -> bool:
+        return getattr(self._inner, "ignore_chain", False)
+
+    @property
+    def ignore_agent(self) -> bool:
+        return getattr(self._inner, "ignore_agent", False)
+
+    @property
+    def ignore_retriever(self) -> bool:
+        return getattr(self._inner, "ignore_retriever", False)
+
+    @property
+    def ignore_chat_model(self) -> bool:
+        return getattr(self._inner, "ignore_chat_model", False)
+
+    @property
+    def ignore_custom_event(self) -> bool:
+        return getattr(self._inner, "ignore_custom_event", False)
+
+    async def on_chain_start(self, serialized: Any, inputs: Any, **kwargs: Any) -> Any:
+        return await self._inner.on_chain_start(serialized, _redact_trace_value(inputs, self._pii_config), **kwargs)
+
+    async def on_chain_end(self, outputs: Any, **kwargs: Any) -> Any:
+        return await self._inner.on_chain_end(_redact_trace_value(outputs, self._pii_config), **_redact_callback_kwargs(kwargs, self._pii_config))
+
+    async def on_chain_error(self, error: BaseException, **kwargs: Any) -> Any:
+        return await self._inner.on_chain_error(error, **_redact_callback_kwargs(kwargs, self._pii_config))
+
+    async def on_chat_model_start(self, serialized: Any, messages: Any, **kwargs: Any) -> Any:
+        return await self._inner.on_chat_model_start(serialized, _redact_trace_value(messages, self._pii_config), **kwargs)
+
+    async def on_llm_start(self, serialized: Any, prompts: Any, **kwargs: Any) -> Any:
+        return await self._inner.on_llm_start(serialized, _redact_trace_value(prompts, self._pii_config), **kwargs)
+
+    async def on_llm_new_token(self, token: str, **kwargs: Any) -> Any:
+        return await self._inner.on_llm_new_token(redact_text(token, self._pii_config) or "", **kwargs)
+
+    async def on_llm_end(self, response: Any, **kwargs: Any) -> Any:
+        return await self._inner.on_llm_end(_redact_trace_value(response, self._pii_config), **_redact_callback_kwargs(kwargs, self._pii_config))
+
+    async def on_llm_error(self, error: BaseException, **kwargs: Any) -> Any:
+        return await self._inner.on_llm_error(error, **_redact_callback_kwargs(kwargs, self._pii_config))
+
+    async def on_tool_start(self, serialized: Any, input_str: str, **kwargs: Any) -> Any:
+        return await self._inner.on_tool_start(serialized, redact_text(input_str, self._pii_config) or "", **_redact_callback_kwargs(kwargs, self._pii_config))
+
+    async def on_tool_end(self, output: Any, **kwargs: Any) -> Any:
+        return await self._inner.on_tool_end(_redact_trace_value(output, self._pii_config), **_redact_callback_kwargs(kwargs, self._pii_config))
+
+    async def on_tool_error(self, error: BaseException, **kwargs: Any) -> Any:
+        return await self._inner.on_tool_error(error, **_redact_callback_kwargs(kwargs, self._pii_config))
+
+    async def on_text(self, text: str, **kwargs: Any) -> Any:
+        return await self._inner.on_text(redact_text(text, self._pii_config) or "", **kwargs)
+
+    async def on_retry(self, retry_state: Any, **kwargs: Any) -> Any:
+        return await self._inner.on_retry(retry_state, **kwargs)
+
+    async def on_agent_action(self, action: Any, **kwargs: Any) -> Any:
+        return await self._inner.on_agent_action(action, **_redact_callback_kwargs(kwargs, self._pii_config))
+
+    async def on_agent_finish(self, finish: Any, **kwargs: Any) -> Any:
+        return await self._inner.on_agent_finish(finish, **_redact_callback_kwargs(kwargs, self._pii_config))
+
+    async def on_retriever_start(self, serialized: Any, query: str, **kwargs: Any) -> Any:
+        return await self._inner.on_retriever_start(serialized, redact_text(query, self._pii_config) or "", **kwargs)
+
+    async def on_retriever_end(self, documents: Any, **kwargs: Any) -> Any:
+        return await self._inner.on_retriever_end(documents, **_redact_callback_kwargs(kwargs, self._pii_config))
+
+    async def on_retriever_error(self, error: BaseException, **kwargs: Any) -> Any:
+        return await self._inner.on_retriever_error(error, **_redact_callback_kwargs(kwargs, self._pii_config))
+
+    async def on_custom_event(self, name: str, data: Any, **kwargs: Any) -> Any:
+        return await self._inner.on_custom_event(name, _redact_trace_value(data, self._pii_config), **kwargs)
+
+
+def _wrap_pii_redacting_callback(callback: BaseCallbackHandler, pii_config: PiiRedactionConfig) -> BaseCallbackHandler:
+    if isinstance(callback, AsyncCallbackHandler):
+        return _AsyncPiiRedactingCallbackHandler(callback, pii_config)
+    return _PiiRedactingCallbackHandler(callback, pii_config)
+
+
 def build_coordinator_factory(workers, owner, task_id, execution_id, grant_id, assistant_id, check_model_access, *, allow_artifact_handoff=False):
     def factory(*, config, app_config):
         decision_type = ArtifactTaskDecision if allow_artifact_handoff and app_config.pii_redaction.permits_raw_artifact_handoff else TaskDecision
+
+        # Attach tracing callbacks at the graph invocation root to match the
+        # lead agent pattern: ``invoke_plan`` passes ``attach_tracing=False``
+        # on ``create_chat_model`` so model spans nest under one graph trace
+        # and Langfuse lifts the metadata that ``worker.run_agent`` injects.
+        # When PII redaction is enabled, wrap the tracing callbacks so copies
+        # of coordinator state sent to tracing are redacted on both entry and
+        # exit without mutating the underlying graph state.
+        if config is not None:
+            tracing_callbacks = build_tracing_callbacks()
+            if tracing_callbacks:
+                if app_config.pii_redaction.enabled:
+                    tracing_callbacks = [_wrap_pii_redacting_callback(cb, app_config.pii_redaction) for cb in tracing_callbacks]
+                existing = config.get("callbacks") or []
+                if not isinstance(existing, list):
+                    existing = list(existing)
+                config["callbacks"] = [*existing, *tracing_callbacks]
 
         async def submit_task_decision(tasks: list[PlannedTask], *, run_id: str):
             """Commit subtasks and their dependencies as one decision."""

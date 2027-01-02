@@ -588,3 +588,176 @@ async def test_cancelled_constructor_retains_slot_and_never_dispatches(host):
         await asyncio.gather(*invoker._budget.workers, return_exceptions=True)
         await stop_services(loaded)
     host.model.ainvoke.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_extension_model_invocation_injects_langfuse_metadata_and_scopes_trace_context(host, monkeypatch):
+    """Standalone extension model calls attach model-level tracing via create_chat_model(),
+    so they must inject Langfuse trace attribution (preserving extension metadata) and bind
+    a per-call trace scope when invoked outside an HTTP request."""
+    from deerflow.config.tracing_config import reset_tracing_config
+    from deerflow.trace_context import (
+        DEERFLOW_TRACE_METADATA_KEY,
+        get_current_trace_id,
+        request_trace_context,
+    )
+
+    monkeypatch.setenv("LANGFUSE_TRACING", "true")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-test")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-test")
+    monkeypatch.setenv("DEER_FLOW_ENV", "production")
+    reset_tracing_config()
+    loaded = None
+    try:
+        loaded, services, _ = await host.start([GRANT])
+        invoker = services[0].deps.model_invoker
+
+        with request_trace_context("http-ext-trace-1"):
+            await invoker.invoke(request(purpose="classify"))
+
+        http_cfg = host.model.ainvoke.call_args.kwargs["config"]
+        assert http_cfg["run_name"] == "extension_model_invocation"
+        http_meta = http_cfg["metadata"]
+        assert http_meta["extension_source"] == "example:install"
+        assert http_meta["extension_model_role"] == "default"
+        assert http_meta["extension_purpose"] == "classify"
+        assert http_meta["langfuse_session_id"] is None
+        assert http_meta["langfuse_user_id"] in {"default", "test-user-autouse"}
+        assert http_meta["langfuse_trace_name"] == "extension_model_invocation"
+        assert http_meta[DEERFLOW_TRACE_METADATA_KEY] == "http-ext-trace-1"
+        assert "model:host-model" in http_meta["langfuse_tags"]
+        assert "env:production" in http_meta["langfuse_tags"]
+
+        assert get_current_trace_id() is None
+        await invoker.invoke(request(purpose="bg-1"))
+        bg_trace_1 = host.model.ainvoke.call_args.kwargs["config"]["metadata"][DEERFLOW_TRACE_METADATA_KEY]
+        assert get_current_trace_id() is None
+
+        await invoker.invoke(request(purpose="bg-2"))
+        bg_trace_2 = host.model.ainvoke.call_args.kwargs["config"]["metadata"][DEERFLOW_TRACE_METADATA_KEY]
+        assert get_current_trace_id() is None
+        assert bg_trace_1 and bg_trace_2 and bg_trace_1 != bg_trace_2
+    finally:
+        if loaded is not None:
+            await stop_services(loaded)
+        reset_tracing_config()
+
+
+@pytest.mark.asyncio
+async def test_extension_model_invocation_omits_langfuse_metadata_when_disabled(host, monkeypatch):
+    from deerflow.config.tracing_config import reset_tracing_config
+    from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY
+
+    for name in ("LANGFUSE_TRACING", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "LANGFUSE_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    reset_tracing_config()
+    loaded = None
+    try:
+        loaded, services, _ = await host.start([GRANT])
+        await services[0].deps.model_invoker.invoke(request(purpose="classify"))
+        metadata = host.model.ainvoke.call_args.kwargs["config"]["metadata"]
+        assert metadata == {
+            "extension_source": "example:install",
+            "extension_model_role": "default",
+            "extension_purpose": "classify",
+        }
+        assert DEERFLOW_TRACE_METADATA_KEY not in metadata
+    finally:
+        if loaded is not None:
+            await stop_services(loaded)
+        reset_tracing_config()
+
+
+@pytest.mark.asyncio
+async def test_extension_model_invocation_propagates_langfuse_trace_attributes_to_exported_spans(monkeypatch):
+    """Standalone extension calls invoke ``model.ainvoke`` directly (no root chain),
+    so the Langfuse propagation scope must stamp ``user.id``, ``langfuse.trace.name``,
+    ``langfuse.trace.tags`` and trace metadata onto the exported OpenTelemetry span."""
+    from langfuse import Langfuse
+    from langfuse._client.resource_manager import LangfuseResourceManager
+    from langfuse.langchain import CallbackHandler as LangfuseCallbackHandler
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.model_config import ModelConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.config.tracing_config import reset_tracing_config
+    from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, request_trace_context
+    from deerflow.tracing import factory as tracing_factory
+    from deerflow.tracing.sanitization import make_sanitizing_callback_class
+
+    public_key = "pk-lf-ext-otel-test"
+    monkeypatch.setenv("LANGFUSE_TRACING", "true")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", public_key)
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-ext-otel-test")
+    monkeypatch.setenv("DEER_FLOW_ENV", "production")
+    reset_tracing_config()
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    client = Langfuse(
+        public_key=public_key,
+        secret_key="sk-lf-ext-otel-test",
+        host="http://127.0.0.1:9",
+        tracer_provider=provider,
+        span_exporter=InMemorySpanExporter(),
+    )
+    sanitized_cls = make_sanitizing_callback_class(LangfuseCallbackHandler)
+    monkeypatch.setattr(tracing_factory, "_create_langfuse_handler", lambda _cfg: sanitized_cls(public_key=public_key))
+
+    config = AppConfig(
+        models=[
+            ModelConfig(
+                name="host-model",
+                model="fake",
+                use="langchain_core.language_models.fake_chat_models:FakeListChatModel",
+                responses=['{"label":"positive"}', '{"label":"negative"}'],
+            )
+        ],
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+    )
+    service = Service()
+    monkeypatch.setattr("deerflow.extensions.loader.resolve_variable", lambda _: lambda registry, _: registry.service(service))
+
+    loaded = None
+    try:
+        loaded, diagnostics = load_extensions([ExtensionSpec(use="real:install", host_access={"model_invocation": GRANT})])
+        assert not diagnostics
+        assert not await start_services(loaded, config, None)
+
+        with request_trace_context("ext-otel-trace-1"):
+            first = await service.deps.model_invoker.invoke(request(response_schema=SCHEMA, purpose="classify"))
+        assert first.structured_output == {"label": "positive"}
+
+        second = await service.deps.model_invoker.invoke(request(response_schema=SCHEMA, purpose="summarize"))
+        assert second.structured_output == {"label": "positive"}
+        client.flush()
+    finally:
+        if loaded is not None:
+            await stop_services(loaded)
+        client.shutdown()
+        LangfuseResourceManager._instances.pop(public_key, None)
+        provider.shutdown()
+        reset_tracing_config()
+
+    spans = exporter.get_finished_spans()
+    assert len(spans) == 2
+
+    first_attrs = dict(spans[0].attributes or {})
+    assert first_attrs.get("user.id") == "test-user-autouse"
+    assert first_attrs.get("langfuse.trace.name") == "extension_model_invocation"
+    assert {"model:host-model", "env:production"}.issubset(set(first_attrs.get("langfuse.trace.tags") or ()))
+    assert first_attrs.get(f"langfuse.trace.metadata.{DEERFLOW_TRACE_METADATA_KEY}") == "ext-otel-trace-1"
+    assert first_attrs.get("langfuse.trace.metadata.extension_source") == "real:install"
+    assert first_attrs.get("langfuse.trace.metadata.extension_model_role") == "default"
+    assert first_attrs.get("langfuse.trace.metadata.extension_purpose") == "classify"
+
+    second_attrs = dict(spans[1].attributes or {})
+    assert second_attrs.get("user.id") == "test-user-autouse"
+    assert second_attrs.get("langfuse.trace.name") == "extension_model_invocation"
+    assert second_attrs.get("langfuse.trace.metadata.extension_purpose") == "summarize"
+    second_trace_id = second_attrs.get(f"langfuse.trace.metadata.{DEERFLOW_TRACE_METADATA_KEY}")
+    assert second_trace_id and second_trace_id != "ext-otel-trace-1"
