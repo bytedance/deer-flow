@@ -121,8 +121,14 @@ async def _post_search(api_key: str, body: dict) -> dict:
     return response.json()
 
 
-@tool("web_search", parse_docstring=True)
-async def web_search_tool(query: str, max_results: int | None = None) -> str:
+def _http_artifact(status_code: int) -> dict | None:
+    if 400 <= status_code <= 599:
+        return {"deerflow_http_response": {"status_code": status_code}}
+    return None
+
+
+@tool("web_search", parse_docstring=True, response_format="content_and_artifact")
+async def web_search_tool(query: str, max_results: int | None = None) -> tuple[str, dict | None]:
     """Search the web for information using GroundRoute.
 
     GroundRoute routes the query across six search engines and returns the result
@@ -140,25 +146,24 @@ async def web_search_tool(query: str, max_results: int | None = None) -> str:
     count = _DEFAULT_MAX_RESULTS if max_results is None else _coerce_max_results(max_results)
 
     if not api_key:
-        return _missing_key_error("web_search", query=query)
+        return _missing_key_error("web_search", query=query), None
 
     try:
         data = await _post_search(api_key, {"query": query, "max_results": count})
     except httpx.HTTPStatusError as e:
-        logger.error("GroundRoute API returned HTTP %s: %s", e.response.status_code, e.response.text)
-        return json.dumps(
-            {"error": f"GroundRoute API error: HTTP {e.response.status_code}", "query": query},
-            ensure_ascii=False,
-        )
+        status = e.response.status_code
+        logger.error("GroundRoute search returned HTTP %s", status)
+        content = json.dumps({"error": f"GroundRoute API error: HTTP {status}", "query": query}, ensure_ascii=False)
+        return content, _http_artifact(status)
     except Exception as e:
         logger.error("GroundRoute search failed: %s: %s", type(e).__name__, e)
-        return json.dumps({"error": str(e), "query": query}, ensure_ascii=False)
+        return json.dumps({"error": str(e), "query": query}, ensure_ascii=False), None
 
     results = _response_results(data)
     if results is None:
-        return _unexpected_format_error(query)
+        return _unexpected_format_error(query), None
     if not results:
-        return json.dumps({"error": "No results found", "query": query}, ensure_ascii=False)
+        return json.dumps({"error": "No results found", "query": query}, ensure_ascii=False), None
 
     normalized_results = [
         {
@@ -169,11 +174,11 @@ async def web_search_tool(query: str, max_results: int | None = None) -> str:
         }
         for r in results
     ]
-    return json.dumps(normalized_results, indent=2, ensure_ascii=False)
+    return json.dumps(normalized_results, indent=2, ensure_ascii=False), None
 
 
-@tool("web_fetch", parse_docstring=True)
-async def web_fetch_tool(url: str) -> str:
+@tool("web_fetch", parse_docstring=True, response_format="content_and_artifact")
+async def web_fetch_tool(url: str) -> tuple[str, dict | None]:
     """Fetch the contents of a web page at a given URL via GroundRoute.
     Only fetch EXACT URLs that have been provided directly by the user or have been returned in results from the web_search and web_fetch tools.
     This tool can NOT access content that requires authentication, such as private Google Docs or pages behind login walls.
@@ -185,28 +190,29 @@ async def web_fetch_tool(url: str) -> str:
     """
     target_error = validate_hosted_fetch_url(url)
     if target_error:
-        return target_error
+        return target_error, None
     api_key, _ = await asyncio.to_thread(_resolve_tool_settings, "web_fetch")
     if not api_key:
-        return _missing_key_error("web_fetch", url=url)
+        return _missing_key_error("web_fetch", url=url), None
 
     try:
         data = await _post_search(api_key, {"query": url, "mode": "page", "max_results": 1})
     except httpx.HTTPStatusError as e:
-        logger.error("GroundRoute fetch returned HTTP %s: %s", e.response.status_code, e.response.text)
-        return f"Error: GroundRoute API error: HTTP {e.response.status_code}"
+        status = e.response.status_code
+        logger.error("GroundRoute fetch returned HTTP %s", status)
+        return f"Error: GroundRoute API error: HTTP {status}", _http_artifact(status)
     except Exception as e:
         logger.error("GroundRoute fetch failed: %s: %s", type(e).__name__, e)
-        return f"Error: {e}"
+        return f"Error: {e}", None
 
     results = _response_results(data)
     if results is None:
-        return "Error: GroundRoute returned an unexpected response format"
+        return "Error: GroundRoute returned an unexpected response format", None
     if not results:
-        return "Error: No results found"
+        return "Error: No results found", None
 
     result = results[0]
     content = result.get("content") or result.get("snippet") or ""
     content = content if isinstance(content, str) else str(content)
     title = result.get("title") or ""
-    return f"# {title}\n\n{content[:_FETCH_SNIPPET_LIMIT]}"
+    return f"# {title}\n\n{content[:_FETCH_SNIPPET_LIMIT]}", None
