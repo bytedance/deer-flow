@@ -396,6 +396,7 @@ class AgentDefinition(NamedTuple):
     config: AgentConfig
     soul: str | None = None
     shared: bool = False  # the user has it through a group share
+    owner_user_id: str | None = None  # ``None`` for a legacy agent that no user owns
 
 
 def load_agent_definition(name: str | None, *, user_id: str | None = None) -> AgentDefinition | None:

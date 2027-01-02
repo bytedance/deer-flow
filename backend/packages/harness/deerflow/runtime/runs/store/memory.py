@@ -6,6 +6,8 @@ Equivalent to the original RunManager._runs dict behavior.
 from __future__ import annotations
 
 import copy
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -82,6 +84,8 @@ class MemoryRunStore(RunStore):
     def __init__(self) -> None:
         self._runs: dict[str, dict[str, Any]] = {}
         self._change_seq = 0
+        # Deletion reservations that no peer may reclaim right now.
+        self._fenced_deletions: set[str] = set()
         # Secondary index: thread_id -> insertion-ordered run_id set (a dict is
         # used as an ordered set), maintained in lockstep with ``_runs`` so
         # per-thread queries avoid O(total in-memory runs) full scans. Mirrors
@@ -620,7 +624,7 @@ class MemoryRunStore(RunStore):
         run = self._runs.get(run_id)
         if run is None:
             return False
-        if run["status"] not in ("pending", "running"):
+        if run["status"] not in ("pending", "running") or run_id in self._fenced_deletions:
             return False
         lease = run.get("lease_expires_at")
         if not is_lease_expired(lease, grace_seconds=grace_seconds):
@@ -675,6 +679,15 @@ class MemoryRunStore(RunStore):
         results.sort(key=lambda r: r["created_at"])
         return results
 
+    @asynccontextmanager
+    async def fence_agent_deletion(self, run_id: str, *, owner_worker_id: str) -> AsyncIterator[None]:
+        async with super().fence_agent_deletion(run_id, owner_worker_id=owner_worker_id):
+            self._fenced_deletions.add(run_id)
+            try:
+                yield None
+            finally:
+                self._fenced_deletions.discard(run_id)
+
     async def create_thread_operation_atomic(
         self,
         run_id: str,
@@ -696,7 +709,7 @@ class MemoryRunStore(RunStore):
         evidence_agent_id: str | None = None,
         agent_name: str | None = None,
         agent_owner_user_id: str | None = None,
-        verify_agent_row_exists: bool = False,
+        agent_caller_user_id: str | None = None,
         required_agent_hold_run_id: str | None = None,
         idempotency_request: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -717,7 +730,7 @@ class MemoryRunStore(RunStore):
                     raise RunIdempotencyConflict(existing)
 
         def _is_expired_peer_reservation(row: dict[str, Any]) -> bool:
-            if row.get("owner_worker_id") == owner_worker_id:
+            if row.get("owner_worker_id") == owner_worker_id or row.get("run_id") in self._fenced_deletions:
                 return False
             existing_lease = row.get("lease_expires_at")
             if existing_lease is None:

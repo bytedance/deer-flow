@@ -28,6 +28,7 @@ from deerflow.config import agents_config as _ac
 from deerflow.config.agents_config import (
     SOUL_FILENAME,
     AgentConfig,
+    AgentDefinition,
     resolve_agent_dir,
     validate_agent_name,
 )
@@ -74,6 +75,10 @@ class FileAgentStore(AgentStore):
         if (legacy_dir / "config.yaml").exists():
             return self._read_config_from_dir(legacy_dir, name), None
         raise FileNotFoundError(f"Agent config not found: {user_dir / 'config.yaml'}")
+
+    def get_definition(self, name: str, *, user_id: str | None = None) -> AgentDefinition:
+        config, owner = self.resolve_with_owner(name, user_id=user_id)
+        return AgentDefinition(config, self.get_soul(name, user_id=user_id), owner_user_id=owner)
 
     def exists(self, name: str, *, user_id: str | None = None) -> bool:
         name = validate_agent_name(name)

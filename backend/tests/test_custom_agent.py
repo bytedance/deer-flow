@@ -1938,15 +1938,14 @@ class TestDeleteAgentActiveRunGuard:
             store.create("race-a", {"description": "race"}, "soul", user_id="alice")
             delete_entered = threading.Event()
             release_delete = threading.Event()
-            store_cls = type(store)
-            real_delete = store_cls.delete
+            real_cancel = agents_router._cancel_pending_memory_for_agent
 
-            def paused_delete(self_store, name, *, user_id=None):
+            def paused_cancel(name, user_id):
                 delete_entered.set()
                 assert release_delete.wait(timeout=5)
-                return real_delete(self_store, name, user_id=user_id)
+                real_cancel(name, user_id)
 
-            monkeypatch.setattr(store_cls, "delete", paused_delete)
+            monkeypatch.setattr(agents_router, "_cancel_pending_memory_for_agent", paused_cancel)
             delete_task = asyncio.create_task(agents_router.delete_agent("race-a", req_a))
             try:
                 assert await asyncio.to_thread(delete_entered.wait, 5)
@@ -1965,7 +1964,7 @@ class TestDeleteAgentActiveRunGuard:
             finally:
                 release_delete.set()
                 await delete_task
-            monkeypatch.setattr(store_cls, "delete", real_delete)
+            monkeypatch.setattr(agents_router, "_cancel_pending_memory_for_agent", real_cancel)
             assert not store.exists("race-a", user_id="alice")
             assert await run_repo.list_by_thread(f"thread-race-a-{backend}", user_id="alice") == []
 
@@ -2441,15 +2440,14 @@ class TestDeleteAgentActiveRunGuard:
             # Hold delete in flight on Gateway A.
             entered = threading.Event()
             release = threading.Event()
-            store_cls = type(store)
-            real_delete = store_cls.delete
+            real_cancel = agents_router._cancel_pending_memory_for_agent
 
-            def paused_delete(self_store, name, *, user_id=None):
+            def paused_cancel(name, user_id):
                 entered.set()
                 assert release.wait(timeout=5)
-                return real_delete(self_store, name, user_id=user_id)
+                real_cancel(name, user_id)
 
-            monkeypatch.setattr(store_cls, "delete", paused_delete)
+            monkeypatch.setattr(agents_router, "_cancel_pending_memory_for_agent", paused_cancel)
             delete_task = asyncio.create_task(agents_router.delete_agent("idem-agent", req_a))
             try:
                 assert await asyncio.to_thread(entered.wait, 5)
@@ -2481,7 +2479,6 @@ class TestDeleteAgentActiveRunGuard:
             finally:
                 release.set()
                 await delete_task
-                monkeypatch.setattr(store_cls, "delete", real_delete)
         finally:
             reset_current_user(token)
             await self._teardown_backend_env(engine, previous_api_config)
@@ -2912,7 +2909,7 @@ class TestDeleteAgentActiveRunGuard:
                         multitask_strategy="interrupt",
                         agent_name="doomed-int",
                         agent_owner_user_id="alice",
-                        verify_agent_row_exists=True,
+                        agent_caller_user_id="alice",
                     )
                 still_live = await run_repo.get(live.run_id, user_id="alice")
                 assert still_live is not None and still_live["status"] == "running"
@@ -3359,6 +3356,451 @@ class TestDeleteAgentActiveRunGuard:
                     await agents_router.delete_agent("same-code-bot", req_b)
                 assert peer_exc.value.status_code == 409
                 assert peer_exc.value.detail["code"] == "agent_deletion_in_progress"
+        finally:
+            reset_current_user(token)
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @staticmethod
+    async def _expire_lease(session_factory, run_id: str) -> None:
+        from datetime import UTC, datetime, timedelta
+
+        from sqlalchemy import update
+
+        from deerflow.persistence.run.model import RunRow
+
+        async with session_factory() as session:
+            await session.execute(update(RunRow).where(RunRow.run_id == run_id).values(lease_expires_at=datetime.now(UTC) - timedelta(minutes=5)))
+            await session.commit()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("peer_starts_run", [True, False])
+    @pytest.mark.parametrize("backend", ["file", "db"])
+    async def test_stale_delete_keeps_agent_after_lease_expires_during_memory_cancellation(self, tmp_path: Path, monkeypatch, backend: str, peer_starts_run: bool):
+        """A delete whose reservation expired, reclaimed by a peer or not, must not reach the store."""
+        import threading
+
+        from fastapi import HTTPException
+
+        from app.gateway.routers import agents as agents_router
+        from app.gateway.routers.thread_runs import RunCreateRequest
+        from app.gateway.services import start_run
+        from deerflow.persistence.agents import get_agent_store
+        from deerflow.runtime import RunManager, RunStatus
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, session_factory, run_repo, app_config = await self._setup_backend_env(tmp_path, backend, monkeypatch)
+        token = set_current_user(SimpleNamespace(id="alice"))
+        entered = threading.Event()
+        resume = threading.Event()
+        try:
+            store = get_agent_store()
+            store.create("stale-delete", {"description": "keep"}, "keep soul", user_id="alice")
+            gw_a = RunManager(store=run_repo, worker_id="gw-a")
+            gw_b = RunManager(store=run_repo, worker_id="gw-b")
+            req_a = self._make_start_run_request(gw_a, user_id="alice", app_config=app_config)
+            req_b = self._make_start_run_request(gw_b, user_id="alice", app_config=app_config)
+
+            def paused_cancel(_name, _user_id):
+                entered.set()
+                assert resume.wait(timeout=10)
+
+            monkeypatch.setattr(agents_router, "_cancel_pending_memory_for_agent", paused_cancel)
+            delete_task = asyncio.create_task(agents_router.delete_agent("stale-delete", req_a))
+            assert await asyncio.to_thread(entered.wait, 5)
+            reservation = next(r for r in gw_a._runs.values() if r.operation_kind.value == "agent_delete")
+            await self._expire_lease(session_factory, reservation.run_id)
+
+            if peer_starts_run:
+                with (
+                    patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+                    patch("app.gateway.services.run_agent", new=AsyncMock()),
+                ):
+                    record = await start_run(
+                        RunCreateRequest(assistant_id="stale-delete", input={"messages": [{"role": "user", "content": "hi"}]}),
+                        f"t-stale-{backend}",
+                        req_b,
+                    )
+                await gw_b.set_status(record.run_id, RunStatus.running)
+
+            resume.set()
+            with pytest.raises(HTTPException) as exc_info:
+                await delete_task
+            assert exc_info.value.status_code == 409
+            assert exc_info.value.detail["code"] == "agent_delete_conflict"
+            assert store.get_definition("stale-delete", user_id="alice").soul == "keep soul"
+        finally:
+            resume.set()
+            reset_current_user(token)
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend", ["file", "db"])
+    async def test_peer_run_waits_for_fenced_delete_on_sqlite(self, tmp_path: Path, monkeypatch, backend: str):
+        """The fence holds the SQLite writer, so a peer cannot admit a run until the delete finished."""
+        import shutil
+        import threading
+
+        from fastapi import HTTPException
+
+        from app.gateway.routers import agents as agents_router
+        from app.gateway.routers.thread_runs import RunCreateRequest
+        from app.gateway.services import start_run
+        from deerflow.config.paths import get_paths
+        from deerflow.persistence.agents import get_agent_store
+        from deerflow.runtime import RunManager
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, _sf, run_repo, app_config = await self._setup_backend_env(tmp_path, backend, monkeypatch)
+        token = set_current_user(SimpleNamespace(id="alice"))
+        entered = threading.Event()
+        resume = threading.Event()
+        real_rmtree = shutil.rmtree
+        try:
+            store = get_agent_store()
+            store.create("fenced", {"description": "gone"}, "soul", user_id="alice")
+            agent_dir = get_paths().user_agent_dir("alice", "fenced")
+            agent_dir.mkdir(parents=True, exist_ok=True)
+            gw_a = RunManager(store=run_repo, worker_id="gw-a")
+            gw_b = RunManager(store=run_repo, worker_id="gw-b")
+            req_a = self._make_start_run_request(gw_a, user_id="alice", app_config=app_config)
+            req_b = self._make_start_run_request(gw_b, user_id="alice", app_config=app_config)
+
+            def paused_rmtree(path, *args, **kwargs):
+                if Path(path) == agent_dir:
+                    entered.set()
+                    assert resume.wait(timeout=10)
+                return real_rmtree(path, *args, **kwargs)
+
+            monkeypatch.setattr(shutil, "rmtree", paused_rmtree)
+            delete_task = asyncio.create_task(agents_router.delete_agent("fenced", req_a))
+            assert await asyncio.to_thread(entered.wait, 5)
+
+            with (
+                patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+                patch("app.gateway.services.run_agent", side_effect=AssertionError("must not start")),
+            ):
+                run_task = asyncio.create_task(
+                    start_run(
+                        RunCreateRequest(assistant_id="fenced", input={"messages": [{"role": "user", "content": "hi"}]}),
+                        f"t-fenced-{backend}",
+                        req_b,
+                    )
+                )
+                done, _ = await asyncio.wait({run_task}, timeout=0.3)
+                assert not done
+                resume.set()
+                await delete_task
+                with pytest.raises(HTTPException) as exc_info:
+                    await run_task
+            assert exc_info.value.status_code == 409
+            assert exc_info.value.detail["code"] in ("agent_deleted", "agent_deletion_in_progress")
+            assert not store.exists("fenced", user_id="alice")
+            assert await run_repo.list_inflight() == []
+        finally:
+            resume.set()
+            reset_current_user(token)
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    async def test_failed_file_removal_keeps_db_agent(self, tmp_path: Path, monkeypatch):
+        """The row delete and the file removal succeed or fail together."""
+        from fastapi import HTTPException
+
+        from app.gateway.routers import agents as agents_router
+        from deerflow.config.paths import get_paths
+        from deerflow.persistence.agents import get_agent_store
+        from deerflow.runtime import RunManager
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, _sf, run_repo, app_config = await self._setup_backend_env(tmp_path, "db", monkeypatch)
+        token = set_current_user(SimpleNamespace(id="alice"))
+        try:
+            store = get_agent_store()
+            store.create("sticky", {"description": "x"}, "soul", user_id="alice")
+            get_paths().user_agent_dir("alice", "sticky").mkdir(parents=True)
+            req = self._make_start_run_request(RunManager(store=run_repo, worker_id="gw-1"), user_id="alice", app_config=app_config)
+            with patch("deerflow.persistence.agents.sql.shutil.rmtree", side_effect=OSError("busy")), pytest.raises(HTTPException) as exc_info:
+                await agents_router.delete_agent("sticky", req)
+            assert exc_info.value.status_code == 500
+            assert store.exists("sticky", user_id="alice")
+            await agents_router.delete_agent("sticky", req)
+            assert not store.exists("sticky", user_id="alice")
+        finally:
+            reset_current_user(token)
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    async def test_memory_store_fence_blocks_reclaim_and_rejects_lost_reservation(self):
+        from datetime import UTC, datetime, timedelta
+
+        from deerflow.runtime import AgentDeletionInProgressError, ConflictError, RunManager
+        from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+        store = MemoryRunStore()
+        gw_a = RunManager(store=store, worker_id="gw-a")
+        gw_b = RunManager(store=store, worker_id="gw-b")
+        expired = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
+        run = {"user_id": "alice", "agent_name": "mem", "agent_owner_user_id": "alice"}
+
+        async with gw_a.reserve_agent_deletion("mem", owner_user_id="alice") as reservation:
+            async with gw_a.fence_agent_deletion(reservation):
+                store._runs[reservation.run_id]["lease_expires_at"] = expired
+                with pytest.raises(AgentDeletionInProgressError):
+                    await gw_b.create_or_reject("t-mem", "mem", **run)
+            await gw_b.create_or_reject("t-mem", "mem", **run)
+            with pytest.raises(ConflictError):
+                async with gw_a.fence_agent_deletion(reservation):
+                    pytest.fail("a reclaimed reservation must not reach the delete")
+
+    @staticmethod
+    async def _share_writer_from_alice_and_sally(session_factory):
+        """Bob gets a ``writer`` from Alice and, once hers is gone, one from Sally."""
+        from deerflow.persistence.agents import AgentShare, get_agent_store
+        from deerflow.persistence.user.model import UserGroupRow, UserRow
+
+        async with session_factory() as session:
+            session.add_all(
+                [
+                    UserRow(id="alice", email="alice@example.com", system_role="admin", disabled=False),
+                    UserRow(id="sally", email="sally@example.com", system_role="admin", disabled=False),
+                    UserRow(id="bob", email="bob@example.com", system_role="user", disabled=False),
+                    UserGroupRow(user_id="bob", provider="keycloak", group_name="/alice-team"),
+                    UserGroupRow(user_id="bob", provider="keycloak", group_name="/sally-team"),
+                ]
+            )
+            await session.commit()
+        store = get_agent_store()
+        for owner in ("alice", "sally"):
+            store.create("writer", {"description": owner}, f"{owner} soul", user_id=owner)
+            store.set_shares("writer", [AgentShare("keycloak", f"/{owner}-team")], user_id=owner)
+        return store
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("change", ["other_share", "own_agent", "no_share"])
+    async def test_share_change_after_target_check_rejects_before_side_effects(self, tmp_path: Path, monkeypatch, change: str):
+        """The admission transaction checks the caller's target, not only that the admitted row exists."""
+        from fastapi import HTTPException
+
+        from app.gateway import services as gw_services
+        from app.gateway.routers.thread_runs import RunCreateRequest
+        from deerflow.runtime import RunManager, RunStatus
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, session_factory, run_repo, app_config = await self._setup_backend_env(tmp_path, "db", monkeypatch)
+        token = set_current_user(SimpleNamespace(id="bob"))
+        try:
+            store = await self._share_writer_from_alice_and_sally(session_factory)
+            run_manager = RunManager(store=run_repo, worker_id="gw-1")
+            live = await run_manager.create_or_reject("t-writer", "lead_agent", user_id="bob")
+            await run_manager.set_status(live.run_id, RunStatus.running)
+            real_check = gw_services._check_agent_run_target_status
+
+            async def check_then_change(**kwargs):
+                status = await real_check(**kwargs)
+                if change == "own_agent":
+                    store.create("writer", {"description": "bob"}, "bob soul", user_id="bob")
+                else:
+                    store.set_shares("writer", [], user_id="alice")
+                    if change == "no_share":
+                        store.set_shares("writer", [], user_id="sally")
+                return status
+
+            with (
+                patch.object(gw_services, "_check_agent_run_target_status", side_effect=check_then_change),
+                patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+                patch("app.gateway.services.run_agent", side_effect=AssertionError("must not start")),
+                pytest.raises(HTTPException) as exc_info,
+            ):
+                await gw_services.start_run_reporting_reuse(
+                    RunCreateRequest(assistant_id="writer", multitask_strategy="interrupt", input={"messages": [{"role": "user", "content": "hi"}]}),
+                    "t-writer",
+                    self._make_start_run_request(run_manager, user_id="bob", app_config=app_config),
+                    idempotency_key="http:bob:t-writer:k1",
+                )
+            assert exc_info.value.status_code == 409
+            assert exc_info.value.detail["code"] == ("agent_deleted" if change == "no_share" else "agent_target_changed")
+            assert (await run_repo.get(live.run_id, user_id="bob"))["status"] == "running"
+            assert await run_repo.find_idempotent_run("http:bob:t-writer:k1", user_id="bob") is None
+        finally:
+            reset_current_user(token)
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    async def test_share_change_after_admission_stops_run_before_loading_other_owner(self, tmp_path: Path, monkeypatch):
+        """A run admitted for Alice's agent must fail instead of running Sally's."""
+        from app.gateway import services as gw_services
+        from app.gateway.routers.thread_runs import RunCreateRequest
+        from deerflow.agents.lead_agent import agent as lead_agent_module
+        from deerflow.runtime import RunManager, RunStatus
+        from deerflow.runtime.runs import worker as worker_module
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, session_factory, run_repo, app_config = await self._setup_backend_env(tmp_path, "db", monkeypatch)
+        token = set_current_user(SimpleNamespace(id="bob"))
+        loaded: list[str] = []
+        real_load = lead_agent_module.load_agent_definition
+
+        def tracked_load(*args, **kwargs):
+            definition = real_load(*args, **kwargs)
+            loaded.append(definition.owner_user_id)
+            return definition
+
+        try:
+            store = await self._share_writer_from_alice_and_sally(session_factory)
+            run_manager = RunManager(store=run_repo, worker_id="gw-1")
+            real_run_agent = worker_module.run_agent
+
+            async def change_then_run(*args, **kwargs):
+                store.set_shares("writer", [], user_id="alice")
+                await real_run_agent(*args, **kwargs)
+
+            monkeypatch.setattr(lead_agent_module, "load_agent_definition", tracked_load)
+            with patch("app.gateway.services.run_agent", side_effect=change_then_run):
+                record = await gw_services.start_run(
+                    RunCreateRequest(
+                        assistant_id="writer",
+                        input={"messages": [{"role": "user", "content": "hi"}]},
+                        # A client cannot choose the owner.
+                        context={"__deerflow_agent_owner": "sally"},
+                        config={"context": {"__deerflow_agent_owner": "sally"}},
+                    ),
+                    "t-writer-late",
+                    self._make_start_run_request(run_manager, user_id="bob", app_config=app_config),
+                )
+                await asyncio.wait_for(record.task, timeout=20)
+            assert record.agent_owner_user_id == "alice"
+            assert loaded == ["sally"]
+            assert record.status == RunStatus.error
+            assert "changed ownership or sharing" in record.error
+        finally:
+            reset_current_user(token)
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.parametrize("backend", ["file", "db"])
+    def test_agent_definition_names_its_owner(self, tmp_path: Path, monkeypatch, backend: str):
+        """File and DB definitions carry the owner that admission records, ``None`` for a legacy agent."""
+        from deerflow.config.agents_config import load_agent_config_with_owner, load_agent_definition
+
+        async def setup():
+            return await self._setup_backend_env(tmp_path, backend, monkeypatch)
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, *_ = asyncio.run(setup())
+        try:
+            from deerflow.persistence.agents import get_agent_store
+
+            if backend == "file":
+                legacy = tmp_path / "agents" / "mine"
+                legacy.mkdir(parents=True)
+                (legacy / "config.yaml").write_text("name: mine\n", encoding="utf-8")
+                assert load_agent_definition("mine", user_id="alice").owner_user_id is None
+            # ``create`` refuses a name that the legacy layout already uses.
+            get_agent_store().update("mine", {"name": "mine"}, "soul", user_id="alice")
+            assert load_agent_definition("mine", user_id="alice").owner_user_id == "alice" == load_agent_config_with_owner("mine", user_id="alice")[1]
+        finally:
+            asyncio.run(self._teardown_backend_env(engine, previous_api_config))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("backend", "expected_status"), [("file", 204), ("db", 500)])
+    async def test_fence_commit_failure_reports_whether_agent_is_gone(self, tmp_path: Path, monkeypatch, backend: str, expected_status: int):
+        """Removed files stay removed, while the DB row comes back with the rollback."""
+        from contextlib import asynccontextmanager
+
+        from fastapi import HTTPException
+
+        from app.gateway.routers import agents as agents_router
+        from deerflow.persistence.agents import get_agent_store
+        from deerflow.runtime import RunManager
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, _sf, run_repo, app_config = await self._setup_backend_env(tmp_path, backend, monkeypatch)
+        token = set_current_user(SimpleNamespace(id="alice"))
+        try:
+            store = get_agent_store()
+            store.create("lost-commit", {"description": "x"}, "soul", user_id="alice")
+            run_manager = RunManager(store=run_repo, worker_id="gw-1")
+            req = self._make_start_run_request(run_manager, user_id="alice", app_config=app_config)
+            real_fence = run_repo.fence_agent_deletion
+
+            @asynccontextmanager
+            async def failing_commit(*args, **kwargs):
+                async with real_fence(*args, **kwargs) as session:
+                    yield session
+                    raise OSError("connection lost")
+
+            with patch.object(run_repo, "fence_agent_deletion", failing_commit):
+                if expected_status == 204:
+                    assert await agents_router.delete_agent("lost-commit", req) is None
+                else:
+                    with pytest.raises(HTTPException) as exc_info:
+                        await agents_router.delete_agent("lost-commit", req)
+                    assert exc_info.value.status_code == expected_status
+            assert store.exists("lost-commit", user_id="alice") is (expected_status == 500)
+        finally:
+            reset_current_user(token)
+            await self._teardown_backend_env(engine, previous_api_config)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("header_owner", [None, "im-user"])
+    @pytest.mark.parametrize(("backend", "other"), [("file", "default"), ("db", "default"), ("file", "legacy"), ("db", None)])
+    async def test_channel_run_guards_the_agent_it_executes(self, tmp_path: Path, monkeypatch, backend: str, other: str | None, header_owner: str | None):
+        """Admission resolves the agent for the channel user that assembly uses, bound or not."""
+        from app.gateway.auth_disabled import AUTH_SOURCE_INTERNAL
+        from app.gateway.internal_auth import INTERNAL_OWNER_USER_ID_HEADER_NAME, get_internal_user
+        from app.gateway.routers.thread_runs import RunCreateRequest
+        from app.gateway.services import start_run
+        from deerflow.agents.lead_agent import agent as lead_agent_module
+        from deerflow.persistence.agents import get_agent_store
+        from deerflow.runtime import RunManager
+        from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+        previous_api_config = AgentsApiConfig(**get_agents_api_config().model_dump())
+        engine, _sf, run_repo, app_config = await self._setup_backend_env(tmp_path, backend, monkeypatch)
+        internal_user = get_internal_user()
+        token = set_current_user(internal_user)
+        loaded: list[str | None] = []
+        real_load = lead_agent_module.load_agent_definition
+
+        def tracked_load(*args, **kwargs):
+            definition = real_load(*args, **kwargs)
+            loaded.append(definition.soul)
+            return definition
+
+        try:
+            store = get_agent_store()
+            store.create("writer", {"description": "im"}, "im soul", user_id="im-user")
+            if other == "default":
+                store.create("writer", {"description": "default"}, "default soul", user_id="default")
+            elif other == "legacy":
+                legacy = tmp_path / "agents" / "writer"
+                legacy.mkdir(parents=True)
+                (legacy / "config.yaml").write_text("name: writer\n", encoding="utf-8")
+            monkeypatch.setattr(lead_agent_module, "load_agent_definition", tracked_load)
+            req = self._make_start_run_request(RunManager(store=run_repo, worker_id="gw-1"), user_id="default", app_config=app_config)
+            req.state.user = internal_user
+            req.state.auth_source = AUTH_SOURCE_INTERNAL
+            if header_owner is not None:
+                req.headers = {INTERNAL_OWNER_USER_ID_HEADER_NAME: header_owner}
+            record = await start_run(
+                RunCreateRequest(
+                    assistant_id="lead_agent",
+                    input={"messages": [{"role": "user", "content": "hi"}]},
+                    context={"agent_name": "writer", "user_id": "im-user"},
+                ),
+                "t-channel",
+                req,
+            )
+            await asyncio.wait_for(record.task, timeout=20)
+            assert record.agent_owner_user_id == "im-user"
+            assert loaded == ["im soul"]
+            # No model is configured, so the run still ends in an error, but a later one.
+            assert "changed ownership" not in (record.error or "")
         finally:
             reset_current_user(token)
             await self._teardown_backend_env(engine, previous_api_config)

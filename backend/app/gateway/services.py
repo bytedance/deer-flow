@@ -80,6 +80,7 @@ from deerflow.runtime import (
     ORPHAN_RECOVERY_STOP_REASON,
     AgentDeletedError,
     AgentDeletionInProgressError,
+    AgentTargetChangedError,
     CheckpointStateAccessor,
     ConflictError,
     DisconnectMode,
@@ -106,7 +107,7 @@ from deerflow.runtime.checkpoint_mode import (
 )
 from deerflow.runtime.checkpoint_state import CheckpointStateRead, graph_state_schema
 from deerflow.runtime.client_context import sanitize_client_context
-from deerflow.runtime.context_keys import AGENT_AUTH_CONTEXT_KEY, MCP_BROWSER_USER_CONTEXT_KEY, PROJECT_CONTEXT_KEY
+from deerflow.runtime.context_keys import AGENT_AUTH_CONTEXT_KEY, AGENT_OWNER_CONTEXT_KEY, MCP_BROWSER_USER_CONTEXT_KEY, PROJECT_CONTEXT_KEY
 from deerflow.runtime.events.message_identity import MESSAGE_SEQ_KEY
 from deerflow.runtime.goal import goal_thread_lock
 from deerflow.runtime.journal import build_checkpoint_history_seed_events
@@ -1330,6 +1331,7 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: frozenset[str] = (
             PROJECT_CONTEXT_KEY,
             COORDINATION_WORKER_CONTEXT_KEY,
             AGENT_AUTH_CONTEXT_KEY,
+            AGENT_OWNER_CONTEXT_KEY,
             # Obsolete run field. Discard it even on internal requests.
             "github_token",
             MCP_BROWSER_USER_CONTEXT_KEY,
@@ -3106,6 +3108,10 @@ async def start_run_reporting_reuse(
         # Bootstrap assembly intentionally does not load an agent config: the
         # new agent may not exist yet and setup_agent creates its definition.
         agent_lookup_user_id = owner_user_id or (str(user.id) if user is not None else None)
+        if owner_user_id is None and getattr(user, "system_role", None) == INTERNAL_SYSTEM_ROLE and scope_runtime_config.get("user_id"):
+            # An unbound channel names its end user only in the run context, and
+            # the run executes as that user (see inject_authenticated_user_context).
+            agent_lookup_user_id = str(scope_runtime_config["user_id"])
         agent_config, resolved_agent_name, resolved_agent_owner, agent_in_sql_store = (
             await _load_scope_agent_target(
                 assistant_id=scope_assistant_id,
@@ -3574,6 +3580,8 @@ async def start_run_reporting_reuse(
                         if origin and origin["kind"] == "coordination_wakeup":
                             run_metadata[WAKEUP_PARENT_RUN_METADATA] = request.state.coordination_parent_run_id
 
+                        effective_agent_caller = agent_lookup_user_id or get_effective_user_id()
+
                         async def _create_run(*, required_agent_hold_run_id: str | None = None) -> RunRecord:
                             return await run_mgr.create_or_reject(
                                 thread_id,
@@ -3602,14 +3610,13 @@ async def start_run_reporting_reuse(
                                 evidence_agent_id=(None if scope_runtime_config.get("is_bootstrap") else (_DEFAULT_ASSISTANT_ID if scope_assistant_id == _DEFAULT_ASSISTANT_ID else getattr(agent_config, "name", None))),
                                 agent_name=resolved_agent_name,
                                 agent_owner_user_id=resolved_agent_owner,
-                                verify_agent_row_exists=agent_in_sql_store,
+                                agent_caller_user_id=effective_agent_caller if agent_in_sql_store else None,
                                 required_agent_hold_run_id=required_agent_hold_run_id,
                                 run_id=admission_run_id,
                                 **({"scheduled_launch_claim": scheduled_launch_claim} if scheduled_launch_claim is not None else {}),
                                 **({"execution_fence": request.state.extension_execution_fence} if getattr(request.state, "extension_execution_fence", None) is not None else {}),
                             )
 
-                        effective_agent_caller = agent_lookup_user_id or run_user_id
                         needs_off_db_agent_hold = (
                             resolved_agent_name is not None and resolved_agent_owner is not None and (not agent_in_sql_store or resolved_agent_owner != effective_agent_caller) and callable(getattr(run_mgr, "reserve_agent_admission", None))
                         )
@@ -3668,6 +3675,9 @@ async def start_run_reporting_reuse(
                     except AgentDeletedError:
                         assert resolved_agent_name is not None
                         _raise_agent_target_changed_409(resolved_agent_name, "deleted")
+                    except AgentTargetChangedError:
+                        assert resolved_agent_name is not None
+                        _raise_agent_target_changed_409(resolved_agent_name, "owner_changed")
                     except RunIdempotencyUnsupported as exc:
                         raise HTTPException(status_code=503, detail=str(exc)) from exc
                     except RunIdempotencyKeyMismatch as exc:

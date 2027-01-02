@@ -10,6 +10,8 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
@@ -1249,6 +1251,34 @@ class RunRepository(RunStore):
             result = await session.execute(stmt)
             return [self._row_to_dict(r) for r in result.scalars()]
 
+    @asynccontextmanager
+    async def fence_agent_deletion(self, run_id: str, *, owner_worker_id: str) -> AsyncIterator[AsyncSession]:
+        """Lock a live ``agent_delete`` reservation until the body finishes, then commit.
+
+        Peers cannot reclaim the locked row: admission rejects instead of waiting
+        for it, and orphan recovery waits. The change clock stays untouched:
+        taking it here would stop every run admission while files are removed.
+        """
+        from deerflow.runtime.runs.manager import ConflictError
+
+        async with self._sf() as session:
+            if session.bind.dialect.name == "sqlite":
+                await session.execute(text("BEGIN IMMEDIATE"))
+            await self._lock_owned_row(session, run_id)
+            held = await session.scalar(
+                select(RunRow.run_id).where(
+                    RunRow.run_id == run_id,
+                    RunRow.operation_kind == "agent_delete",
+                    RunRow.status.in_(("pending", "running")),
+                    RunRow.owner_worker_id == owner_worker_id,
+                    or_(RunRow.lease_expires_at.is_(None), self._live_lease_predicate(session)),
+                )
+            )
+            if held is None:
+                raise ConflictError("Agent deletion reservation is no longer held")
+            yield session
+            await session.commit()
+
     async def create_thread_operation_atomic(
         self,
         run_id: str,
@@ -1270,7 +1300,7 @@ class RunRepository(RunStore):
         evidence_agent_id: str | None = None,
         agent_name: str | None = None,
         agent_owner_user_id: str | None = None,
-        verify_agent_row_exists: bool = False,
+        agent_caller_user_id: str | None = None,
         required_agent_hold_run_id: str | None = None,
         idempotency_request: dict[str, Any] | None = None,
         execution_fence=None,
@@ -1293,6 +1323,7 @@ class RunRepository(RunStore):
             AgentActiveRunsConflictError,
             AgentDeletedError,
             AgentDeletionInProgressError,
+            AgentTargetChangedError,
             ConflictError,
         )
 
@@ -1376,6 +1407,21 @@ class RunRepository(RunStore):
                         row_lease = row_lease.replace(tzinfo=UTC)
                     return row_lease < cutoff
 
+                async def _reclaim_expired_reservation(row: RunRow, error: str) -> bool:
+                    """Interrupt ``row``, or return ``False`` while its owner still uses it.
+
+                    The owner keeps the row locked while it deletes the agent. This
+                    transaction holds the change clock, so it must not wait for that
+                    lock. The owner may also have renewed or released the row since
+                    it was read.
+                    """
+                    active = (RunRow.run_id == row.run_id, RunRow.status.in_(("pending", "running")))
+                    expired = (*active, RunRow.owner_worker_id == row.owner_worker_id, RunRow.lease_expires_at < cutoff)
+                    if await session.scalar(select(RunRow.run_id).where(*expired).with_for_update(skip_locked=True)) is None:
+                        return await session.scalar(select(RunRow.run_id).where(*active)) is None
+                    await session.execute(update(RunRow).where(*active).values(status="interrupted", error=error, updated_at=now, change_seq=change_seq).execution_options(synchronize_session=False))
+                    return True
+
                 if operation_kind == "agent_delete":
                     active_agent_rows = (
                         (
@@ -1405,12 +1451,11 @@ class RunRepository(RunStore):
                         else:
                             raise AgentDeletionInProgressError(f"Agent '{normalized_agent_name}' is already being deleted")
                     for expired_row in expired_reservations:
-                        expired_row.status = "interrupted"
-                        expired_row.error = "Expired agent admission hold" if expired_row.operation_kind == "agent_run_hold" else "Expired agent deletion reservation"
-                        expired_row.updated_at = now
-                        expired_row.change_seq = change_seq
-                    if expired_reservations:
-                        await session.flush()
+                        if expired_row.operation_kind == "agent_run_hold":
+                            if not await _reclaim_expired_reservation(expired_row, "Expired agent admission hold"):
+                                raise AgentActiveRunsConflictError(f"Agent '{normalized_agent_name}' has active runs")
+                        elif not await _reclaim_expired_reservation(expired_row, "Expired agent deletion reservation"):
+                            raise AgentDeletionInProgressError(f"Agent '{normalized_agent_name}' is already being deleted")
                 else:
                     deleting_rows = (
                         (
@@ -1426,18 +1471,9 @@ class RunRepository(RunStore):
                         .scalars()
                         .all()
                     )
-                    expired_deletions_for_run: list[RunRow] = []
                     for deleting_row in deleting_rows:
-                        if _is_expired_peer_agent_reservation(deleting_row):
-                            deleting_row.status = "interrupted"
-                            deleting_row.error = "Expired agent deletion reservation"
-                            deleting_row.updated_at = now
-                            deleting_row.change_seq = change_seq
-                            expired_deletions_for_run.append(deleting_row)
-                        else:
+                        if not _is_expired_peer_agent_reservation(deleting_row) or not await _reclaim_expired_reservation(deleting_row, "Expired agent deletion reservation"):
                             raise AgentDeletionInProgressError(f"Agent '{normalized_agent_name}' is being deleted")
-                    if expired_deletions_for_run:
-                        await session.flush()
                     if operation_kind == "run" and required_agent_hold_run_id is not None:
                         # Confirm this worker still holds its live admission hold
                         # BEFORE claiming interrupt/rollback runs or inserting the
@@ -1461,22 +1497,17 @@ class RunRepository(RunStore):
                         )
                         if hold_id is None:
                             raise ConflictError(f"Agent '{normalized_agent_name}' admission hold is no longer active")
-                    if operation_kind == "run" and verify_agent_row_exists:
-                        from deerflow.persistence.agents.model import AgentRow
+                    if operation_kind == "run" and agent_caller_user_id is not None:
+                        from deerflow.persistence.agents.sql import visible_agent_owners
 
-                        # Verify the SQL-backed agent row still exists under the
-                        # shared advisory / writer lock BEFORE claiming any runs
-                        # for interrupt/rollback or inserting the new run row.
-                        agent_row_id = await session.scalar(
-                            select(AgentRow.id)
-                            .where(
-                                AgentRow.user_id == agent_owner_user_id,
-                                AgentRow.name == normalized_agent_name,
-                            )
-                            .limit(1)
-                        )
-                        if agent_row_id is None:
+                        # Resolve the SQL-backed agent for the caller again, under
+                        # the shared advisory / writer lock and BEFORE claiming any
+                        # runs for interrupt/rollback or inserting the new run row.
+                        effective_owner = await session.scalar(visible_agent_owners(normalized_agent_name, agent_caller_user_id))
+                        if effective_owner is None:
                             raise AgentDeletedError(f"Agent '{normalized_agent_name}' was deleted before the run could start")
+                        if effective_owner != agent_owner_user_id:
+                            raise AgentTargetChangedError(f"Agent '{normalized_agent_name}' changed owner before the run could start")
 
             if scheduled_launch_claim is not None:
                 # The clock write above also reserves the SQLite writer. Check the

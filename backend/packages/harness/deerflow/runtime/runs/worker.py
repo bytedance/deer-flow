@@ -65,6 +65,7 @@ from deerflow.runtime.checkpoint_state import (
 )
 from deerflow.runtime.context_keys import (
     AGENT_AUTH_CONTEXT_KEY,
+    AGENT_OWNER_CONTEXT_KEY,
     CHECKPOINT_AGENT_NAME_METADATA_KEY,
     CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY,
     DEFAULT_AGENT_NAME_METADATA_VALUE,
@@ -715,6 +716,7 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: Final[frozenset[str]] = (
             SCHEDULER_CAPABILITY_CONTEXT_KEY,
             AGENT_RUNS_CONTEXT_KEY,
             AGENT_AUTH_CONTEXT_KEY,
+            AGENT_OWNER_CONTEXT_KEY,
             MCP_BROWSER_USER_CONTEXT_KEY,
             "__run_input_control",
             "__tool_approval_runtime",
@@ -872,6 +874,7 @@ def _install_runtime_context(config: dict, runtime_context: dict[str, Any]) -> N
         configurable.pop(SCHEDULER_CAPABILITY_CONTEXT_KEY, None)
         configurable.pop(AGENT_RUNS_CONTEXT_KEY, None)
         configurable.pop(AGENT_AUTH_CONTEXT_KEY, None)
+        configurable.pop(AGENT_OWNER_CONTEXT_KEY, None)
         configurable.pop(MCP_BROWSER_USER_CONTEXT_KEY, None)
     existing_context = config.get("context")
     if isinstance(existing_context, dict):
@@ -1697,6 +1700,8 @@ async def run_agent(
             agent_mcp_authority=ctx.agent_mcp_authority,
             mcp_browser_user=ctx.mcp_browser_user,
         )
+        if record.agent_name is not None:
+            runtime_ctx[AGENT_OWNER_CONTEXT_KEY] = record.agent_owner_user_id
         # A disabled all-reject escape still needs the HITL hook to consume the
         # pending interrupt. The assembly marker makes that hook deny rather
         # than pause again; all other runs cannot inject this internal mode.

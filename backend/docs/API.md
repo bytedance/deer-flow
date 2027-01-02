@@ -1008,9 +1008,10 @@ still list each user as an owner.
 - `DELETE /api/agents/{name}` returns `409` with a coded detail when the resolved agent (matched by owner and normalized directory/DB key, including active runs started by members of a group-shared agent) cannot be deleted safely:
   - `agent_has_active_runs`: one or more nonterminal (`pending` or `running`) runs are active; configuration, buffered memory, and active runs are left untouched
   - `agent_deletion_in_progress`: another deletion for the same agent is already in flight
-  - `agent_delete_conflict`: the deletion reservation lease was lost or conflicted before the delete ran
+  - `agent_delete_conflict`: the deletion reservation lease was lost or conflicted before the delete ran; the request can be retried
   - Legacy shared-layout file agents and memory-only directories without `config.yaml` still return `409` without cancelling buffered memory
-  - Runs admitted during a concurrent deletion return `409` with `agent_deletion_in_progress`, `agent_deleted`, or `agent_target_changed` (if ownership/sharing changed before admission)
+  - Runs admitted during a concurrent deletion return `409` with `agent_deletion_in_progress`, `agent_deleted`, or `agent_target_changed` (if ownership/sharing changed before admission); the thread's current run keeps going and the `Idempotency-Key` is not consumed
+  - A run whose agent name resolves to another owner after admission ends with `error` instead of running the other owner's agent
   - *Rolling-upgrade note:* Runs admitted by older Gateway versions prior to migration `0074_run_agent_identity` have `agent_name = NULL` and do not block agent deletion; drain active runs before performing a rolling upgrade if strict enforcement during cutover is required
 - `/api/agents` and `/api/user-profile` routes answer unexpected failures with a fixed `500` detail such as `{"detail": "Failed to get agent"}`; an unparsable agent `config.yaml` or a filesystem error names host paths, so the full exception stays in server logs
 - Scheduled-task create and update return `invalid_assistant` (422) with a fixed message when the selected agent's config cannot be loaded

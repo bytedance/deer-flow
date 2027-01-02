@@ -127,7 +127,10 @@ class AgentStore(abc.ABC):
 
     def get_definition(self, name: str, *, user_id: str | None = None) -> AgentDefinition:
         """Return config and SOUL together; the db backend reads both from one row. Raises like :meth:`get`."""
-        return AgentDefinition(self.get(name, user_id=user_id), self.get_soul(name, user_id=user_id))
+        from deerflow.runtime.user_context import get_effective_user_id
+
+        effective_user = user_id or get_effective_user_id()
+        return AgentDefinition(self.get(name, user_id=effective_user), self.get_soul(name, user_id=effective_user), owner_user_id=effective_user)
 
     def resolve_with_owner(self, name: str, *, user_id: str | None = None) -> tuple[AgentConfig, str | None]:
         """Return ``(config, owner_user_id)`` for ``name`` visible to ``user_id``.

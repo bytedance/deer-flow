@@ -2580,7 +2580,7 @@ class RunManager:
         evidence_agent_id: str | None = None,
         agent_name: str | None = None,
         agent_owner_user_id: str | None = None,
-        verify_agent_row_exists: bool = False,
+        agent_caller_user_id: str | None = None,
         required_agent_hold_run_id: str | None = None,
         idempotency_request: dict[str, Any] | None = None,
         run_id: str | None = None,
@@ -2605,7 +2605,7 @@ class RunManager:
                 evidence_agent_id=evidence_agent_id,
                 agent_name=agent_name,
                 agent_owner_user_id=agent_owner_user_id,
-                verify_agent_row_exists=verify_agent_row_exists,
+                agent_caller_user_id=agent_caller_user_id,
                 required_agent_hold_run_id=required_agent_hold_run_id,
                 idempotency_request=idempotency_request,
                 run_id=run_id,
@@ -2615,7 +2615,7 @@ class RunManager:
 
         try:
             return await admit()
-        except (AgentDeletionInProgressError, AgentDeletedError):
+        except (AgentDeletionInProgressError, AgentDeletedError, AgentTargetChangedError):
             raise
         except ConflictError:
             if idempotency_key is None:
@@ -2700,7 +2700,7 @@ class RunManager:
         evidence_agent_id: str | None = None,
         agent_name: str | None = None,
         agent_owner_user_id: str | None = None,
-        verify_agent_row_exists: bool = False,
+        agent_caller_user_id: str | None = None,
         required_agent_hold_run_id: str | None = None,
         idempotency_request: dict[str, Any] | None = None,
         run_id: str | None = None,
@@ -2918,8 +2918,8 @@ class RunManager:
                         create_kwargs["agent_name"] = normalized_agent_name
                     if agent_owner_user_id is not None and _store_accepts_idempotency_parameter(self._store, "agent_owner_user_id"):
                         create_kwargs["agent_owner_user_id"] = agent_owner_user_id
-                    if verify_agent_row_exists and _store_accepts_idempotency_parameter(self._store, "verify_agent_row_exists"):
-                        create_kwargs["verify_agent_row_exists"] = True
+                    if agent_caller_user_id is not None and _store_accepts_idempotency_parameter(self._store, "agent_caller_user_id"):
+                        create_kwargs["agent_caller_user_id"] = agent_caller_user_id
                     if required_agent_hold_run_id is not None and _store_accepts_idempotency_parameter(self._store, "required_agent_hold_run_id"):
                         create_kwargs["required_agent_hold_run_id"] = required_agent_hold_run_id
                     if idempotency_request is not None:
@@ -2964,8 +2964,8 @@ class RunManager:
                         create_kwargs["agent_name"] = normalized_agent_name
                     if agent_owner_user_id is not None and _store_accepts_idempotency_parameter(self._store, "agent_owner_user_id"):
                         create_kwargs["agent_owner_user_id"] = agent_owner_user_id
-                    if verify_agent_row_exists and _store_accepts_idempotency_parameter(self._store, "verify_agent_row_exists"):
-                        create_kwargs["verify_agent_row_exists"] = True
+                    if agent_caller_user_id is not None and _store_accepts_idempotency_parameter(self._store, "agent_caller_user_id"):
+                        create_kwargs["agent_caller_user_id"] = agent_caller_user_id
                     if required_agent_hold_run_id is not None and _store_accepts_idempotency_parameter(self._store, "required_agent_hold_run_id"):
                         create_kwargs["required_agent_hold_run_id"] = required_agent_hold_run_id
                     if idempotency_request is not None:
@@ -3239,6 +3239,22 @@ class RunManager:
             agent_owner_user_id=owner_user_id,
         ) as record:
             yield record
+
+    @asynccontextmanager
+    async def fence_agent_deletion(self, reservation: RunRecord) -> AsyncIterator[Any | None]:
+        """Hold ``reservation`` against a peer's reclaim through the destructive step.
+
+        Raises :class:`ConflictError` when this worker lost the reservation. Do
+        slow work before entering: a SQL store keeps a transaction open. Yields
+        that transaction's session, or ``None`` without a SQL store.
+        """
+        if reservation.abort_event.is_set():
+            raise ConflictError(f"Agent '{reservation.agent_name}' deletion reservation lease was lost")
+        if self._store is None:
+            yield None
+            return
+        async with self._store.fence_agent_deletion(reservation.run_id, owner_worker_id=self._worker_id) as session:
+            yield session
 
     @asynccontextmanager
     async def reserve_agent_admission(
@@ -4294,6 +4310,10 @@ class AgentDeletionInProgressError(ConflictError):
 
 class AgentDeletedError(ConflictError):
     """Raised when the target custom agent no longer exists at atomic admission time."""
+
+
+class AgentTargetChangedError(ConflictError):
+    """Raised when the agent name resolves to another owner at atomic admission time."""
 
 
 class UnsupportedStrategyError(Exception):
