@@ -76,6 +76,23 @@ describe("extension mentions", () => {
     ]);
     expect(result.failed).toBe(true);
   });
+  it("bounds mention queries by code points without splitting a surrogate pair", async () => {
+    const queries: string[] = [];
+    const provider = entry("team", async (query: string) => {
+      queries.push(query);
+      return [];
+    });
+    const fits = `${"a".repeat(255)}😀`;
+    for (const query of [fits, `${fits}b`]) {
+      await searchExtensionMentions([provider], query, {
+        locale: "en-US",
+        threadId: "thread",
+        signal: new AbortController().signal,
+      });
+    }
+    expect(queries).toHaveLength(2);
+    expect(queries).toEqual([fits, fits]);
+  });
   it("settles even if a provider ignores cancellation", async () => {
     const abort = new AbortController();
     const pending = searchExtensionMentions(

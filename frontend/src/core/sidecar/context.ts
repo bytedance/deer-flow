@@ -4,6 +4,7 @@ import {
   extractTextFromMessage,
   isHiddenFromUIMessage,
 } from "@/core/messages/utils";
+import { truncateToCodePoints } from "@/core/utils/text";
 
 export type SidecarContextRole = "user" | "assistant";
 
@@ -46,10 +47,11 @@ function labelOfRole(role: SidecarContextRole) {
 }
 
 function truncateContextText(content: string, maxChars: number) {
-  if (content.length <= maxChars) {
+  const truncated = truncateToCodePoints(content, maxChars);
+  if (truncated === content) {
     return content;
   }
-  return `${content.slice(0, maxChars).trimEnd()}\n[truncated]`;
+  return `${truncated.trimEnd()}\n[truncated]`;
 }
 
 export function buildParentConversationContext(
@@ -103,7 +105,7 @@ export function buildParentConversationContext(
       ...message,
       content,
     });
-    selectedChars += content.length;
+    selectedChars += Array.from(content).length;
   }
 
   return selectedMessages;

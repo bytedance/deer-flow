@@ -1,3 +1,5 @@
+import { truncateToCodePoints } from "@/core/utils/text";
+
 import type { ExtensionMention, MentionContext } from "./contracts";
 import { activeFrontendExtensions, type LoadedContribution } from "./registry";
 import {
@@ -81,7 +83,7 @@ export async function searchExtensionMentions(
         const candidates = await Promise.race([
           Promise.resolve().then(() => {
             abort.signal.throwIfAborted();
-            return provider.search(query.slice(0, 256), {
+            return provider.search(truncateToCodePoints(query, 256), {
               ...context,
               namespace: contribution.namespace,
               settings: contribution.settings,
