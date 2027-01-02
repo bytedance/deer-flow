@@ -431,6 +431,8 @@ class MemoryManager(BaseModel):
         raise NotImplementedError
     def update_fact(self, fact_id, content=None, category=None, confidence=None, *, agent_name=None, user_id=None) -> dict:
         raise NotImplementedError
+    def confirm_fact(self, fact_id, *, agent_name=None, user_id=None) -> dict:
+        raise NotImplementedError
     def on_pre_compress(self, messages) -> str:
         return ""
     def on_turn_start(self, turn_number, message, **kwargs) -> None:

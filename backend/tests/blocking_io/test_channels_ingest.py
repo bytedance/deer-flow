@@ -218,3 +218,26 @@ async def test_cancelled_inbound_ingest_drains_client_construction(isolated_uplo
     finally:
         release_construction.set()
         await asyncio.gather(ingestion, return_exceptions=True)
+
+
+async def test_run_client_loads_tls_off_loop_and_closes_after_workers_stop(tmp_path, monkeypatch):
+    from app.channels.message_bus import MessageBus
+    from app.channels.store import JsonChannelStore
+
+    original_context = ssl.create_default_context
+    tls_threads = []
+
+    def create_context(*args, **kwargs):
+        tls_threads.append(threading.get_ident())
+        return original_context(*args, **kwargs)
+
+    monkeypatch.setattr(ssl, "create_default_context", create_context)
+    manager = mgr.ChannelManager(bus=MessageBus(), store=JsonChannelStore(tmp_path / "store.json"))
+    await manager.start()
+    try:
+        first, second = await asyncio.gather(manager._get_client(), manager._get_client())
+        assert first is second
+        assert tls_threads and threading.get_ident() not in tls_threads
+    finally:
+        await manager.stop()
+    assert first.http.is_closed

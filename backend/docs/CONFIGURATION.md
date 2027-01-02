@@ -1635,6 +1635,11 @@ discarded results. With either filter enabled, the tool returns `[]` when
 You.com finds no results or filtering removes every result. Without filters,
 an empty response keeps the existing `No results found` error.
 
+The model can also pass the optional `time_range` argument (`day`, `week`,
+`month`, or `year`). DeerFlow sends it as You.com's `freshness` parameter, with
+or without an API key. Omitting it leaves the request unchanged. If the query
+also contains a temporal phrase, You.com uses the broader of the two windows.
+
 #### Serply source filters
 
 Set `SERPLY_API_KEY` and configure the `web_search` entry in `config.yaml`.
@@ -2316,6 +2321,26 @@ in-flight creates. If all slots are occupied and no warm sandbox can be evicted,
 acquisition raises `SandboxCapacityExceededError` before calling the SDK. This
 can protect a namespace ResourceQuota only when one Gateway process owns the
 provider and `replicas` does not exceed the quota's pod capacity.
+
+Without `thread_workspace`, the sandbox holds the thread's remote files.
+If an eviction is still deleting that sandbox, the Gateway returns HTTP 503
+and keeps the local thread data. Retry thread deletion after the eviction
+finishes. When retrying a failed deletion, the provider waits up to
+`ready_timeout` for termination or a 404. An unconfirmed retry keeps the
+slot occupied until deletion is confirmed or the original lifetime expires.
+
+With `overflow_policy: reject`, the provider also waits for confirmation
+after warm eviction, thread cleanup or failed setup of a newly created
+sandbox. If the server accepts the deletion but a temporary status check
+failure prevents confirmation, the Gateway returns HTTP 503 for thread
+deletion and keeps the local data for a retry.
+
+At capacity, a later acquisition rechecks unconfirmed deletions before
+rejecting the request or evicting another sandbox. If an earlier holder of
+the requested workspace occupies the last slot, the provider can terminate
+that holder before reserving the slot. Handoff checks known holders missing
+from the claim listing and waits for stopping holders to finish. If their
+status is unavailable, retry the acquisition later.
 
 **boxd Machine Sandbox** (runs each sandbox as an isolated [boxd](https://boxd.sh?ref=deer-flow) machine):
 
