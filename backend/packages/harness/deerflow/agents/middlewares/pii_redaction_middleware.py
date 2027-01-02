@@ -29,6 +29,8 @@ Scope model (mirrors the structural guardrails):
   same allowlist as ``ToolResultSanitizationMiddleware`` (first-party web tools
   by name, MCP tools via their ``deerflow_mcp`` tag), so redacted text is what
   enters model context in the first place;
+* stored artifact listings are projected under the current policy on each
+  model request, including when a thread resumes with a new policy;
 * subagents are covered because ``build_subagent_runtime_middlewares`` reuses
   this base;
 * The memory-enqueue path is covered by the follow-up slice (#5577):
@@ -57,10 +59,11 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import logging
 import re
 from bisect import bisect_right
-from collections.abc import Awaitable, Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from dataclasses import replace as dc_replace
@@ -69,22 +72,28 @@ from typing import override
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import (
+    ExtendedModelResponse,
     ModelCallResult,
     ModelRequest,
     ModelResponse,
 )
-from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 from langgraph.errors import GraphBubbleUp
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
 from deerflow.agents.middlewares.message_utils import requires_input_sanitization
+from deerflow.agents.middlewares.tool_call_args import response_chain_id, without_response_chain_id
 from deerflow.agents.middlewares.tool_result_sanitization_middleware import _REMOTE_CONTENT_TOOL_NAMES
 from deerflow.agents.middlewares.tool_transform_meta import append_tool_transform
 from deerflow.config.pii_redaction_config import PiiRedactionConfig
+from deerflow.tools.artifact_registry import project_artifact_list_result
 from deerflow.tools.mcp_metadata import is_mcp_tool
 
 logger = logging.getLogger(__name__)
+
+_ARTIFACT_LIST_WIRE_DIGEST = "deerflow_artifact_list_wire_digest"
+_ARTIFACT_LIST_CHAIN_STALE = "deerflow_artifact_list_chain_stale"
 
 # ---------------------------------------------------------------------------
 # Checksum validators — the deterministic gate for numeric identifiers.
@@ -502,6 +511,39 @@ def _redact_json_value(value: object, redactor: _Redactor) -> tuple[object, bool
     return value, False
 
 
+def _artifact_list_requires_replay(messages: list[AnyMessage], digest: str | None) -> bool:
+    """Only reuse a provider chain known to contain this listing projection."""
+    replies = [message for message in reversed(messages) if isinstance(message, AIMessage)]
+    latest = replies[0] if replies else None
+    if latest is not None and isinstance(latest.response_metadata, Mapping) and latest.response_metadata.get(_ARTIFACT_LIST_CHAIN_STALE) is True:
+        return True
+    chained = next((message for message in replies if response_chain_id(message) is not None), None)
+    recorded = chained.response_metadata.get(_ARTIFACT_LIST_WIRE_DIGEST) if chained is not None else None
+    recorded = recorded if isinstance(recorded, str) else None
+    return recorded != digest or (digest is not None and chained is not latest)
+
+
+def _record_artifact_list_projection(response: ModelCallResult, digest: str | None, replayed: bool) -> ModelCallResult:
+    if digest is None and not replayed:
+        return response
+
+    def record(reply: AIMessage) -> AIMessage:
+        metadata = dict(reply.response_metadata)
+        if response_chain_id(reply) is None:
+            metadata[_ARTIFACT_LIST_CHAIN_STALE] = True
+        elif digest is not None:
+            metadata[_ARTIFACT_LIST_WIRE_DIGEST] = digest
+        return reply.model_copy(update={"response_metadata": metadata})
+
+    if isinstance(response, AIMessage):
+        return record(response)
+    if isinstance(response, ModelResponse):
+        return dc_replace(response, result=[record(message) if isinstance(message, AIMessage) else message for message in response.result])
+    if isinstance(response, ExtendedModelResponse):
+        return dc_replace(response, model_response=_record_artifact_list_projection(response.model_response, digest, replayed))
+    return response
+
+
 class PiiRedactionMiddleware(AgentMiddleware[AgentState]):
     """Rewrite PII in user messages and remote tool results to placeholders.
 
@@ -522,7 +564,7 @@ class PiiRedactionMiddleware(AgentMiddleware[AgentState]):
             "detectors": sorted(detector.name for detector in self._detectors),
         }
 
-    # -- model-call boundary: genuine user messages ---------------------------
+    # -- model-call boundary: user messages and artifact listing history ------
 
     def _process_request(self, request: ModelRequest) -> ModelRequest:
         redactor = _Redactor(self._detectors, self._token_key)
@@ -532,6 +574,13 @@ class PiiRedactionMiddleware(AgentMiddleware[AgentState]):
         redacted_summary = redactor.redact(summary) if isinstance(summary, str) else summary
         changed = False
         for index, msg in enumerate(messages):
+            if isinstance(msg, ToolMessage):
+                if (content := project_artifact_list_result(msg, redactor.redact)) is not None:
+                    additional_kwargs = dict(msg.additional_kwargs)
+                    append_tool_transform(additional_kwargs, "pii_redaction", by="PiiRedactionMiddleware")
+                    messages[index] = msg.model_copy(update={"content": content, "additional_kwargs": additional_kwargs})
+                    changed = True
+                continue
             if not isinstance(msg, HumanMessage) or not requires_input_sanitization(msg):
                 continue
             try:
@@ -566,14 +615,30 @@ class PiiRedactionMiddleware(AgentMiddleware[AgentState]):
             updates["state"] = {**state, "summary_text": redacted_summary}
         return request.override(**updates) if updates else request
 
-    def _try_process(self, request: ModelRequest) -> ModelRequest:
+    def _prepare_request(self, request: ModelRequest) -> tuple[ModelRequest, str | None, bool]:
         try:
-            return self._process_request(request)
+            prepared = self._process_request(request)
+            digest = None
+            if prepared is not request and self._token_key:
+                # The only ToolMessages this middleware copies are listing pages.
+                listings = [(projected.id, projected.tool_call_id, projected.content) for original, projected in zip(request.messages, prepared.messages, strict=True) if projected is not original and isinstance(projected, ToolMessage)]
+                if listings:
+                    # A detector change can alter earlier user messages even if
+                    # the listing itself looks the same.
+                    detectors = [detector.name for detector in self._detectors]
+                    payload = json.dumps([detectors, listings], separators=(",", ":")).encode("utf-8")
+                    digest = hmac.digest(self._token_key.encode("utf-8"), b"artifact-listing\x00" + payload, "sha256").hex()
+            # A change back to the stored text invalidates a chain that
+            # previously carried redacted pages.
+            replay = _artifact_list_requires_replay(prepared.messages, digest)
+            if replay:
+                prepared = prepared.override(messages=[without_response_chain_id(message) for message in prepared.messages])
+            return prepared, digest, replay
         except GraphBubbleUp:
             raise
         except Exception:
             logger.warning("PII redaction processing failed; passing original request to model", exc_info=True)
-            return request
+            return request, None, False
 
     @override
     def wrap_model_call(
@@ -581,7 +646,8 @@ class PiiRedactionMiddleware(AgentMiddleware[AgentState]):
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelCallResult:
-        return handler(self._try_process(request))
+        prepared, digest, replay = self._prepare_request(request)
+        return _record_artifact_list_projection(handler(prepared), digest, replay)
 
     @override
     async def awrap_model_call(
@@ -589,7 +655,8 @@ class PiiRedactionMiddleware(AgentMiddleware[AgentState]):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelCallResult:
-        return await handler(self._try_process(request))
+        prepared, digest, replay = self._prepare_request(request)
+        return _record_artifact_list_projection(await handler(prepared), digest, replay)
 
     # -- tool boundary: remote-content tool results ---------------------------
 
