@@ -581,6 +581,183 @@ class TestEnvPolicy:
         env = build_sandbox_env()
         assert "ANTHROPIC_API_KEY" not in env
 
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [
+            ("PIP_INDEX_URL", "https://user:index-pw@pypi.example/simple"),
+            ("PIP_EXTRA_INDEX_URL", "https://pypi.org/simple https://__token__:index-pw@pypi.example/simple"),
+            ("UV_INDEX_URL", "https://user:index-pw@pypi.example/simple"),
+            ("HTTPS_PROXY", "http://user:proxy-pw@proxy.example:3128"),
+            ("https_proxy", "http://user:proxy-pw@proxy.example:3128"),
+            ("ALL_PROXY", "socks5://user:proxy-pw@proxy.example:1080"),
+            ("CELERY_BROKER_URL", "redis://:broker-pw@redis.example:6379/0"),
+            # uv's current index form; behind an option or quotes is fail-safe
+            # coverage (pip itself rejects those forms).
+            ("UV_INDEX", "private=https://u:idx-pw@pypi.example/simple"),
+            ("PIP_INDEX_URL", "--index-url=https://u:index-pw@pypi.example/simple"),
+            ("PIP_INDEX_URL", '"https://u:index-pw@pypi.example/simple"'),
+            # A password containing a space: clients read the whole authority.
+            ("PIP_INDEX_URL", "https://user:p w@pypi.example/simple"),
+            # Empty password: the credential sits in the username slot.
+            ("PIP_INDEX_URL", "https://TOKEN:@pypi.example/simple"),
+            # Scheme-less proxies the clients accept: underscore host, IPv6, query tail.
+            ("HTTPS_PROXY", "user:proxy-pw@proxy_host:3128"),
+            ("HTTPS_PROXY", "user:proxy-pw@[::1]:3128"),
+            ("https_proxy", "user:proxy-pw@proxy.example:3128?q=1"),
+            # A URL later in a scheme-less proxy value: query, fragment, path, space tail.
+            ("HTTPS_PROXY", "user:proxy-pw@proxy.example:3128?q=https://x.example"),
+            ("HTTPS_PROXY", "user:proxy-pw@proxy.example:3128#https://x.example"),
+            ("HTTPS_PROXY", "user:proxy-pw@proxy.example:3128/pac?url=https://wpad.example"),
+            ("HTTPS_PROXY", "user:proxy-pw@proxy.example:3128 https://ok.example"),
+            # A percent-encoded colon: clients unquote the userinfo and send user:pw.
+            ("PIP_INDEX_URL", "https://user%3Aindex-pw@pypi.example/simple"),
+            ("HTTPS_PROXY", "user%3Aproxy-pw@proxy.example:3128"),
+            # urllib.request ends the authority at the first / after the first @,
+            # so a later @ moves the userinfo boundary and it sends a password.
+            ("HTTPS_PROXY", "https://mirror.example/simple user:proxy-pw@proxy.example:3128"),
+            ("ALL_PROXY", "https://mirror.example/simple http://TOKEN@proxy.example:3128"),
+            ("SOME_SERVICE_ENDPOINT", "http://user:pw@[::1"),  # unparsable userinfo URL: fail safe
+            ("HTTPS_PROXY", "user:proxy-pw@proxy.example:3128"),  # curl treats a scheme-less proxy as http://
+        ],
+    )
+    def test_url_password_in_value_does_not_reach_the_subprocess_env(self, monkeypatch, name, value):
+        """Names that match no pattern still leak when their value is ``scheme://user:pw@host``.
+
+        pip, uv and most HTTP clients read these variables with no flag, so the
+        password reaches any skill subprocess that runs them.
+        """
+        from deerflow.sandbox.env_policy import build_sandbox_env
+
+        monkeypatch.setenv(name, value)
+        # Compare case-insensitively: Windows stores environment keys upper-cased,
+        # so a lowercase ``https_proxy`` check would pass on main there.
+        assert name.upper() not in {key.upper() for key in build_sandbox_env()}
+
+    def test_is_blocked_env_value_flags_url_passwords(self):
+        from deerflow.sandbox.env_policy import is_blocked_env_value
+
+        assert is_blocked_env_value("https://user:pw@pypi.example/simple") is True
+        assert is_blocked_env_value("https://pypi.org/simple https://u:pw@pypi.example/simple") is True
+        assert is_blocked_env_value("http://user:pw@[::1") is True  # unparsable: fail safe
+        assert is_blocked_env_value("user:pw@proxy.example:3128", name="HTTPS_PROXY") is True  # scheme-less proxy
+        assert is_blocked_env_value("user:pw@proxy.example:3128") is False  # same shape, not a proxy variable
+        assert is_blocked_env_value("https://TOKEN:@pypi.example/simple") is True  # empty password slot
+        assert is_blocked_env_value("https://user%3Apw@pypi.example/simple") is True  # encoded colon
+        assert is_blocked_env_value("user:pw@proxy.example:3128?u=https://x", name="HTTPS_PROXY") is True
+        assert is_blocked_env_value("user:pw@internal.example", name="NO_PROXY") is False  # lists hosts
+        assert is_blocked_env_value("http://proxy.example:3128", name="HTTPS_PROXY") is False
+        assert is_blocked_env_value("https://user@proxy.example:3128", name="HTTPS_PROXY") is False  # username only
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            # A separator the clients repair to ``://``. uv, npm and the
+            # urllib-based clients accept a single slash, extra slashes, a
+            # backslash, no separator at all, or one broken by whitespace, and
+            # still send the userinfo as ``http://user:pw@host``.
+            "http:/user:pw@pypi.example/simple",
+            "http:///user:pw@pypi.example/simple",
+            "http:user:pw@pypi.example/simple",
+            "http:\\user:pw@pypi.example/simple",
+            "https:/user:pw@proxy.example:3128",
+            "socks5:/user:pw@proxy.example:1080",
+        ],
+    )
+    def test_mangled_scheme_separator_still_flags_the_password(self, value):
+        """A repaired separator must not hide the password.
+
+        ``http:/user:pw@host`` passes a scan that only looks for ``://``, but the
+        client rewrites the separator and sends the userinfo anyway.
+        """
+        from deerflow.sandbox.env_policy import is_blocked_env_value
+
+        assert is_blocked_env_value(value) is True
+        assert is_blocked_env_value(value, name="HTTPS_PROXY") is True
+
+    @pytest.mark.parametrize("name", ["PIP_INDEX_URL", "HTTPS_PROXY", "SOME_SERVICE_ENDPOINT"])
+    def test_mangled_scheme_separator_does_not_reach_the_subprocess_env(self, monkeypatch, name):
+        from deerflow.sandbox.env_policy import build_sandbox_env
+
+        monkeypatch.setenv(name, "http:/user:mangled-pw@pypi.example/simple")
+        assert name.upper() not in {key.upper() for key in build_sandbox_env()}
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            # Folding the separator must not block a value that carries no
+            # userinfo, a non-HTTP scheme, or a Windows path.
+            "http:/proxy.example:3128",
+            "http:proxy.example:3128",
+            "socks5:/proxy.example:1080",
+            "mailto:dev@example.com",
+            "com.example:lib:1.0@aar",
+            "C:\\proj\\node_modules\\@types",
+        ],
+    )
+    def test_mangled_scheme_separator_keeps_harmless_values(self, value):
+        """Folding the separator must not block a value with no password.
+
+        Checked under the default name: in a proxy variable these shapes are
+        blocked already, independent of the separator (see the proxied case below).
+        """
+        from deerflow.sandbox.env_policy import is_blocked_env_value
+
+        assert is_blocked_env_value(value) is False
+
+    @pytest.mark.parametrize(
+        "value",
+        ["http:/user:pw@pypi.example/simple", "https:\\user:pw@pypi.example/simple"],
+    )
+    def test_mangled_separator_proxy_value_is_blocked(self, value):
+        """The proxy path needs no separate rule: the folded value is scanned above."""
+        from deerflow.sandbox.env_policy import is_blocked_env_value
+
+        assert is_blocked_env_value(value, name="HTTPS_PROXY") is True
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "http://proxy.example:3128",
+            "https://pypi.org/simple",
+            "ssh://git@github.com/org/repo.git",  # username only: not a secret
+            "https://user@host.example/path",
+            "https://user%40example.com@host.example/path",  # encoded @, still username only
+            "dev@example.com",  # no scheme
+            "git@github.com:org/repo.git",  # scp-style: username only
+            "python:3.12@sha256:0123abcd",  # image digest, not userinfo
+            "user@proxy.example:3128",  # scheme-less, username only
+            # Scheme-less ``a:b@c`` shapes outside a proxy variable: nothing reads them
+            # as a credential, so they must survive.
+            "C:\\proj\\node_modules\\@types",
+            "C:\\Users\\me\\file@2x.png",
+            "mailto:dev@example.com",
+            "com.example:lib:1.0@aar",
+            "user:pw@proxy.example:3128",
+            "https://registry.npmjs.org/@types/node",  # ``@`` in the path, not the authority
+            "/home/user/project",
+            "",
+        ],
+    )
+    def test_values_without_url_password_are_inherited(self, monkeypatch, value):
+        from deerflow.sandbox.env_policy import build_sandbox_env, is_blocked_env_value
+
+        monkeypatch.setenv("DEERFLOW_PLAIN_VALUE", value)
+        assert is_blocked_env_value(value) is False
+        assert build_sandbox_env().get("DEERFLOW_PLAIN_VALUE") == value
+
+    def test_injected_url_with_password_still_wins(self, monkeypatch):
+        """The value check applies to the inherited environment only.
+
+        A request-scoped or operator-configured value is authorized upstream, so a
+        skill that declares ``PIP_INDEX_URL`` still receives it.
+        """
+        from deerflow.sandbox.env_policy import build_sandbox_env
+
+        monkeypatch.setenv("PIP_INDEX_URL", "https://user:host-pw@pypi.example/simple")
+        injected = {"PIP_INDEX_URL": "https://user:scoped-pw@pypi.example/simple"}
+        env = build_sandbox_env(injected=injected)
+        assert env["PIP_INDEX_URL"] == "https://user:scoped-pw@pypi.example/simple"
+
 
 class TestRequiredSecretsParsing:
     """SKILL.md ``required-secrets`` frontmatter parsing (Slice 2)."""
@@ -1650,3 +1827,45 @@ class TestEndToEndRealSubprocess:
         # 6. Per-call scope: a later command without injection cannot see the token.
         leaked = sandbox.execute_command("echo [$ERP_TOKEN]")
         assert _SECRET not in leaked
+
+
+# --- PR #9480 review comment 4992925365 -------------------------------------
+# A username-only token behind a mangled proxy separator is the password for
+# clients that do not repair the separator; folding alone made it a bare username.
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "http:TOKEN@proxy.example:3128",
+        "https:TOKEN@proxy.example:3128",
+        "http:%2f%2fTOKEN@proxy.example:3128",
+        "http:\\TOKEN@proxy.example:3128",
+    ],
+)
+@pytest.mark.parametrize("name", ["HTTPS_PROXY", "http_proxy", "ALL_PROXY"])
+def test_proxy_token_behind_unrepaired_separator_is_blocked(value, name):
+    from deerflow.sandbox.env_policy import is_blocked_env_value
+
+    assert is_blocked_env_value(value, name=name) is True
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "http:/user@proxy.example:3128",
+        "https://user@proxy.example:3128",
+        "user@proxy.example:3128",
+    ],
+)
+def test_proxy_bare_username_still_passes(value):
+    from deerflow.sandbox.env_policy import is_blocked_env_value
+
+    assert is_blocked_env_value(value, name="HTTPS_PROXY") is False
+
+
+def test_unrepaired_proxy_token_is_dropped_from_sandbox_env(monkeypatch):
+    from deerflow.sandbox.env_policy import build_sandbox_env
+
+    monkeypatch.setenv("HTTPS_PROXY", "http:TOKEN@proxy.example:3128")
+    assert "HTTPS_PROXY" not in build_sandbox_env()
