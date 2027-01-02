@@ -6,15 +6,16 @@ cache hit and a local fallback must never vote on the model's accuracy, a skip
 whose outcome is unknown must be censored rather than counted as saved, and the
 miss-rate bound must be the exact Clopper-Pearson interval it claims to be.
 
-Only the pure analysis logic is covered here — population classification, the
+This covers JSONL record boundaries and the analysis logic — population classification, the
 saved/miss arithmetic, the no-network baseline comparison, the confidence bound
-and the gate outcomes. The JSONL loading and the report printing are plumbing.
+and the gate outcomes.
 """
 
 from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
 import math
 import sys
 from pathlib import Path
@@ -594,7 +595,19 @@ def test_build_report_refuses_enforce_when_the_baseline_covers_only_a_subset():
     assert report["gate_summary"]["enable_recommended"] is False
 
 
-# --- label filtering ------------------------------------------------------
+# --- record loading and label filtering -----------------------------------
+
+
+def test_load_records_keeps_unicode_separators_inside_json_strings(tmp_path: Path):
+    path = tmp_path / "shadow.jsonl"
+    records = [_payload(note="first\u2028second\u2029third\x85last"), _payload(mutations_accepted=1)]
+    path.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in records), encoding="utf-8", newline="\r\n")
+
+    loaded = eval_script.load_records(path)
+
+    assert loaded.malformed_lines == 0
+    assert [record.index for record in loaded.records] == [1, 2]
+    assert [record.miss for record in loaded.records] == [False, True]
 
 
 def test_label_filter_matches_dotted_paths_and_typed_values():
