@@ -231,18 +231,28 @@ class AioSandbox(Sandbox):
         self._shared_data_scope = scope
         self._shared_mounts = tuple(sorted(shared_mounts, key=lambda item: len(item[0]), reverse=True))
 
+    _THREAD_DATA_MOUNT_ROOTS: tuple[str, ...] = (
+        f"{VIRTUAL_PATH_PREFIX}/workspace",
+        f"{VIRTUAL_PATH_PREFIX}/uploads",
+        f"{VIRTUAL_PATH_PREFIX}/outputs",
+    )
+
     def file_operation_lock_key(self, path: str) -> tuple[str, str]:
         """Share locks on mounted host paths across sandboxes sharing the same backing files.
 
-        - ``/mnt/user-data`` paths share ``self._shared_data_scope`` across
-          skill-scoped containers of one thread when thread data mounts are shared.
-        - Writable configured host mounts share ``("aio-mount", backing_path)``
-          across every container mounting that host directory.
+        - Writable host mounts (configured ``sandbox.mounts`` and provider-generated
+          writable mounts) share ``("aio-mount", backing_path)`` across every
+          container mounting that host directory.
+        - Built-in per-thread ``/mnt/user-data/{workspace,uploads,outputs}``
+          mounts share ``self._shared_data_scope`` across skill-scoped containers
+          of one thread and take precedence over a broader ``/mnt/user-data`` mount
+          (while more-specific nested custom mounts still win by longest prefix).
         - Container-private paths remain scoped to ``self.id`` so distinct
           containers never contend on unrelated files.
         """
         norm_path = normalize_sandbox_path(path) if path else path
         if norm_path:
+            matched_mount: tuple[str, str] | None = None
             for container_root, host_root in self._shared_mounts:
                 if container_root == "/":
                     relative = norm_path.lstrip("/")
@@ -255,8 +265,19 @@ class AioSandbox(Sandbox):
                 backing_path = join_host_path(host_root, *relative.split("/")) if relative else host_root
                 if "\\" in host_root:
                     backing_path = backing_path.lower()
-                return ("aio-mount", backing_path)
-            if self._shared_data_scope and is_user_data_path(norm_path):
+                matched_mount = (container_root, backing_path)
+                break
+
+            matched_thread_root_len = 0
+            if self._shared_data_scope:
+                for thread_root in self._THREAD_DATA_MOUNT_ROOTS:
+                    if norm_path == thread_root or norm_path.startswith(thread_root + "/"):
+                        matched_thread_root_len = len(thread_root)
+                        break
+
+            if matched_mount is not None and len(matched_mount[0]) >= matched_thread_root_len:
+                return ("aio-mount", matched_mount[1])
+            if self._shared_data_scope and (matched_thread_root_len > 0 or is_user_data_path(norm_path)):
                 return (self._shared_data_scope, norm_path)
         sandbox_id = self.id or f"instance:{id(self)}"
         return (sandbox_id, norm_path)

@@ -815,13 +815,16 @@ def test_subagent_skill_scope_shares_aio_file_operation_lock_for_thread_data(tmp
         return p
 
     shared_host_dir = tmp_path / "shared-project"
+    shared_user_data_root = tmp_path / "shared-user-data-root"
     shared_user_data_dir = tmp_path / "shared-user-data"
     readonly_host_dir = tmp_path / "readonly-data"
     shared_host_dir.mkdir()
+    shared_user_data_root.mkdir()
     shared_user_data_dir.mkdir()
     readonly_host_dir.mkdir()
     configured_mounts = [
         SimpleNamespace(host_path=str(shared_host_dir), container_path="/mnt/project", read_only=False),
+        SimpleNamespace(host_path=str(shared_user_data_root), container_path="/mnt/user-data", read_only=False),
         SimpleNamespace(host_path=str(shared_user_data_dir), container_path="/mnt/user-data/shared", read_only=False),
         SimpleNamespace(host_path=str(readonly_host_dir), container_path="/mnt/readonly", read_only=True),
     ]
@@ -870,13 +873,24 @@ def test_subagent_skill_scope_shares_aio_file_operation_lock_for_thread_data(tmp
     assert lock_a is not get_file_operation_lock(sandbox_other_thread, "/mnt/user-data/workspace/shared.txt")
     assert lock_a is not get_file_operation_lock(sandbox_other_user, "/mnt/user-data/workspace/shared.txt")
     # Writable shared host mounts synchronize across skill-scoped and cross-thread containers,
-    # including custom mounts nested below /mnt/user-data.
+    # including exact /mnt/user-data mounts (for paths outside built-in workspace/uploads/outputs)
+    # and custom mounts nested below /mnt/user-data.
     mount_lock_a = get_file_operation_lock(sandbox_a, "/mnt/project/app.py")
     assert mount_lock_a is get_file_operation_lock(sandbox_b, "//mnt/project/./app.py")
     assert mount_lock_a is get_file_operation_lock(sandbox_other_thread, "/mnt/project/app.py")
+    exact_root_lock = get_file_operation_lock(sandbox_a, "/mnt/user-data/extra.txt")
+    assert exact_root_lock is get_file_operation_lock(sandbox_other_thread, "//mnt/user-data/./extra.txt")
+    assert exact_root_lock is get_file_operation_lock(sandbox_other_user, "/mnt/user-data/extra.txt")
     user_data_mount_lock = get_file_operation_lock(sandbox_a, "/mnt/user-data/shared/notes.md")
     assert user_data_mount_lock is get_file_operation_lock(sandbox_other_thread, "//mnt/user-data/shared/./notes.md")
     assert user_data_mount_lock is get_file_operation_lock(sandbox_other_user, "/mnt/user-data/shared/notes.md")
+    assert user_data_mount_lock is not exact_root_lock
+    # Provider-generated writable per-user mounts (Lark CLI data/locks) synchronize
+    # across same-user containers and stay isolated across users.
+    lark_lock_a = get_file_operation_lock(sandbox_a, "/mnt/integrations/lark-cli/data/tokens.json")
+    assert lark_lock_a is get_file_operation_lock(sandbox_b, "/mnt/integrations/lark-cli/data/tokens.json")
+    assert lark_lock_a is get_file_operation_lock(sandbox_other_thread, "/mnt/integrations/lark-cli/data/tokens.json")
+    assert lark_lock_a is not get_file_operation_lock(sandbox_other_user, "/mnt/integrations/lark-cli/data/tokens.json")
     # Read-only mounts and container-private files stay isolated per sandbox container.
     assert get_file_operation_lock(sandbox_a, "/mnt/readonly/data.txt") is not get_file_operation_lock(sandbox_b, "/mnt/readonly/data.txt")
     assert get_file_operation_lock(sandbox_a, "/tmp/scratch.txt") is not get_file_operation_lock(sandbox_b, "/tmp/scratch.txt")
