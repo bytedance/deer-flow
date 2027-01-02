@@ -234,9 +234,10 @@ before the retention sweep reclaims it. Restore returns the document to its
 origin project, or to a project you pick when the origin is gone or archived;
 if the target already holds an identical active file, the entries merge.
 Before merging, DeerFlow checks both original files against their recorded
-checksums. If either check fails or a file changes before the merge, the
-document stays in Trash. You can restore it to a different project to keep
-both copies.
+checksums and rechecks their file versions under the document locks. If
+either check fails, or if the active original resolves inside the directory
+that would be removed, restore returns `409 content_missing` and the source
+stays in Trash. You can restore it to a different project to keep both copies.
 Deleting a project moves its entire shelf to trash in the same step.
 
 If the retention configuration cannot be read, automatic cleanup is deferred
@@ -251,10 +252,15 @@ directories. If an upload crashes after placing its original but before the
 database commit, that directory can remain on disk.
 
 A restore that merges identical documents can also leave a directory behind.
-The merge commits before the Gateway removes the discarded copy. If removal
-fails, the target document stays available and the source has no Trash entry
-to retry. Look for `Merge cleanup failed for discarded document` in the Gateway
-log. Its `user_id` and `stored_relpath` identify the directory under
+Once the merge commits, the source no longer has a Trash entry to retry.
+Immediately before removing the discarded copy, the Gateway rechecks file
+versions. If storage changed since the locked check, restore still reports
+`merged`, but cleanup preserves the source directory. Look for
+`Merge verification changed after commit` in the Gateway log and use the
+logged path to recover the original before deleting anything.
+
+If removal itself fails, look for `Merge cleanup failed for discarded
+document` in the Gateway log. Its `user_id` and `stored_relpath` identify the directory under
 `DEER_FLOW_HOME/users/<user_id>/projects/<stored_relpath>`. The log also
 includes the filesystem error.
 

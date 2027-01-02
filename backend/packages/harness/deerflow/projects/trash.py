@@ -109,9 +109,14 @@ def make_purge_file_remover(paths: Paths, *, user_id: str | None) -> Callable[[d
     return _remove
 
 
-def _remove_namespace_tree(paths: Paths, *, user_id: str, relpath: str) -> None:
-    """Worker-thread: remove one document's whole namespace + empty parents."""
-    namespace = paths.project_document_path(user_id, relpath)
+def _remove_namespace_tree(paths: Paths, *, user_id: str, source: dict, target: dict, verified: dict[Path, tuple[int, ...]]) -> None:
+    """Worker-thread: keep the recovery copy if storage changed after the locked check."""
+    namespace = paths.project_document_path(user_id, source["stored_relpath"])
+    # The database has committed. Recheck in this worker, without yielding
+    # between validation and cleanup. External writers do not take row locks.
+    if _merge_originals(paths, user_id=user_id, source=source, target=target, verify_digests=False) != verified:
+        logger.warning("Merge verification changed after commit; recover discarded document %s from %s", source["id"], namespace)
+        return
     shutil.rmtree(namespace)
     documents_dir = namespace.parents[2]
     parent = namespace.parent
@@ -126,6 +131,12 @@ def _merge_originals(paths: Paths, *, user_id: str, source: dict, target: dict, 
     for row in (source, target):
         try:
             original = original_file_path(paths, user_id=user_id, row=row)
+            if row is target:
+                # A matching digest is insufficient if cleanup would break
+                # the surviving document's link to its original.
+                namespace = paths.project_document_path(user_id, source["stored_relpath"])
+                if original.resolve(strict=True).is_relative_to(namespace):
+                    return None
             info = original.stat()
             if not stat.S_ISREG(info.st_mode) or info.st_size != row["size_bytes"]:
                 return None
@@ -136,7 +147,7 @@ def _merge_originals(paths: Paths, *, user_id: str, source: dict, target: dict, 
                         return None
                     if hashlib.file_digest(stream, "sha256").hexdigest() != row["sha256"]:
                         return None
-        except OSError:
+        except (OSError, RuntimeError, ValueError):
             return None
     return versions
 
@@ -172,9 +183,9 @@ async def restore_document(
         return await run_file_io(_merge_originals, paths, user_id=user_id, source=source, target=row, verify_digests=False) == verified
 
     outcome, row = await repo.restore(document_id, target_project_id=target_project_id, check_content=_check, user_id=user_id)
-    if outcome == "merged" and source is not None:
+    if outcome == "merged" and source is not None and row is not None and verified is not None:
         try:
-            await run_file_io(_remove_namespace_tree, paths, user_id=user_id, relpath=source["stored_relpath"])
+            await run_file_io(_remove_namespace_tree, paths, user_id=user_id, source=source, target=row, verified=verified)
         except Exception:
             logger.warning(
                 "Merge cleanup failed for discarded document %s (user_id=%s, stored_relpath=%s)",
