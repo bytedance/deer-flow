@@ -44,6 +44,122 @@ async def _repo(tmp_path) -> SubagentBatchRepository:
 
 
 @pytest.mark.asyncio
+async def test_preview_holds_items_until_owner_approval(batch_repository) -> None:
+    repo = batch_repository
+    await _create(repo, count=12, max_live=12, preview_count=5)
+    assert await repo.approve_preview("batch-1", user_id="user-1") is None
+    now = datetime.now(UTC)
+
+    async def claim(repository, owner="worker-1"):
+        return await repository.claim_items(now=now, lease_owner=owner, lease_seconds=60, limit=1)
+
+    for position in range(5):
+        (item,) = await claim(repo)
+        assert (item["position"], item["attempt"]) == (position, 1)
+        assert await finalize_item(repo, item["id"], owner="worker-1", succeeded=True, at=now, token_usage={"total_tokens": 25})
+
+    for _ in range(3):
+        claimed = await claim(repo)
+        assert not claimed, f"Item {claimed[0]['position'] + 1} was claimed before preview approval"
+
+    # Discard the connection pool and worker-local repository state.
+    await get_engine().dispose()
+    restarted = SubagentBatchRepository(get_session_factory())
+    assert (await restarted.pause_batch("batch-1", user_id="user-1"))["status"] == "paused"
+    assert (await restarted.resume_batch("batch-1", user_id="user-1"))["status"] == "queued"
+    assert await claim(restarted, "worker-2") == []
+    before = await restarted.list_items("batch-1", user_id="user-1", include_result=True)
+    assert [(item["status"], item["attempt"]) for item in before[5:]] == [("held", 0)] * 7
+    assert all(item["result"] == "done" and item["token_usage"]["total_tokens"] == 25 for item in before[:5])
+
+    approved = await restarted.approve_preview("batch-1", user_id="user-1")
+    assert approved["preview_count"] == 5
+    assert approved["preview_approved_at"]
+    assert approved["counts"]["pending"] == 7
+    replay = await repo.approve_preview("batch-1", user_id="user-1")
+    assert replay == approved
+
+    for position in range(5, 12):
+        (item,) = await claim(restarted, "worker-2")
+        assert (item["position"], item["attempt"]) == (position, 1)
+        assert await finalize_item(restarted, item["id"], owner="worker-2", succeeded=True, at=now)
+    assert await claim(restarted, "worker-2") == []
+    after = await restarted.list_items("batch-1", user_id="user-1", include_result=True)
+    assert after[:5] == before[:5]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unknown", [False, True], ids=["failed", "outcome-unknown"])
+async def test_preview_can_only_be_approved_after_successful_execution(batch_repository, unknown) -> None:
+    repo = batch_repository
+    await _create(repo, count=2, max_attempts=1, preview_count=1, recovery_policy="conservative" if unknown else "retry")
+    now = datetime.now(UTC)
+    (sample,) = await _claim_one(repo, now)
+    if unknown:
+        assert await repo.mark_item_dispatch_started(sample["id"], lease_owner="worker-1", now=now)
+        assert await repo.mark_item_outcome_unknown(sample["id"], lease_owner="worker-1", error="lost report", now=now)
+    else:
+        assert await finalize_item(repo, sample["id"], owner="worker-1", at=now)
+    assert await repo.approve_preview("batch-1", user_id="user-1") is None
+    assert await _claim_one(repo, now) == []
+    retry = await repo.retry_item("batch-1", sample["id"], user_id="user-1")
+    if unknown:
+        assert retry is None
+    else:
+        assert retry is not None
+        (retried,) = await _claim_one(repo, now)
+        assert retried["id"] == sample["id"]
+        assert await finalize_item(repo, sample["id"], owner="worker-1", succeeded=True, at=now)
+        assert (await repo.approve_preview("batch-1", user_id="user-1"))["counts"]["pending"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_action", ["approve_preview", "cancel_batch"])
+async def test_preview_approval_and_cancel_serialize(batch_repository, first_action) -> None:
+    repo = batch_repository
+    await _create(repo, count=2, preview_count=1)
+    now = datetime.now(UTC)
+    (sample,) = await _claim_one(repo, now)
+    assert await finalize_item(repo, sample["id"], owner="worker-1", succeeded=True, at=now)
+
+    written, release, peer_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def hold_write():
+        written.set()
+        await release.wait()
+
+    async def peer():
+        peer_started.set()
+        action = repo.cancel_batch if first_action == "approve_preview" else repo.approve_preview
+        return await action("batch-1", user_id="user-1")
+
+    first = SubagentBatchRepository(lambda: RetrySession(repo._sf(), after_write=hold_write))
+    tasks = [asyncio.create_task(getattr(first, first_action)("batch-1", user_id="user-1"))]
+    try:
+        await asyncio.wait_for(written.wait(), 10)
+        tasks.append(asyncio.create_task(peer()))
+        await asyncio.wait_for(peer_started.wait(), 10)
+        release.set()
+        winner, follower = await asyncio.wait_for(asyncio.gather(*tasks), 10)
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    stored = await repo.get_batch("batch-1", user_id="user-1")
+    assert stored["status"] == "cancelled"
+    if first_action == "approve_preview":
+        assert follower["status"] == "cancelled"
+        assert stored["preview_approved_at"] == winner["preview_approved_at"] is not None
+    else:
+        assert winner["status"] == "cancelled" and follower is None
+        assert stored["preview_approved_at"] is None
+    assert await repo.approve_preview("batch-1", user_id="user-1") is None
+    assert await _claim_one(repo, now) == []
+    items = await repo.list_items("batch-1", user_id="user-1")
+    assert [(item["status"], item["attempt"]) for item in items] == [("succeeded", 1), ("cancelled", 0)]
+
+
+@pytest.mark.asyncio
 async def test_claim_separates_total_live_leased_and_running(tmp_path) -> None:
     repo = await _repo(tmp_path)
     created = await _create(repo)
@@ -1691,6 +1807,41 @@ async def test_provider_backoff_columns_survive_a_migration_round_trip(batch_rep
     await asyncio.to_thread(command.upgrade, config, "head")
     migrated = await item_state(repo._sf, item["id"])
     assert (migrated["not_before"], migrated["provider_retries"]) == (None, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approve", [False, True], ids=["cancelled", "approved"])
+async def test_preview_migration_protects_held_items_and_preserves_reports(batch_repository, approve) -> None:
+    repo = batch_repository
+    await _create(repo, count=2, preview_count=1)
+    now = datetime.now(UTC)
+    (sample,) = await _claim_one(repo, now)
+    assert await finalize_item(repo, sample["id"], owner="worker-1", succeeded=True, at=now)
+
+    engine = get_engine()
+    async with engine.connect() as connection:
+        schema = await connection.scalar(text("SELECT current_schema()")) if engine.dialect.name == "postgresql" else ""
+    config = bootstrap._get_alembic_config(engine, postgres_schema=schema)
+    previous = "0073_run_final_output"
+    with pytest.raises(RuntimeError, match="items await preview approval"):
+        await asyncio.to_thread(command.downgrade, config, previous)
+    async with engine.connect() as connection:
+        assert await connection.scalar(text("SELECT version_num FROM alembic_version")) == "0074_batch_preview_approval"
+    assert (await repo.get_batch("batch-1", user_id="user-1"))["counts"]["held"] == 1
+
+    resolve = repo.approve_preview if approve else repo.cancel_batch
+    assert await resolve("batch-1", user_id="user-1") is not None
+    await asyncio.to_thread(command.downgrade, config, previous)
+    async with engine.connect() as connection:
+        columns = await connection.run_sync(lambda sync: {column["name"] for column in inspect(sync).get_columns("subagent_batches")})
+        assert {"preview_count", "preview_approved_at"}.isdisjoint(columns)
+        assert await connection.scalar(text("SELECT version_num FROM alembic_version")) == previous
+    await asyncio.to_thread(command.upgrade, config, "head")
+    restored = await repo.get_batch("batch-1", user_id="user-1")
+    assert "preview_count" not in restored and "held" not in restored["counts"]
+    saved = await repo.list_items("batch-1", user_id="user-1", include_result=True)
+    assert (saved[0]["id"], saved[0]["status"], saved[0]["result"]) == (sample["id"], "succeeded", "done")
+    assert (saved[1]["status"], saved[1]["attempt"]) == ("pending" if approve else "cancelled", 0)
 
 
 @pytest.mark.parametrize(

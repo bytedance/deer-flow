@@ -78,6 +78,7 @@ from app.gateway.routers import (
 )
 from app.gateway.trace_middleware import TraceMiddleware
 from deerflow.config import app_config as deerflow_app_config
+from deerflow.config.deployment_config import is_auth_disabled
 from deerflow.logging_config import DEFAULT_LOG_DATE_FORMAT, DEFAULT_LOG_FORMAT, configure_logging
 from deerflow.sandbox.sandbox_provider import get_sandbox_provider, hold_sandbox_shutdown_ownership
 from deerflow.tracing.monocle import setup_monocle_tracing_if_enabled
@@ -1191,6 +1192,7 @@ async def _gateway_lifespan(
                 dispatch_continuation=continuations.dispatch,
                 cancel_continuation=continuations.cancel,
                 resolve_principal=lambda batch: resolve_batch_principal(batch, load_user=app.state.agent_runs_host.load_user),
+                supports_preview_approval=not is_auth_disabled(),
             )
             app.state.subagent_batch_service = batch_service
             if subagent_batches_config.enabled:

@@ -447,6 +447,15 @@ async def test_item_template_submits_the_built_items(batch_service, args, expect
         ({"item_template": {"prompt": "Do {n}", "count": "3"}}, "count"),
         ({"item_template": {"prompt": "Do {n}", "count": 2, "first": -1}}, "first"),
         ({"item_template": {"prompt": "Do {n}", "count": 2, "depends_on": ["item-1"]}}, "depends_on"),
+        ({"item_template": _CHUNK_TEMPLATE, "preview_count": 0}, "at least 1"),
+        ({"item_template": _CHUNK_TEMPLATE, "preview_count": -1}, "at least 1"),
+        ({"item_template": _CHUNK_TEMPLATE, "preview_count": 3}, "less than the item count"),
+        ({"item_template": _CHUNK_TEMPLATE, "preview_count": 4}, "less than the item count"),
+        ({"item_template": _CHUNK_TEMPLATE, "preview_count": "1"}, "preview_count"),
+        ({"item_template": _CHUNK_TEMPLATE, "preview_count": True}, "preview_count"),
+        ({"items": [{"key": "a", "prompt": "one"}], "preview_count": 1}, "requires item_template"),
+        ({"item_template": _CHUNK_TEMPLATE, "items": [], "preview_count": 1}, "cannot be combined"),
+        ({"item_template": _CHUNK_TEMPLATE, "continuation": "Summarize", "preview_count": 1}, "cannot be combined"),
     ],
     ids=[
         "neither",
@@ -464,12 +473,22 @@ async def test_item_template_submits_the_built_items(batch_service, args, expect
         "string-count",
         "negative-first",
         "depends-on",
+        "zero-preview",
+        "negative-preview",
+        "preview-is-whole-batch",
+        "preview-larger-than-batch",
+        "string-preview",
+        "bool-preview",
+        "preview-with-explicit-items",
+        "preview-with-empty-items",
+        "preview-with-followup",
     ],
 )
 # Rejected before any database write; the over-limit lookup also runs on PostgreSQL below.
 @pytest.mark.parametrize("batch_service", ["sqlite"], indirect=True)
 async def test_batch_task_rejects_unusable_item_input_without_submitting(batch_service, args, error) -> None:
     service, repository = batch_service
+    service.supports_preview_approval = True
 
     receipt = await _submit_through_graph(service, _template_dispatch(args))
 
@@ -479,9 +498,14 @@ async def test_batch_task_rejects_unusable_item_input_without_submitting(batch_s
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("changed", [False, True], ids=["same-template", "changed-count"])
-async def test_item_template_replay_returns_the_batch_or_conflicts(batch_service, changed) -> None:
+@pytest.mark.parametrize(
+    ("first_preview", "replay_preview", "changed_count"),
+    [(None, None, False), (None, None, True), (1, 1, False), (1, 2, False), (None, 1, False), (1, None, False)],
+    ids=["same-template", "changed-count", "same-preview", "changed-preview", "added-preview", "removed-preview"],
+)
+async def test_item_template_replay_returns_the_batch_or_conflicts(batch_service, first_preview, replay_preview, changed_count) -> None:
     service, repository = batch_service
+    service.supports_preview_approval = True
     tools = tool_module.bind_batch_tools(service)
     config = {"configurable": {"thread_id": "thread-1"}}
 
@@ -494,16 +518,41 @@ async def test_item_template_replay_returns_the_batch_or_conflicts(batch_service
         )
         return next(message for message in state["messages"] if isinstance(message, ToolMessage))
 
-    first = await submit(_template_dispatch({"item_template": _CHUNK_TEMPLATE}), "run-1")
-    replay = await submit(_template_dispatch({"item_template": {**_CHUNK_TEMPLATE, "count": 4} if changed else _CHUNK_TEMPLATE}), "resumed-run")
+    def dispatch(preview, count):
+        args = {"item_template": {**_CHUNK_TEMPLATE, "count": count}}
+        if preview is not None:
+            args["preview_count"] = preview
+        return _template_dispatch(args)
 
+    first = await submit(dispatch(first_preview, 3), "run-1")
+    replay = await submit(dispatch(replay_preview, 4 if changed_count else 3), "resumed-run")
+
+    assert first.status == "success", first.content
     batch_id = first.additional_kwargs["subagent_batch_id"]
-    if changed:
+    if changed_count or first_preview != replay_preview:
         assert replay.status == "error" and "submission conflict" in replay.content.lower()
     else:
         assert replay.status == "success" and replay.additional_kwargs["subagent_batch_id"] == batch_id
     assert [batch["id"] for batch in await repository.list_by_thread("thread-1", user_id="user-1")] == [batch_id]
-    assert [item["item_key"] for item in await repository.list_items(batch_id, user_id="user-1")] == ["chunk-2", "chunk-3", "chunk-4"]
+    items = await repository.list_items(batch_id, user_id="user-1")
+    assert [item["item_key"] for item in items] == ["chunk-2", "chunk-3", "chunk-4"]
+    assert [item["status"] for item in items] == (["pending"] * 3 if first_preview is None else ["pending", "held", "held"])
+    if first_preview is not None:
+        assert "remaining 2 require the batch owner's approval" in first.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("supported", "owner"), [(False, "user-1"), (True, None)])
+@pytest.mark.parametrize("batch_service", ["sqlite"], indirect=True)
+async def test_preview_requires_a_host_with_owner_approval(batch_service, supported, owner) -> None:
+    service, repository = batch_service
+    service.supports_preview_approval = supported
+
+    receipt = await _submit_through_graph(service, _template_dispatch({"item_template": _CHUNK_TEMPLATE, "preview_count": 1}), owner=owner)
+
+    assert receipt.status == "error"
+    assert "requires a signed-in Gateway" in receipt.content
+    assert await repository.list_by_thread("thread-1", user_id=owner or "default") == []
 
 
 @pytest.mark.asyncio

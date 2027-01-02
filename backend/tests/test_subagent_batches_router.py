@@ -13,11 +13,11 @@ from _router_auth_helpers import make_authed_test_app
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import event, update
-from support.subagent_batches import RetrySession, create_batch, fail_first_item, item_state
+from support.subagent_batches import RetrySession, create_batch, fail_first_item, finalize_item, item_state
 from support.subagent_batches import batch_repository as batch_repository
 
 from app.gateway.app import create_app
-from app.gateway.auth_disabled import AUTH_SOURCE_SESSION
+from app.gateway.auth_disabled import AUTH_SOURCE_AUTH_DISABLED, AUTH_SOURCE_INTERNAL, AUTH_SOURCE_PAT, AUTH_SOURCE_SESSION
 from app.gateway.routers import subagent_batches
 from deerflow.config.database_config import DatabaseConfig
 from deerflow.config.subagent_batches_config import SubagentBatchesConfig
@@ -73,6 +73,60 @@ def test_gateway_mounts_subagent_batch_routes() -> None:
     assert "/api/threads/{thread_id}/subagent-batches/{batch_id}/items" in paths
     assert "/api/threads/{thread_id}/subagent-batches/{batch_id}/items/{position}" in paths
     assert "/api/threads/{thread_id}/subagent-batches/{batch_id}/results.jsonl" in paths
+    assert "/api/threads/{thread_id}/subagent-batches/{batch_id}/approve-preview" in paths
+
+
+@pytest.mark.asyncio
+async def test_preview_approval_requires_the_owners_session_and_successful_samples(batch_repository, monkeypatch) -> None:
+    repo = batch_repository
+    await create_batch(repo, count=2, preview_count=1)
+    app = make_authed_test_app()
+    app.include_router(subagent_batches.router)
+    app.state.subagent_batch_repo = repo
+    app.state.subagent_batches_available = True
+    user_id = "user-1"
+    auth_source = AUTH_SOURCE_SESSION
+
+    @app.middleware("http")
+    async def establish_auth_source(request, call_next):
+        request.state.auth_source = auth_source
+        return await call_next(request)
+
+    async def current_user(request):
+        return user_id
+
+    monkeypatch.setattr(subagent_batches, "get_current_user", current_user)
+    base = "/api/threads/thread-1/subagent-batches/batch-1"
+    action = f"{base}/approve-preview"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        for source in (AUTH_SOURCE_PAT, AUTH_SOURCE_INTERNAL, AUTH_SOURCE_AUTH_DISABLED):
+            auth_source = source
+            assert (await client.post(action)).status_code == 403
+        auth_source = AUTH_SOURCE_SESSION
+        user_id = "different-owner"
+        assert (await client.post(action)).status_code == 404
+        user_id = "user-1"
+        assert (await client.post(action.replace("thread-1", "thread-2"))).status_code == 404
+        assert (await client.post(action)).status_code == 409
+
+        held = await client.get(f"{base}/items", params={"status": "held"})
+        assert held.status_code == 200
+        assert [(item["position"], item["attempt"]) for item in held.json()] == [(1, 0)]
+        now = datetime.now(UTC)
+        (sample,) = await repo.claim_items(now=now, lease_owner="worker-1", lease_seconds=60, limit=1)
+        assert await finalize_item(repo, sample["id"], owner="worker-1", succeeded=True, at=now)
+        app.state.subagent_batches_available = False
+        assert (await client.post(action)).status_code == 503
+        assert (await client.get(base)).json()["counts"]["held"] == 1
+
+        app.state.subagent_batches_available = True
+        approved = await client.post(action)
+        assert approved.status_code == 200
+        assert approved.json()["preview_approved_at"]
+        assert approved.json()["counts"]["pending"] == 1
+        assert (await client.post(action)).json() == approved.json()
+        assert await repo.cancel_batch("batch-1", user_id="user-1") is not None
+        assert (await client.post(action)).status_code == 409
 
 
 def test_get_batch_item_rejects_position_beyond_sqlite_integer_range(monkeypatch) -> None:

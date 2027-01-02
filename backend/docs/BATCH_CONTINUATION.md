@@ -216,3 +216,32 @@ new metadata while retaining items and reports.
 Focused regressions cover dependency/retry ordering, SQL claims and recovery,
 permission revocation, admission races, Goal limits and page reconnection. PostgreSQL
 coverage uses `TEST_POSTGRES_URI`; browser backend timing is simulated.
+
+## Batch preview approval
+
+With `preview_count`, creation inserts the prefix as `pending` and the
+remainder as `held` in the same transaction. The existing SQL poll only
+promotes `pending` items or claims `queued` items. Held rows consume no live
+slots and stay at attempt zero across pauses, resumes and worker restarts.
+Ordinary batch submissions keep their original fingerprints and behavior.
+Changing the preview count on a replay conflicts with the original submission.
+
+The thread-scoped approval endpoint requires the owner's interactive session
+and checks that every sample has execution status `succeeded`. Acceptance
+verdicts remain available for the owner's review. Existing retry and
+`outcome_unknown` rules apply to samples. Approval records its timestamp and
+switches held rows to `pending` in one transaction, preserving the sample
+rows and any existing pause. Repeated requests return the saved approval
+while the batch remains uncancelled. Approval before readiness or after
+cancellation returns HTTP 409. Cancellation and approval serialize on the
+parent, using a writer transaction on SQLite. When cancellation commits first,
+held items become cancelled with no execution attempt. If approval commits
+first, cancellation applies the usual rules for work that may already have
+been claimed.
+
+Migration `0074_batch_preview_approval` adds both nullable preview fields.
+Apply the migration before starting updated workers. Older workers' claim
+predicates also exclude `held`. Stop workers and pause submission before
+downgrading. The migration refuses to remove preview metadata while any held
+rows remain. Approve or cancel those batches first. A successful downgrade
+removes the approval metadata and preserves item statuses, reports and usage.

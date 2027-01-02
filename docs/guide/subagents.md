@@ -490,8 +490,44 @@ Ordinary `task` delegation and explicit durable `batch_task` execution share the
 
 When the items of a batch differ only by a number, such as chunk files `chunk-1.csv` to `chunk-M.csv`, the lead passes `item_template` instead of `items`: one `prompt`, an optional `key` (default `item-{n}`) and optional `acceptance_criteria`, each with `{n}` where the item number goes, plus `count` and an optional `first` (default 1). `batch_task` builds the items in code before submission, so the tool call has the same size for any count and the model does not write out a long list, which its output limit would cut short. The built items are submitted, stored and shown exactly like listed ones. Before any item is built, `count` is checked against `max_items_per_batch`; the item with the highest number is built first, and `count` times its size (key, prompt and criteria) must stay within 10,000,000 characters, about 100 characters per item at the 100,000-item ceiling. Longer shared instructions go in a file the prompt names, or the work is split into several batches. `first` is at most 1,000,000,000, and the template's criteria have the same 20 × 500 character bound as `task`, checked again after `{n}` is replaced. The build runs off the event loop. Only the literal `{n}` is replaced, template items carry no `depends_on`, and a call gives either `items` or `item_template` (an empty `items` list counts as absent).
 
+### Review a batch preview before releasing the remainder
+
+Add `preview_count` to a numbered `item_template` on a Gateway with login
+enabled. Choose an integer from 1 to one less than the template's `count`.
+Leave out `items` and `continuation`.
+
+```json
+{
+  "title": "Process CSV chunks",
+  "subagent_type": "general-purpose",
+  "item_template": {
+    "count": 1000,
+    "prompt": "Process chunk-{n}.csv and write result-{n}.csv to the outputs directory.",
+    "acceptance_criteria": ["file:/mnt/user-data/outputs/result-{n}.csv non-empty"]
+  },
+  "preview_count": 5
+}
+```
+
+1. `batch_task` immediately returns a batch ID. The worker starts with the first
+   five items in template order and holds the other 995.
+2. Sign in as the batch owner and open **Batches → View items** in the original
+   thread. Check each sample's recorded token usage and open **Review result**
+   to inspect its report and acceptance verdict.
+3. When all five samples succeed, click **Approve remaining 995 items** to
+   release the rest while keeping the sample results and execution records.
+   Acceptance checks are evidence for this decision. Approval is a separate
+   click. To stop, click **Cancel batch**. If the task rules need changes,
+   cancel and submit a new batch with a new preview.
+
+Failed samples can use the existing retry controls. An unknown execution
+outcome keeps the remainder on hold. Pause and resume control runnable work.
+The hold survives Gateway restarts and only the approval button can release it.
+See [batch preview approval](../../backend/docs/BATCH_CONTINUATION.md#batch-preview-approval)
+for storage and upgrade behavior.
+
 Each model response can create a batch even when the provider reuses a tool-call
-ID. A new batch's submission receipt counts its items as pending.
+ID. Ordinary batches start with all items pending.
 Replaying the same call with the same request returns the stored batch ID
 and status. Replaying it with different work returns a submission conflict.
 

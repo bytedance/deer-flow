@@ -14,10 +14,12 @@ from app.gateway.deps import (
     get_subagent_batch_repo,
     get_subagent_batch_service,
 )
+from app.gateway.routers.auth import require_session_source
+from deerflow.utils.file_io import await_drained
 from deerflow.utils.thread_id import ThreadId
 
 router = APIRouter(prefix="/api/threads/{thread_id}/subagent-batches", tags=["subagent-batches"])
-_ITEM_STATUSES = {"pending", "queued", "leased", "running", "succeeded", "failed", "cancelled", "outcome_unknown"}
+_ITEM_STATUSES = {"held", "pending", "queued", "leased", "running", "succeeded", "failed", "cancelled", "outcome_unknown"}
 # A full row holds up to max_result_chars of report plus as much evidence JSON:
 # 2M characters at the config ceiling. Export loads one page into memory (and
 # decodes its JSON on the event loop) before streaming it, so keep pages small.
@@ -114,6 +116,19 @@ async def cancel_batch(thread_id: ThreadId, batch_id: str, request: Request) -> 
     result = await get_subagent_batch_service(request).cancel_batch(batch_id=batch_id, user_id=user_id)
     if result is None:
         raise HTTPException(status_code=404, detail="Subagent batch not found")
+    return result
+
+
+@router.post("/{batch_id}/approve-preview")
+@require_permission("threads", "write", owner_check=True)
+async def approve_batch_preview(thread_id: ThreadId, batch_id: str, request: Request) -> dict:
+    require_session_source(request)
+    repo, user_id, _batch = await _owned_batch(request, thread_id, batch_id)
+    if not getattr(request.app.state, "subagent_batches_available", False):
+        raise HTTPException(status_code=503, detail="Subagent batch worker is not running")
+    result = await await_drained(repo.approve_preview(batch_id, user_id=user_id))
+    if result is None:
+        raise HTTPException(status_code=409, detail="Only batches with a successful preview that have not been cancelled can be approved")
     return result
 
 

@@ -1261,6 +1261,12 @@ export const enUS: Translations = {
     label: "Batches",
     title: "Subagent batches",
     description: "Background batch work with saved progress.",
+    heldItem: "Awaiting approval",
+    previewProgress: (succeeded, samples, held) =>
+      `Preview: ${succeeded} of ${samples} succeeded · ${held} awaiting approval`,
+    approvePreview: (held) => `Approve remaining ${held} items`,
+    cancelPreview: "Cancel batch",
+    previewTokens: (tokens) => `${tokens} recorded tokens`,
     followUpPending: "The requested follow-up will continue after this batch.",
     followUpUnknown:
       "Follow-up is waiting for unknown outcomes to be resolved.",

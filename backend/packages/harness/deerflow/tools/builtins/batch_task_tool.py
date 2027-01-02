@@ -38,6 +38,7 @@ from deerflow.subagents.batch_runtime import (
     BatchSubmitRequest,
     SubagentBatchSubmitter,
     get_subagent_batch_submitter,
+    validate_batch_preview_count,
 )
 from deerflow.subagents.config import resolve_subagent_skills
 from deerflow.subagents.registry import get_available_subagent_names, get_subagent_config
@@ -301,6 +302,7 @@ async def batch_task(
     max_live_items: int | None = None,
     max_running_items: int | None = None,
     continuation: str | None = None,
+    preview_count: StrictInt | None = None,
 ) -> Command:
     """Submit durable native-subagent items with optional explicit prerequisites.
 
@@ -339,6 +341,9 @@ async def batch_task(
         continuation: Optional remaining work for the lead Agent after this batch ends, such as combining and presenting results.
             Use only for follow-up already requested by the user. Omit for progress monitoring.
             An active Goal resumes only from external waiting and within its existing limits.
+        preview_count: Optional number of initial template items to run before owner approval in the web panel.
+            Requires a signed-in Gateway and item_template, with 1 <= preview_count < item_template.count.
+            Omit items and continuation when requesting a preview. Chat messages cannot approve the remainder.
     """
     submitter = _batch_submitter()
     if submitter is None:
@@ -347,6 +352,15 @@ async def batch_task(
             content="Durable subagent batches are unavailable. Enable subagent_batches with a SQL database and restart Gateway.",
             error=True,
         )
+    if preview_count is not None:
+        if item_template is None or items is not None or continuation is not None:
+            return _result(tool_call_id, content="preview_count requires item_template and cannot be combined with items or continuation.", error=True)
+        try:
+            validate_batch_preview_count(preview_count, item_template.count)
+        except ValueError as exc:
+            return _result(tool_call_id, content=str(exc), error=True)
+        if getattr(submitter, "supports_preview_approval", False) is not True or resolve_runtime_owner(runtime) is None:
+            return _result(tool_call_id, content="Batch preview approval requires a signed-in Gateway account.", error=True)
     if item_template is not None and items:
         return _result(tool_call_id, content="Give either items or item_template, not both.", error=True)
     if item_template is None and not items:
@@ -482,10 +496,22 @@ async def batch_task(
                 continuation=continuation,
                 continuation_authority=context.get(AGENT_RUNS_CONTEXT_KEY) if continuation else None,
                 continuation_context=continuation_context if continuation else None,
+                preview_count=preview_count,
             )
         )
     except Exception as exc:
         return _result(tool_call_id, content=f"Batch submission failed: {exc}", error=True)
+    held = batch["counts"].get("held", 0) if preview_count is not None else 0
+    if held:
+        return _result(
+            tool_call_id,
+            batch=batch,
+            content=(
+                f"Batch {batch['id']} has {batch['total_items']} items. The first {preview_count} are preview items. "
+                f"The remaining {held} require the batch owner's approval in the web batch panel after all preview items succeed. "
+                "Review the preview results there and approve the remaining items or cancel the batch. Do not launch these items separately."
+            ),
+        )
     if batch["status"] not in {"queued", "running"}:
         return _result(
             tool_call_id,

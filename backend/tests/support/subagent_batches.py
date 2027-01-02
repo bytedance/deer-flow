@@ -44,7 +44,7 @@ async def batch_repository(tmp_path, request):
                 await engine.dispose()
 
 
-async def create_batch(repo, *, count=4, max_live=2, max_running=1, max_attempts=2, continuation=None):
+async def create_batch(repo, *, count=4, max_live=2, max_running=1, max_attempts=2, continuation=None, preview_count=None, recovery_policy="retry"):
     return await repo.create_batch(
         batch_id="batch-1",
         user_id="user-1",
@@ -63,6 +63,8 @@ async def create_batch(repo, *, count=4, max_live=2, max_running=1, max_attempts
             "authz_attributes": {"tenant": "private-tenant"},
         },
         continuation=continuation,
+        recovery_policy=recovery_policy,
+        **({"preview_count": preview_count} if preview_count is not None else {}),
     )
 
 

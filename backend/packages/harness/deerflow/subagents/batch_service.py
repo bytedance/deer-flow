@@ -27,7 +27,7 @@ from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.skills.projection import ThreadSkillViewPin, ThreadSkillViewRevision, pin_thread_skill_view
 from deerflow.subagents.batch_acceptance import check_batch_acceptance
 from deerflow.subagents.batch_lease import BatchItemLease
-from deerflow.subagents.batch_runtime import BATCH_SUBMISSION_DIGEST_KEY, BATCH_SUBMISSION_KEY_PREFIX, BatchSubmitRequest, batch_execution_owner
+from deerflow.subagents.batch_runtime import BATCH_SUBMISSION_DIGEST_KEY, BATCH_SUBMISSION_KEY_PREFIX, BatchSubmitRequest, batch_execution_owner, validate_batch_preview_count
 from deerflow.subagents.capacity import SubagentExecutionCapacity
 from deerflow.subagents.config import SubagentConfig, resolve_subagent_model_name
 from deerflow.subagents.executor import (
@@ -78,6 +78,8 @@ def _submission_digest(request: BatchSubmitRequest) -> str:
     # Bind retries to the caller without changing any legacy named digest.
     if request.execution_spec.get("anonymous") is True:
         payload["anonymous"] = True
+    if request.preview_count is not None:
+        payload["preview_count"] = request.preview_count
     digest = hashlib.sha256()
     for chunk in json.JSONEncoder(separators=(",", ":")).iterencode(payload):
         digest.update(chunk.encode("utf-8"))
@@ -438,9 +440,11 @@ class SubagentBatchService:
         dispatch_continuation=None,
         cancel_continuation=None,
         resolve_principal: Callable[[dict[str, Any]], Awaitable[Principal]] | None = None,
+        supports_preview_approval: bool = False,
     ) -> None:
         self._repository = repository
         self._config = config
+        self.supports_preview_approval = supports_preview_approval
         self._runtime_config = runtime_config
         self._app_config = app_config
         self._execution_capacity = execution_capacity
@@ -780,6 +784,12 @@ class SubagentBatchService:
 
     async def submit(self, request: BatchSubmitRequest) -> dict[str, Any]:
         owner = batch_execution_owner(request.user_id, request.execution_spec)
+        if request.preview_count is not None:
+            if not self.supports_preview_approval or owner is None:
+                raise ValueError("Batch preview approval requires a signed-in Gateway account.")
+            if request.continuation is not None:
+                raise ValueError("preview_count cannot be combined with continuation.")
+            validate_batch_preview_count(request.preview_count, len(request.items))
         if owner is None and (self._resolve_principal is not None or request.continuation):
             raise ValueError("Account verification and automatic follow-up require a named batch owner")
         continuation = None
@@ -829,6 +839,7 @@ class SubagentBatchService:
             recovery_policy=self._config.recovery_policy,
             execution_spec=execution_spec,
             **({"continuation": continuation} if continuation is not None else {}),
+            **({"preview_count": request.preview_count} if request.preview_count is not None else {}),
         )
 
     async def _continue_batch(self, batch, owner):

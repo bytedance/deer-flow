@@ -29,6 +29,11 @@ def batch_continuation_key(batch_id: str) -> str:
     return "native-batch-followup:" + batch_id
 
 
+def validate_batch_preview_count(preview_count: int, total_items: int) -> None:
+    if type(preview_count) is not int or not 1 <= preview_count < total_items:
+        raise ValueError("preview_count must be an integer at least 1 and less than the item count.")
+
+
 class BatchItemInput(TypedDict):
     key: str
     prompt: str
@@ -52,12 +57,14 @@ class BatchSubmitRequest:
     continuation: str | None = None
     continuation_authority: Any = None
     continuation_context: dict[str, Any] | None = None
+    preview_count: int | None = None
 
 
 class SubagentBatchSubmitter(Protocol):
     """Durable batch backend used by the batch tools.
 
     Optional attributes: ``accepts_continuation_authority`` (bool),
+    ``supports_preview_approval`` (bool for hosts with owner-session approval),
     ``max_items_per_batch`` (int) and ``has_submission`` (async, keyword
     arguments ``user_id``, ``thread_id``, ``submission_key``). With the limit,
     ``batch_task`` rejects an ``item_template`` whose count exceeds it before

@@ -46,6 +46,7 @@ import {
   subagentBatchProgress,
   subagentBatchResultsUrl,
   type SubagentBatch,
+  type SubagentBatchControlAction,
   type SubagentBatchItemDetail,
   type SubagentBatchItem,
   useSubagentBatchItemDetail,
@@ -169,7 +170,7 @@ function BatchCard({
   batch: SubagentBatch;
   workerRunning: boolean;
   controlling: boolean;
-  onControl: (action: "pause" | "resume" | "cancel") => void;
+  onControl: (action: SubagentBatchControlAction) => void;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -177,6 +178,10 @@ function BatchCard({
   const active = isActiveSubagentBatch(batch);
   const labels = t.subagentBatches.status;
   const unknownCount = batch.counts.outcome_unknown ?? 0;
+  const previewCount = batch.preview_count ?? 0;
+  const held = batch.counts.held ?? 0;
+  const reviewing =
+    active && previewCount > 0 && held > 0 && !batch.preview_approved_at;
 
   return (
     <article
@@ -213,6 +218,15 @@ function BatchCard({
           <span>{t.subagentBatches.outcomeUnknownCount(unknownCount)}</span>
         )}
       </div>
+      {reviewing && (
+        <p className="text-muted-foreground mt-2 text-xs">
+          {t.subagentBatches.previewProgress(
+            batch.counts.succeeded,
+            previewCount,
+            held,
+          )}
+        </p>
+      )}
       {batch.continuation_status &&
         batch.continuation_status !== "dispatched" && (
           <p className="text-muted-foreground mt-2 text-xs">
@@ -233,6 +247,20 @@ function BatchCard({
         >
           {open ? t.subagentBatches.hideItems : t.subagentBatches.viewItems}
         </Button>
+        {reviewing && (
+          <Button
+            type="button"
+            size="sm"
+            disabled={
+              !workerRunning ||
+              controlling ||
+              batch.counts.succeeded !== previewCount
+            }
+            onClick={() => onControl("approve-preview")}
+          >
+            {t.subagentBatches.approvePreview(held)}
+          </Button>
+        )}
         {batch.status === "running" || batch.status === "queued" ? (
           <Button
             type="button"
@@ -262,7 +290,10 @@ function BatchCard({
             disabled={!workerRunning || controlling}
             onClick={() => onControl("cancel")}
           >
-            <CircleStopIcon /> {t.subagentBatches.cancel}
+            <CircleStopIcon />{" "}
+            {reviewing
+              ? t.subagentBatches.cancelPreview
+              : t.subagentBatches.cancel}
           </Button>
         )}
         <Button asChild type="button" size="sm" variant="outline">
@@ -318,6 +349,7 @@ function BatchItems({
           batchId={batch.id}
           key={item.id}
           item={item}
+          previewItem={item.position < (batch.preview_count ?? 0)}
           workerRunning={workerRunning}
           batchCancelled={batch.status === "cancelled"}
           retrying={retry.isPending && retry.variables === item.id}
@@ -347,6 +379,7 @@ function BatchItemRow({
   threadId,
   batchId,
   item,
+  previewItem,
   workerRunning,
   batchCancelled,
   retrying,
@@ -355,18 +388,20 @@ function BatchItemRow({
   threadId: string;
   batchId: string;
   item: SubagentBatchItem;
+  previewItem: boolean;
   workerRunning: boolean;
   batchCancelled: boolean;
   retrying: boolean;
   onRetry: () => void;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [detailOpen, setDetailOpen] = useState(false);
   const detail = useSubagentBatchItemDetail(threadId, batchId, item.position, {
     enabled: detailOpen,
     polling: detailOpen,
     revision: JSON.stringify([item.attempt, item.status, item.updated_at]),
   });
+  const recordedTokens = item.token_usage?.total_tokens;
   return (
     <div className="bg-muted/40 rounded-lg p-2 text-xs">
       <div className="flex items-center justify-between gap-2">
@@ -376,9 +411,18 @@ function BatchItemRow({
         <Badge variant="outline">
           {item.status === "outcome_unknown"
             ? t.subagentBatches.outcomeUnknown
-            : item.status}
+            : item.status === "held"
+              ? t.subagentBatches.heldItem
+              : item.status}
         </Badge>
       </div>
+      {previewItem && typeof recordedTokens === "number" && (
+        <p className="text-muted-foreground mt-1 font-mono">
+          {t.subagentBatches.previewTokens(
+            recordedTokens.toLocaleString(locale),
+          )}
+        </p>
+      )}
       {item.result_preview && (
         <p className="mt-1 line-clamp-3 whitespace-pre-wrap">
           {item.result_preview}

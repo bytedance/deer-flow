@@ -9,7 +9,7 @@ from functools import cache
 from itertools import batched
 from typing import Any
 
-from sqlalchemy import case, func, or_, select, tuple_, update
+from sqlalchemy import case, func, or_, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -23,7 +23,16 @@ from deerflow.persistence.subagent_batches.model import SubagentBatchDependencyR
 from deerflow.runtime.runs.schemas import GOAL_RUN_HARD_STOP_REASONS
 from deerflow.subagents.acceptance_checks import AcceptanceVerdict, validate_acceptance_verdict
 from deerflow.subagents.batch_dependencies import batch_dependencies
-from deerflow.subagents.batch_runtime import BATCH_CANCEL_RUN_STATUSES, BATCH_CONTINUATION_NAMESPACE, BATCH_IGNORED_STOP_REASON, BATCH_SUBMISSION_DIGEST_KEY, BATCH_SUBMISSION_KEY_PREFIX, BatchItemInput, batch_continuation_key
+from deerflow.subagents.batch_runtime import (
+    BATCH_CANCEL_RUN_STATUSES,
+    BATCH_CONTINUATION_NAMESPACE,
+    BATCH_IGNORED_STOP_REASON,
+    BATCH_SUBMISSION_DIGEST_KEY,
+    BATCH_SUBMISSION_KEY_PREFIX,
+    BatchItemInput,
+    batch_continuation_key,
+    validate_batch_preview_count,
+)
 from deerflow.subagents.report_contract import normalize_acceptance_criteria
 from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.time import coerce_iso
@@ -143,13 +152,15 @@ _ITEM_INSERT_CHUNK = 1000
 _BATCH_COUNT_CHUNK = 500
 
 
-def _item_insert_values(batch_id: str, items: list[BatchItemInput], now: datetime) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _item_insert_values(batch_id: str, items: list[BatchItemInput], now: datetime, preview_count: int | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Return the item rows and dependency edges of a new batch as insert values.
 
     Linear in the item count, so ``create_batch`` runs it on the assembly pool
     rather than on the event loop. Raises ``ValueError`` for invalid dependencies.
     """
     dependencies = batch_dependencies(items)
+    if preview_count is not None and dependencies:
+        raise ValueError("A batch preview cannot have item dependencies.")
     rows = [
         {
             "id": f"batch-item-{uuid.uuid4().hex}",
@@ -158,7 +169,7 @@ def _item_insert_values(batch_id: str, items: list[BatchItemInput], now: datetim
             "position": position,
             "prompt": item["prompt"],
             "acceptance_criteria": normalize_acceptance_criteria(item.get("acceptance_criteria")) or None,
-            "status": "pending",
+            "status": "held" if preview_count is not None and position >= preview_count else "pending",
             "attempt": 0,
             "result_truncated": False,
             "created_at": now,
@@ -274,6 +285,10 @@ class SubagentBatchRepository:
         data["counts"] = {status: counts.get(status, 0) for status in ("pending", "queued", "leased", "running", "succeeded", "failed", "cancelled")}
         if counts["outcome_unknown"]:
             data["counts"]["outcome_unknown"] = counts["outcome_unknown"]
+        if row.preview_count is not None:
+            data["preview_count"] = row.preview_count
+            data["preview_approved_at"] = coerce_iso(row.preview_approved_at) if row.preview_approved_at is not None else None
+            data["counts"]["held"] = counts["held"]
         for key in _BATCH_TIMESTAMP_FIELDS:
             if data.get(key) is not None:
                 data[key] = coerce_iso(data[key])
@@ -362,16 +377,21 @@ class SubagentBatchRepository:
         execution_spec: dict[str, Any],
         continuation: dict[str, Any] | None = None,
         recovery_policy: str = "retry",
+        preview_count: int | None = None,
     ) -> dict[str, Any]:
         if recovery_policy not in ("retry", "conservative"):
             raise ValueError("Unknown batch recovery policy")
+        if preview_count is not None:
+            validate_batch_preview_count(preview_count, len(items))
+            if continuation is not None:
+                raise ValueError("preview_count cannot be combined with continuation.")
         digest = execution_spec.get(BATCH_SUBMISSION_DIGEST_KEY)
         if submission_key.startswith(BATCH_SUBMISSION_KEY_PREFIX):
             if not tool_call_id or not isinstance(digest, str) or not digest:
                 raise ValueError("A dispatch-scoped batch requires a tool call ID and a submission digest.")
             await self._check_legacy_submission(user_id=user_id, thread_id=thread_id, tool_call_id=tool_call_id, incarnation=execution_spec.get(THREAD_INCARNATION_CONTEXT_KEY))
         now = datetime.now(UTC)
-        rows, edges = await run_assembly(_item_insert_values, batch_id, items, now)
+        rows, edges = await run_assembly(_item_insert_values, batch_id, items, now, preview_count)
         values = dict(
             id=batch_id,
             user_id=user_id,
@@ -387,6 +407,7 @@ class SubagentBatchRepository:
             max_running_items=max_running_items,
             max_attempts=max_attempts,
             recovery_policy=recovery_policy,
+            preview_count=preview_count,
             execution_spec=execution_spec,
             continuation_json=continuation,
             continuation_status="pending" if continuation is not None else None,
@@ -1387,6 +1408,32 @@ class SubagentBatchRepository:
     async def resume_batch(self, batch_id: str, *, user_id: str) -> dict[str, Any] | None:
         return await self._set_control(batch_id, user_id=user_id, action="resume")
 
+    async def approve_preview(self, batch_id: str, *, user_id: str) -> dict[str, Any] | None:
+        """Release held items after every sample succeeds, in the control transaction."""
+        return await self._set_control(batch_id, user_id=user_id, action="approve_preview")
+
+    async def _approve_preview(self, session: AsyncSession, batch: SubagentBatchRow) -> SubagentBatchRow | None:
+        if batch.preview_count is None or batch.status == "cancelled":
+            return None
+        if batch.preview_approved_at is not None:
+            return batch
+        succeeded = await session.scalar(
+            select(func.count())
+            .select_from(SubagentBatchItemRow)
+            .where(
+                SubagentBatchItemRow.batch_id == batch.id,
+                SubagentBatchItemRow.position < batch.preview_count,
+                SubagentBatchItemRow.status == "succeeded",
+            )
+        )
+        if succeeded != batch.preview_count:
+            return None
+        now = datetime.now(UTC)
+        batch.preview_approved_at = batch.updated_at = now
+        await session.flush()
+        await session.execute(update(SubagentBatchItemRow).where(SubagentBatchItemRow.batch_id == batch.id, SubagentBatchItemRow.status == "held").values(status="pending", updated_at=now).execution_options(synchronize_session=False))
+        return batch
+
     async def cancel_batch(self, batch_id: str, *, user_id: str, linked_only: bool = False) -> dict[str, Any] | None:
         return await self._set_control(batch_id, user_id=user_id, action="cancel_linked" if linked_only else "cancel")
 
@@ -1424,9 +1471,15 @@ class SubagentBatchRepository:
         # each cancellation so a failure cannot roll back unrelated claims.
         recovering = action == "recover"
         async with session.begin_nested() if recovering else session.begin():
+            if action in ("approve_preview", "cancel") and session.get_bind().dialect.name == "sqlite":
+                # SQLite does not lock on SELECT FOR UPDATE. Serialize both
+                # sides before reading the parent, so approval sees a prior cancel.
+                await session.execute(text("BEGIN IMMEDIATE"))
             batch = await session.get(SubagentBatchRow, batch_id, with_for_update=not recovering)
             if batch is None or batch.user_id != user_id:
                 return None
+            if action == "approve_preview":
+                return await self._approve_preview(session, batch)
             if action == "cancel_linked" and batch.status == "cancelled":
                 return batch
             if action in ("cancel_linked", "recover") or (action == "cancel" and batch.continuation_status is not None):

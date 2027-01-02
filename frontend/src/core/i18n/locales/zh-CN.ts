@@ -1170,6 +1170,12 @@ export const zhCN: Translations = {
     label: "批处理",
     title: "子智能体批处理",
     description: "在后台执行并保留进度的批量任务。",
+    heldItem: "待审批",
+    previewProgress: (succeeded, samples, held) =>
+      `试样 ${succeeded}/${samples} 项成功 · ${held} 项待审批`,
+    approvePreview: (held) => `批准剩余 ${held} 项`,
+    cancelPreview: "取消批次",
+    previewTokens: (tokens) => `已记录 ${tokens} token`,
     followUpPending: "这批任务结束后，会继续完成你要求的后续工作。",
     followUpUnknown: "存在结果未知的条目，后续工作将继续等待。",
     outcomeUnknown: "结果未知",

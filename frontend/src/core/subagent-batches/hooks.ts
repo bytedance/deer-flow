@@ -19,7 +19,10 @@ import {
   fetchSubagentBatches,
   retrySubagentBatchItem,
 } from "./api";
-import { isActiveSubagentBatch } from "./types";
+import {
+  isActiveSubagentBatch,
+  type SubagentBatchControlAction,
+} from "./types";
 
 export const subagentBatchesKey = (threadId: string) =>
   ["subagent-batches", threadId] as const;
@@ -178,7 +181,7 @@ export function useControlSubagentBatch(threadId: string) {
       action,
     }: {
       batchId: string;
-      action: "pause" | "resume" | "cancel";
+      action: SubagentBatchControlAction;
     }) => controlSubagentBatch(threadId, batchId, action),
     onSuccess: () =>
       queryClient.invalidateQueries({ queryKey: subagentBatchesKey(threadId) }),

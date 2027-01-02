@@ -4,6 +4,7 @@ import { getBackendBaseURL } from "@/core/config";
 
 import type {
   SubagentBatch,
+  SubagentBatchControlAction,
   SubagentBatchItem,
   SubagentBatchItemDetail,
 } from "./types";
@@ -67,7 +68,7 @@ export async function fetchSubagentBatchItemDetail(
 export async function controlSubagentBatch(
   threadId: string,
   batchId: string,
-  action: "pause" | "resume" | "cancel",
+  action: SubagentBatchControlAction,
 ): Promise<SubagentBatch> {
   return json(
     await fetch(
