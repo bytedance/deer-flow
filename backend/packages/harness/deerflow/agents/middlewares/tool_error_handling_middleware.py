@@ -554,10 +554,10 @@ def _build_runtime_middlewares(
             authorization_provider = resolve_authorization_provider(authorization_config)
         if authorization_provider is not None:
             from deerflow.authz.adapter import GuardrailAuthorizationAdapter
-            from deerflow.guardrails.middleware import GuardrailMiddleware
+            from deerflow.guardrails.middleware import AuthorizationGuardrailMiddleware
 
             tail.append(
-                GuardrailMiddleware(
+                AuthorizationGuardrailMiddleware(
                     GuardrailAuthorizationAdapter(
                         authorization_provider,
                         default_role=authorization_config.default_role,

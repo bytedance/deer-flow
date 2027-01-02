@@ -995,13 +995,7 @@ def _effective_trigger(tool_name: str, config: ToolOutputConfig) -> int:
     externalize threshold OR global fallback), so the pre-scan never produces
     a false negative. Returns ``-1`` when nothing could ever trigger.
     """
-    candidates: list[int] = []
-    externalize = config.tool_overrides.get(tool_name, config.externalize_min_chars)
-    if externalize > 0:
-        candidates.append(externalize)
-    if config.fallback_max_chars > 0:
-        candidates.append(config.fallback_max_chars)
-    return min(candidates) if candidates else -1
+    return config.inline_char_limit(tool_name) or -1
 
 
 def _tool_message_over_budget(msg: ToolMessage, config: ToolOutputConfig, *, externalize_only: bool = False) -> bool:

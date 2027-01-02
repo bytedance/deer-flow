@@ -24,6 +24,7 @@ from langgraph.types import Command
 from deerflow.agents.middlewares.tool_result_meta import normalize_tool_result
 from deerflow.agents.task_continuity.state import RESOLVED_TOOL_CALL_ARGS_KEY
 from deerflow.config.tool_artifact_config import ToolArtifactConfig
+from deerflow.tools.artifact_registry import artifact_entries_by_handle
 
 _HANDLE_PATTERN = r"(?:`(art_[0-9a-f]{8})`|(?<!\w)(art_[0-9a-f]{8})(?!\w))"
 
@@ -64,11 +65,7 @@ class ArtifactResolutionMiddleware(AgentMiddleware[AgentState]):
             return request
 
         state = request.state or {}
-        artifacts = state.get("tool_artifacts") or []
-        handle_map: dict[str, str] = {}
-        for entry in artifacts:
-            if isinstance(entry, dict) and entry.get("handle") and isinstance(entry.get("real_ref"), str) and entry["real_ref"]:
-                handle_map[str(entry["handle"])] = entry["real_ref"]
+        handle_map = {handle: entry["real_ref"] for handle, entry in artifact_entries_by_handle(state.get("tool_artifacts")).items()}
 
         unknown = self._unknown_handles(args, handle_map)
         if unknown:
