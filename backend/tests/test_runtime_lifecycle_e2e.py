@@ -1070,6 +1070,49 @@ def test_null_input_does_not_start_a_new_turn(isolated_app, checkpoint_mode):
         assert [m["content"] for m in messages if m["type"] == "ai"] == ["Original answer."]
 
 
+@pytest.mark.parametrize("mode", ["full", "delta"])
+def test_regenerate_cannot_rewind_past_an_interrupted_prompt(isolated_app, mode):
+    from starlette.testclient import TestClient
+
+    from deerflow.config.app_config import get_app_config
+
+    get_app_config().database.checkpoint_channel_mode = mode
+    started = threading.Event()
+
+    class BlockingModel(FakeToolCallingModel):
+        async def _agenerate(self, messages, **kwargs):
+            if self.i == 1:
+                started.set()
+                await asyncio.wait_for(asyncio.Event().wait(), timeout=15)
+            return await super()._agenerate(messages, **kwargs)
+
+    model = BlockingModel(responses=[AIMessage(content="First answer"), AIMessage(content="Unexpected answer")])
+    with patch("deerflow.agents.lead_agent.agent.create_chat_model", return_value=model), TestClient(isolated_app) as client:
+        token = _register_user(client)
+        headers = {"X-CSRF-Token": token}
+        root = f"/api/threads/{_create_thread(client, token)}"
+        prepare = f"{root}/runs/regenerate/prepare"
+        first = client.post(f"{root}/runs/wait", json=_run_body(), headers=headers).raise_for_status().json()
+        target = {"message_id": first["messages"][-1]["id"]}
+        prepared = client.post(prepare, json=target, headers=headers).raise_for_status().json()
+
+        prompt = {"messages": [{"role": "user", "content": "Second question"}]}
+        run_id = client.post(f"{root}/runs", json=_run_body(input=prompt), headers=headers).raise_for_status().json()["run_id"]
+        try:
+            assert started.wait(5)
+        finally:
+            cancelled = client.post(f"{root}/runs/{run_id}/cancel?wait=true&action=interrupt", headers=headers)
+        assert cancelled.status_code == 204, cancelled.text
+        assert client.get(f"{root}/runs/{run_id}").raise_for_status().json()["status"] == "interrupted"
+
+        # Both a stale tab and a replay already prepared before the new prompt must fail.
+        assert client.post(prepare, json=target, headers=headers).status_code == 409
+        payload = {key: prepared[key] for key in ("input", "checkpoint", "metadata")}
+        assert client.post(f"{root}/runs", json=payload, headers=headers).status_code == 409
+        state = client.get(f"{root}/state").raise_for_status().json()
+        assert state["values"]["messages"][-1]["content"] == "Second question"
+
+
 def test_cancel_interrupt_stops_running_background_run(isolated_app):
     """HTTP cancel?action=interrupt should stop the worker and persist interruption."""
     from starlette.testclient import TestClient

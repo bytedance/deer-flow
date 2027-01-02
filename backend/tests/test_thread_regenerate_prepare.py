@@ -1225,8 +1225,34 @@ def test_prepare_regenerate_payload_preserves_latest_thread_title():
     assert response.input["title"] == "User renamed title"
 
 
-def test_prepare_regenerate_payload_supports_latest_interrupted_response_missing_from_checkpoint():
-    from app.gateway.routers.thread_runs import _prepare_regenerate_payload
+@pytest.mark.asyncio
+async def test_regenerate_prefers_interrupted_goal_continuation_over_checkpointed_reply():
+    from app.gateway.routers import thread_runs
+
+    human = HumanMessage(id="h", content="question", additional_kwargs={"run_id": "run-1"})
+    answer = AIMessage(id="first", content="Initial answer")
+    continuation = HumanMessage(id="goal", content="continue", additional_kwargs={"hide_from_ui": True, "deerflow_goal_continuation": True, "run_id": "run-1"})
+    head = _checkpoint("head", [human, answer, continuation])
+    events = _event_store_for_ai(answer.content, message_id=answer.id, run_id="run-1")
+    manager = FakeRunManager([SimpleNamespace(run_id="run-1", thread_id="thread-1", status=RunStatus.interrupted)])
+    request = _request(FakeCheckpointer([head, _checkpoint("base", [])]), events, run_manager=manager)
+
+    # The checkpoint does not advance when the next answer only reaches the stream.
+    first = await thread_runs._prepare_regenerate_payload("thread-1", answer.id, request)
+    events.rows.extend(_event_store_for_ai("partial answer", message_id="partial", run_id="run-1").rows)
+    with pytest.raises(HTTPException) as exc:
+        await thread_runs._prepare_regenerate_payload("thread-1", answer.id, request)
+    assert exc.value.status_code == 409
+    with pytest.raises(HTTPException) as exc:
+        await thread_runs.validate_prepared_replay("thread-1", request, first.metadata, first.checkpoint)
+    assert exc.value.status_code == 409
+    latest = await thread_runs._prepare_regenerate_payload("thread-1", "partial", request)
+    assert latest.target_run_id == "run-1"
+    assert latest.checkpoint["checkpoint_id"] == "base"
+
+
+def test_prepare_regenerate_payload_supports_latest_interrupted_response_missing_from_checkpoint(monkeypatch):
+    from app.gateway.routers import thread_runs
 
     human = HumanMessage(
         id="human-1",
@@ -1246,17 +1272,13 @@ def test_prepare_regenerate_payload_supports_latest_interrupted_response_missing
         ]
     )
 
-    response = asyncio.run(
-        _prepare_regenerate_payload(
-            "thread-1",
-            "lc_run--partial-response",
-            _request(
-                checkpointer,
-                FakeEventStore([]),
-                run_manager=run_manager,
-            ),
-        )
-    )
+    events = _event_store_for_ai("partial", message_id="lc_run--partial-response", run_id="run-interrupted")
+    # The latest page proves which response was stopped even in a long run.
+    monkeypatch.setattr(thread_runs, "REGENERATE_HISTORY_SCAN_LIMIT", 2)
+    monkeypatch.setattr(thread_runs, "STOPPED_REPLAY_JOURNAL_PAGE_LIMIT", 1)
+    events.rows.insert(0, _event_store_for_ai("earlier", message_id="earlier", run_id="run-interrupted").rows[0])
+    request = _request(checkpointer, events, run_manager=run_manager)
+    response = asyncio.run(thread_runs._prepare_regenerate_payload("thread-1", "lc_run--partial-response", request))
 
     assert response.checkpoint["checkpoint_id"] == "ckpt-base"
     assert response.target_run_id == "run-interrupted"
@@ -1267,17 +1289,23 @@ def test_prepare_regenerate_payload_supports_latest_interrupted_response_missing
     }
     assert response.input["messages"][0]["id"] == "human-1"
 
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(thread_runs._prepare_regenerate_payload("thread-1", "earlier", request))
+    assert exc.value.status_code == 404
+
 
 @pytest.mark.parametrize(
-    ("status", "record_thread_id"),
+    ("status", "record_thread_id", "has_reply"),
     [
-        (RunStatus.success, "thread-1"),
-        (RunStatus.interrupted, "another-thread"),
+        (RunStatus.success, "thread-1", True),
+        (RunStatus.interrupted, "another-thread", True),
+        (RunStatus.interrupted, "thread-1", False),
     ],
 )
 def test_prepare_regenerate_payload_does_not_accept_unverified_missing_response(
     status: RunStatus,
     record_thread_id: str,
+    has_reply: bool,
 ):
     from app.gateway.routers.thread_runs import _prepare_regenerate_payload
 
@@ -1309,7 +1337,7 @@ def test_prepare_regenerate_payload_does_not_accept_unverified_missing_response(
                 "missing-response",
                 _request(
                     checkpointer,
-                    FakeEventStore([]),
+                    _event_store_for_ai("partial", message_id="missing-response", run_id="source-run") if has_reply else FakeEventStore([]),
                     run_manager=run_manager,
                 ),
             )
@@ -2360,7 +2388,7 @@ async def test_stopped_edit_prepare_rejects_an_incomplete_run_journal(monkeypatc
     event_store.rows[:0] = [hidden] * thread_runs.REGENERATE_HISTORY_SCAN_LIMIT
     first_page = await event_store.list_messages_by_run("thread-1", "run-stopped", limit=thread_runs.REGENERATE_HISTORY_SCAN_LIMIT)
     if failure == "page-limit":
-        monkeypatch.setattr(thread_runs, "STOPPED_EDIT_JOURNAL_PAGE_LIMIT", 1)
+        monkeypatch.setattr(thread_runs, "STOPPED_REPLAY_JOURNAL_PAGE_LIMIT", 1)
     read = AsyncMock(side_effect=[first_page, []] if failure == "page-limit" else [first_page, first_page, []])
     monkeypatch.setattr(event_store, "list_messages_by_run", read)
 
@@ -3395,7 +3423,8 @@ def test_prepare_regenerate_payload_falls_back_to_matching_run_when_events_are_m
     assert response.metadata["regenerate_from_run_id"] == "run-latest"
 
 
-def test_prepare_regenerate_payload_uses_server_stamped_human_run_id_without_parent_events():
+@pytest.mark.parametrize("parent_available", [False, True])
+def test_prepare_regenerate_payload_uses_server_stamped_human_run_id_without_parent_events(parent_available):
     from app.gateway.routers.thread_runs import _prepare_regenerate_payload
 
     human = HumanMessage(id="human-1", content="question", additional_kwargs={"run_id": "parent-run"})
@@ -3414,7 +3443,9 @@ def test_prepare_regenerate_payload_uses_server_stamped_human_run_id_without_par
     checkpointer = FakeCheckpointer([latest, after_human, base])
     event_store = FakeEventStore([])
 
-    response = asyncio.run(_prepare_regenerate_payload("thread-1", "ai-1", _request(checkpointer, event_store)))
+    parent = SimpleNamespace(run_id="parent-run", thread_id="parent-thread", status=RunStatus.interrupted)
+    manager = FakeRunManager([parent] if parent_available else [])
+    response = asyncio.run(_prepare_regenerate_payload("thread-1", "ai-1", _request(checkpointer, event_store, run_manager=manager)))
 
     assert response.target_run_id == "parent-run"
 

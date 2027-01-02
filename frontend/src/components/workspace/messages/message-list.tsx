@@ -995,6 +995,12 @@ function MessageListContent({
     }
     for (let i = groupedMessages.length - 1; i >= 0; i -= 1) {
       const group = groupedMessages[i];
+      if (
+        group?.type === "human" ||
+        group?.type === "assistant:clarification"
+      ) {
+        return null;
+      }
       if (group?.type === "assistant") {
         return group.id;
       }

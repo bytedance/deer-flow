@@ -67,6 +67,16 @@ A changed prompt can receive a new title when its replay base is untitled.
 A stopped turn is editable when its owner-scoped run journal shows a terminal
 assistant text reply and no pending clarification, even if the reply has yet to
 reach a checkpoint.
+Regenerate applies only to the latest user input. If a newer prompt or confirmed
+clarification follows the selected reply, the Gateway returns HTTP 409 even
+when the newer run stopped before checkpointing an answer. The chat hides
+the previous turn's Regenerate button when a new prompt or clarification
+card appears.
+For an interrupted run, the requested ID must match the latest visible
+assistant text in that run's journal. A goal continuation can stream a newer
+reply without changing the checkpoint. In that case, preparing the older
+checkpointed reply returns HTTP 409. Preparation returns HTTP 404 for an
+unverified ID missing from the checkpoint.
 Regenerate and Edit & Rerun rewind the checkpoint past the source prompt while
 hiding only one `regenerate_from_run_id` in the message journal, so both
 prepare endpoints return HTTP 409 when a hidden control run (such as a
