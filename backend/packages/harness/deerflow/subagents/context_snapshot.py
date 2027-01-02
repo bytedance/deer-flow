@@ -101,6 +101,31 @@ def _is_steered_subagent_report(message: HumanMessage) -> bool:
     return message.name == SUBAGENT_RESULT_MESSAGE_NAME and bool(message.content)
 
 
+def _valid_call_id(value: object) -> str | None:
+    """Return a non-blank string tool-call id, or ``None``."""
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _serialize_historical_tool_calls(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Serialize completed calls one by one so one bad payload cannot crash dispatch."""
+    serializable: list[dict[str, Any]] = []
+    omitted = 0
+    for call in calls:
+        try:
+            json.dumps(call, ensure_ascii=False)
+        except (TypeError, ValueError):
+            omitted += 1
+            logger.warning("omitting historical tool call %r: arguments could not be serialized", call.get("name"))
+        else:
+            serializable.append(call)
+    blocks: list[dict[str, Any]] = []
+    if serializable:
+        blocks.append({"type": "text", "text": neutralize_untrusted_tags("Historical tool calls (not executed by you): " + json.dumps(serializable, ensure_ascii=False))})
+    if omitted:
+        blocks.append({"type": "text", "text": "[Historical tool call omitted: arguments could not be serialized. Do not assume its arguments.]"})
+    return blocks
+
+
 @dataclass(frozen=True)
 class ParentContextSnapshot:
     """Serialized content has no aliases to parent state or sibling executions."""
@@ -139,11 +164,15 @@ class ParentContextSnapshot:
                 # A result cannot identify one of several calls with the same
                 # id in this message. Claim the id without completing any call,
                 # so it cannot fall back to an earlier occurrence either.
-                call_positions.update((call_id, index if count == 1 else None) for call_id, count in Counter(call["id"] for call in message.tool_calls).items())
+                valid_ids = [call_id for call in message.tool_calls if isinstance(call, Mapping) and (call_id := _valid_call_id(call.get("id"))) is not None]
+                call_positions.update((call_id, index if count == 1 else None) for call_id, count in Counter(valid_ids).items())
             elif isinstance(message, ToolMessage):
-                call_index = call_positions.pop(message.tool_call_id, None)
+                call_id = _valid_call_id(message.tool_call_id)
+                if call_id is None:
+                    continue
+                call_index = call_positions.pop(call_id, None)
                 if call_index is not None and call_index in retained_positions and index in retained_positions:
-                    completed_calls.add((call_index, message.tool_call_id))
+                    completed_calls.add((call_index, call_id))
         for index, message in enumerate(messages):
             if index not in retained_positions:
                 continue
@@ -153,6 +182,8 @@ class ParentContextSnapshot:
                 if isinstance(block, str):
                     if block:
                         history.append({"type": "text", "text": neutralize_untrusted_tags(block)})
+                elif not isinstance(block, dict):
+                    logger.warning("skipping non-dict content block of type %s", type(block).__name__)
                 elif block.get("type") in ("text", "output_text") and isinstance(block.get("text"), str):
                     history.append({"type": "text", "text": neutralize_untrusted_tags(block["text"])})
                 elif block.get("type") in _MEDIA_BLOCK_TYPES:
@@ -173,9 +204,9 @@ class ParentContextSnapshot:
             if isinstance(message, AIMessage):
                 # Every tool needs a retained result, including ordinary calls
                 # executing alongside the current delegation.
-                calls = [call for call in message.tool_calls if (index, call["id"]) in completed_calls]
+                calls = [call for call in message.tool_calls if isinstance(call, Mapping) and (call_id := _valid_call_id(call.get("id"))) is not None and (index, call_id) in completed_calls]
                 if calls:
-                    history.append({"type": "text", "text": neutralize_untrusted_tags("Historical tool calls (not executed by you): " + json.dumps(calls, ensure_ascii=False))})
+                    history.extend(_serialize_historical_tool_calls(calls))
             if not history:
                 continue
             role = {"human": "user", "ai": "assistant", "tool": "tool"}[message.type]
