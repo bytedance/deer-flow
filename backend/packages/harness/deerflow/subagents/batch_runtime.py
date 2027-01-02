@@ -11,7 +11,7 @@ from deerflow.runtime.user_context import DEFAULT_USER_ID
 
 if TYPE_CHECKING:
     from deerflow.subagents.batch_manifest import BatchTaskManifest
-    
+
 # The completion hook and SQL recovery handle rollback and hard stops separately.
 BATCH_CANCEL_RUN_STATUSES = ("interrupted", "timeout")
 BATCH_IGNORED_STOP_REASON = "goal_wakeup_superseded"
