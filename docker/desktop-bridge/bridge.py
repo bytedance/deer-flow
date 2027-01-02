@@ -160,11 +160,20 @@ def _parse_upstream_body(response: httpx.Response, request_id: int) -> dict[str,
     content_type = response.headers.get("content-type", "").lower()
     try:
         if content_type.startswith("text/event-stream"):
-            for line in response.text.splitlines():
-                if not line.startswith("data:"):
+            data: list[str] = []
+            # An SSE event ends at a blank line. Also accept a final reply at EOF.
+            for line in re.split(r"\r\n?|\n", response.text.removeprefix("\ufeff")) + [""]:
+                if line:
+                    field, _, value = line.partition(":")
+                    if field == "data":
+                        data.append(value.removeprefix(" "))
                     continue
-                candidate = json.loads(line[5:])
-                if isinstance(candidate, dict) and candidate.get("id") == request_id:
+                payload_text = "\n".join(data)
+                data.clear()
+                if not payload_text:
+                    continue
+                candidate = json.loads(payload_text)
+                if _is_matching_response(candidate, request_id):
                     return candidate
             raise UpstreamError("no matching event")
         payload = response.json()
@@ -177,6 +186,10 @@ def _parse_upstream_body(response: httpx.Response, request_id: int) -> dict[str,
 
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_matching_response(candidate: Any, request_id: int) -> bool:
+    return isinstance(candidate, dict) and _is_int(candidate.get("id")) and candidate["id"] == request_id and "method" not in candidate and ("result" in candidate or "error" in candidate)
 
 
 class Bridge:
