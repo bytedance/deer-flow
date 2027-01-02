@@ -3279,6 +3279,138 @@ class TestConcurrentFileWrites:
 
         assert storage["content"] in {"seed\nA\nB\n", "seed\nB\nA\n"}
 
+    def test_file_and_dir_ops_do_not_wait_for_running_lead_shell_command(self, sandbox):
+        """A long lead shell command must not block subagent file writes, downloads, list_dir, or find-based glob."""
+        sandbox._default_shell_corrupted = True
+        sandbox._recovery_session_id = "recovery-lead"
+
+        lead_running = threading.Event()
+        release_lead = threading.Event()
+        created_sessions: list[str] = []
+        cleaned_sessions: list[str] = []
+        exec_session_ids: list[tuple[str, str | None]] = []
+        writes: list[tuple[str, str, str | None]] = []
+
+        def create_session(id, **kwargs):
+            created_sessions.append(id)
+            return SimpleNamespace(data=SimpleNamespace(session_id=id))
+
+        def cleanup_session(session_id, **kwargs):
+            cleaned_sessions.append(session_id)
+
+        def exec_command(command, **kwargs):
+            sid = kwargs.get("id")
+            exec_session_ids.append((command, sid))
+            if command == "sleep 60":
+                lead_running.set()
+                assert release_lead.wait(timeout=5), "timed out waiting to release lead command"
+                return SimpleNamespace(data=SimpleNamespace(output="lead done", exit_code=0, status="completed"))
+            return SimpleNamespace(data=SimpleNamespace(output="/mnt/user-data/workspace/a.txt\n\n__DF_FIND_STATUS__:0\n", exit_code=0, status="completed"))
+
+        def write_file(*, file, content, append=False, encoding=None, **kwargs):
+            writes.append((file, content, encoding))
+            return SimpleNamespace(data=SimpleNamespace())
+
+        sandbox._client.shell.create_session = create_session
+        sandbox._client.shell.cleanup_session = cleanup_session
+        sandbox._client.shell.exec_command = exec_command
+        sandbox._client.file.write_file = write_file
+        sandbox._client.file.download_file = MagicMock(return_value=iter([b"payload"]))
+
+        lead_results: list[object] = []
+        lead_thread = threading.Thread(target=lambda: lead_results.append(sandbox.execute_command("sleep 60")), daemon=True)
+        lead_thread.start()
+
+        subagent_results: dict[str, object] = {}
+        subagent_errors: list[BaseException] = []
+
+        def run_subagent_ops() -> None:
+            try:
+                sandbox.write_file("/mnt/user-data/workspace/out.txt", "hello")
+                sandbox.update_file("/mnt/user-data/workspace/bin.dat", b"raw")
+                subagent_results["download"] = sandbox.download_file("/mnt/user-data/workspace/in.bin")
+                subagent_results["list_dir"] = sandbox.list_dir("/mnt/user-data/workspace")
+                subagent_results["glob"] = sandbox.glob("/mnt/user-data/workspace", "*.txt", include_dirs=True)
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                subagent_errors.append(exc)
+
+        subagent_thread = threading.Thread(target=run_subagent_ops, daemon=True)
+        finished_while_lead_running = False
+        try:
+            assert lead_running.wait(timeout=5), "lead command did not start"
+            subagent_thread.start()
+            subagent_thread.join(timeout=2)
+            finished_while_lead_running = not subagent_thread.is_alive()
+        finally:
+            release_lead.set()
+            lead_thread.join(timeout=5)
+            subagent_thread.join(timeout=5)
+
+        assert not subagent_errors
+        assert finished_while_lead_running, "file/dir operations blocked behind running lead shell command"
+        assert lead_results == ["lead done"]
+        assert subagent_results["download"] == b"payload"
+        assert subagent_results["list_dir"] == ["/mnt/user-data/workspace/a.txt"]
+        assert subagent_results["glob"] == (["/mnt/user-data/workspace/a.txt"], False)
+        assert len(writes) == 2
+        # list_dir and find-based glob must each use an ephemeral session distinct from recovery-lead and clean it up.
+        non_lead_sessions = [sid for cmd, sid in exec_session_ids if cmd != "sleep 60"]
+        assert len(non_lead_sessions) == 2
+        assert all(sid is not None and sid != "recovery-lead" for sid in non_lead_sessions)
+        assert set(non_lead_sessions) == set(created_sessions)
+        assert set(non_lead_sessions) == set(cleaned_sessions)
+
+    def test_file_and_dir_ops_do_not_wait_for_running_env_bash_command(self, sandbox):
+        """A long lead env-bearing bash command must not block subagent file writes, downloads, or list_dir."""
+        lead_running = threading.Event()
+        release_lead = threading.Event()
+
+        def bash_exec(command, **kwargs):
+            lead_running.set()
+            assert release_lead.wait(timeout=5), "timed out waiting to release env bash command"
+            return SimpleNamespace(data=SimpleNamespace(stdout="env done", stderr="", exit_code=0, status="completed"))
+
+        sandbox._client.bash.create_session = MagicMock(return_value=SimpleNamespace(data=SimpleNamespace(session_id="bash-lead-1")))
+        sandbox._client.bash.close_session = MagicMock()
+        sandbox._client.bash.exec = bash_exec
+        sandbox._client.file.write_file = MagicMock(return_value=SimpleNamespace(data=SimpleNamespace()))
+        sandbox._client.file.download_file = MagicMock(return_value=iter([b"bytes"]))
+        sandbox._client.shell.exec_command = MagicMock(return_value=SimpleNamespace(data=SimpleNamespace(output="/mnt/user-data/workspace/f.txt\n\n__DF_FIND_STATUS__:0\n", exit_code=0, status="completed")))
+
+        lead_results: list[object] = []
+        lead_thread = threading.Thread(target=lambda: lead_results.append(sandbox.execute_command("sleep 60", env={"DEMO_MODE": "1"})), daemon=True)
+        lead_thread.start()
+
+        subagent_results: dict[str, object] = {}
+        subagent_errors: list[BaseException] = []
+
+        def run_subagent_ops() -> None:
+            try:
+                sandbox.write_file("/mnt/user-data/workspace/out.txt", "hello")
+                sandbox.update_file("/mnt/user-data/workspace/bin.dat", b"raw")
+                subagent_results["download"] = sandbox.download_file("/mnt/user-data/workspace/in.bin")
+                subagent_results["list_dir"] = sandbox.list_dir("/mnt/user-data/workspace")
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                subagent_errors.append(exc)
+
+        subagent_thread = threading.Thread(target=run_subagent_ops, daemon=True)
+        finished_while_lead_running = False
+        try:
+            assert lead_running.wait(timeout=5), "env bash command did not start"
+            subagent_thread.start()
+            subagent_thread.join(timeout=2)
+            finished_while_lead_running = not subagent_thread.is_alive()
+        finally:
+            release_lead.set()
+            lead_thread.join(timeout=5)
+            subagent_thread.join(timeout=5)
+
+        assert not subagent_errors
+        assert finished_while_lead_running, "file/dir operations blocked behind running env bash command"
+        assert lead_results == ["env done"]
+        assert subagent_results["download"] == b"bytes"
+        assert subagent_results["list_dir"] == ["/mnt/user-data/workspace/f.txt"]
+
 
 class TestDownloadFile:
     """Tests for AioSandbox.download_file."""
@@ -3300,19 +3432,20 @@ class TestDownloadFile:
 
         assert result == b""
 
-    def test_uses_lock_during_download(self, sandbox):
-        """download_file should hold the lock while calling the client."""
-        lock_was_held = []
+    def test_pins_client_without_holding_shell_lock_during_download(self, sandbox):
+        """download_file should track active client use for close() without holding the legacy shell lock."""
+        observed: list[tuple[bool, int]] = []
 
         def tracking_download(path):
-            lock_was_held.append(sandbox._lock.locked())
+            observed.append((sandbox._lock.locked(), sandbox._active_client_ops))
             return iter([b"data"])
 
         sandbox._client.file.download_file = tracking_download
 
         sandbox.download_file("/mnt/user-data/outputs/file.bin")
 
-        assert lock_was_held == [True], "download_file must hold the lock during client call"
+        assert observed == [(False, 1)]
+        assert sandbox._active_client_ops == 0
 
     def test_raises_oserror_on_client_error(self, sandbox):
         """download_file should wrap client exceptions as OSError."""
@@ -3375,23 +3508,28 @@ class TestClose:
         stream_closed = threading.Event()
         close_observed_cleanup = []
         outcomes = []
+        waited_for_reader = False
 
-        class ObservedLock:
-            def __init__(self):
-                self.lock = threading.Lock()
-                self.waited_for_reader = False
+        class ObservedCondition:
+            def __init__(self, wrapped):
+                self._wrapped = wrapped
 
             def __enter__(self):
-                if threading.current_thread().name == "download-close":
-                    if self.lock.acquire(blocking=False):
-                        closing.set()
-                        return
-                    self.waited_for_reader = True
-                    closing.set()
-                self.lock.acquire()
+                return self._wrapped.__enter__()
 
             def __exit__(self, *args):
-                self.lock.release()
+                return self._wrapped.__exit__(*args)
+
+            def notify_all(self):
+                return self._wrapped.notify_all()
+
+            def wait_for(self, predicate, timeout=None):
+                nonlocal waited_for_reader
+                if threading.current_thread().name == "download-close":
+                    if not predicate():
+                        waited_for_reader = True
+                    closing.set()
+                return self._wrapped.wait_for(predicate, timeout=timeout)
 
         def stream():
             try:
@@ -3408,7 +3546,7 @@ class TestClose:
         http_client.close.side_effect = close_client
         sandbox._client._client_wrapper = SimpleNamespace(httpx_client=SimpleNamespace(httpx_client=http_client))
         sandbox._client.file.download_file.return_value = stream()
-        sandbox._lock = ObservedLock()
+        sandbox._client_use_condition = ObservedCondition(sandbox._client_use_condition)
 
         def download():
             try:
@@ -3423,7 +3561,7 @@ class TestClose:
             assert reading.wait(timeout=5)
             closer.start()
             assert closing.wait(timeout=5)
-            assert sandbox._lock.waited_for_reader
+            assert waited_for_reader
             http_client.close.assert_not_called()
             assert not stream_closed.is_set()
         finally:

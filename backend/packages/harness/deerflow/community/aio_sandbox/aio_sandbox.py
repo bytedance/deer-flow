@@ -205,6 +205,8 @@ class AioSandbox(Sandbox):
             self._client = AioSandboxClient(**client_kwargs, httpx_client=direct_client)
         self._home_dir = home_dir
         self._lock = threading.Lock()
+        self._client_use_condition = threading.Condition(threading.Lock())
+        self._active_client_ops = 0
         self._scope_registry_lock = threading.Lock()
         self._scoped_shell_sessions: dict[str, _ScopedShellSession] = {}
         self._recovery_session_id: str | None = None
@@ -218,6 +220,29 @@ class AioSandbox(Sandbox):
         self._session_creation_state_lock = threading.Lock()
         self._shell_session_creation_state = _SessionCreationState()
         self._bash_session_creation_state = _SessionCreationState()
+
+    @contextmanager
+    def _use_client(self):
+        """Pin ``self._client`` against concurrent ``close()`` without serializing callers.
+
+        File API operations, unscoped ``bash.exec`` calls (each of which creates
+        its own fresh session), and ephemeral directory-listing sessions do not
+        touch the legacy default shell session, so they must not queue behind
+        ``self._lock``. Tracking them here lets ``_close()`` drain every in-flight
+        request before detaching ``self._client`` and closing ``httpx.Client``.
+        """
+        with self._client_use_condition:
+            if getattr(self, "_closed", False) or self._client is None:
+                raise RuntimeError("sandbox client is closed")
+            client = self._client
+            self._active_client_ops += 1
+        try:
+            yield client
+        finally:
+            with self._client_use_condition:
+                self._active_client_ops -= 1
+                if self._active_client_ops == 0:
+                    self._client_use_condition.notify_all()
 
     @contextmanager
     def _admit_operation(self):
@@ -313,7 +338,8 @@ class AioSandbox(Sandbox):
         with self._scope_registry_lock:
             if self._closed:
                 return
-            self._closed = True
+            with self._client_use_condition:
+                self._closed = True
             scoped_sessions = list(self._scoped_shell_sessions.items())
         for scope_id, scoped in scoped_sessions:
             with scoped.lock:
@@ -354,9 +380,18 @@ class AioSandbox(Sandbox):
                         client,
                         session_id,
                     )
+
+        # Wait for in-flight file API operations, unscoped bash.exec calls, and
+        # ephemeral directory listings before detaching the client and closing
+        # pooled connections.
+        with self._client_use_condition:
+            self._client_use_condition.wait_for(lambda: self._active_client_ops == 0)
+
+        with self._lock:
             # Drop the reference under the lock for use-after-close safety: any
             # later command on this instance fails loudly instead of reusing a
             # half-closed client.
+            client = self._client
             self._client = None
 
         if client is None:
@@ -1370,9 +1405,10 @@ class AioSandbox(Sandbox):
         scope = current_command_scope(self)
         # Scoped callers already hold their registered execution lock, which
         # close() and release_command_scope() drain before detaching the client.
-        # Unscoped calls retain the shared lock for that lifecycle guarantee.
+        # Unscoped bash.exec calls run in their own fresh session, so they pin
+        # the client via _use_client() instead of taking the legacy shell lock.
         with (
-            nullcontext() if scope_lock_held else command_lock(self._lock, scope),
+            nullcontext() if scope_lock_held else self._use_client(),
             nullcontext() if scope_lock_held else command_lock(self._bash_slots, scope),
         ):
             for attempt in range(2):
@@ -1528,19 +1564,157 @@ class AioSandbox(Sandbox):
             logger.error("Refused download outside allowed directory: path=%s, allowed_prefix=%s", path, VIRTUAL_PATH_PREFIX)
             raise PermissionError(f"Access denied: path must be under '{VIRTUAL_PATH_PREFIX}': '{path}'")
 
-        # Keep the lock through iteration and stream cleanup: the SDK iterator
-        # opens its HTTP response lazily, and close() detaches this client under
-        # the same lock before closing its pooled connections. Request-level
-        # concurrency does not make a download safe against concurrent close.
-        with self._lock:
+        # Pin the client through iteration and stream cleanup: the SDK iterator
+        # opens its HTTP response lazily, and close() drains _use_client() before
+        # detaching the client and closing its pooled connections, without
+        # blocking downloads behind a running shell command.
+        with self._use_client() as client:
             try:
-                stream = self._client.file.download_file(path=path)
+                stream = client.file.download_file(path=path)
                 return read_download_stream(stream, limit, path)
             except OSError:
                 raise
             except Exception as e:
                 logger.error(f"Failed to download file in sandbox: {e}")
                 raise OSError(f"Failed to download file '{path}' from sandbox: {e}") from e
+
+    def _run_find_shell_command(
+        self,
+        command: str,
+        *,
+        timeout: float,
+        op_name: str,
+        error_prefix: str,
+        result_noun: str,
+    ):
+        """Run a read-only ``find`` command without waiting on a busy lead shell.
+
+        When the legacy default shell lock is uncontended, reuse the default or
+        recovery shell session with no extra session-creation round trip. When
+        another caller (such as a long-running lead command) holds ``self._lock``,
+        execute ``find`` inside an ephemeral isolated shell session pinned via
+        ``_use_client()`` and clean it up before returning.
+        """
+        kwargs = {
+            "command": command,
+            "no_change_timeout": self._effective_no_change_timeout(timeout),
+            "hard_timeout": timeout,
+            "request_options": self._command_request_options(timeout),
+        }
+
+        def _validate_data(result, *, fence_default: bool, client, session_id: str | None):
+            data = result.data if result else None
+            if data is None:
+                raise OSError(f"{error_prefix} in sandbox: empty response")
+            status = getattr(data, "status", None)
+            if status == "hard_timeout":
+                raise TimeoutError(f"{error_prefix}: find timed out after {timeout:g} seconds; {result_noun} may be incomplete")
+            if self._is_session_invalidating_shell_status(status):
+                if fence_default:
+                    # Same contract as an ambiguous transport timeout: fence the
+                    # generation that actually executed this listing, dropping
+                    # local recovery ownership before the bounded cleanup attempt.
+                    self._default_shell_corrupted = True
+                    if session_id is not None:
+                        self._recovery_session_id = None
+                        self._cleanup_session_best_effort(
+                            client,
+                            session_id,
+                            context=f"{op_name} after ambiguous status {status}",
+                            request_options=self._bounded_cleanup_request_options(),
+                        )
+                raise OSError(f"{error_prefix} in sandbox: command status '{status}'; {result_noun} is unknown")
+            return data
+
+        def _run_on_default_shell():
+            client = self._client
+            if getattr(self, "_closed", False) or client is None:
+                raise OSError(f"{error_prefix} in sandbox: sandbox client is closed")
+            session_id: str | None = None
+            try:
+                session_id = self._ensure_default_shell_session_id(client)
+                exec_kwargs = dict(kwargs)
+                if session_id is not None:
+                    exec_kwargs["id"] = session_id
+                result = client.shell.exec_command(**exec_kwargs)
+            except httpx.TransportError as exc:
+                # The response never arrived, so we cannot tell whether ``find``
+                # is still running on the targeted shell generation. Fence that
+                # generation and replay nothing. Local recovery ownership is
+                # dropped before the cleanup attempt, so a failed cleanup can
+                # never leave the ambiguous session reusable.
+                self._default_shell_corrupted = True
+                if session_id is not None:
+                    self._recovery_session_id = None
+                    self._cleanup_session_best_effort(
+                        client,
+                        session_id,
+                        context=f"{op_name} after transport failure",
+                        request_options=self._bounded_cleanup_request_options(),
+                    )
+                logger.error(f"Failed to {op_name} in sandbox: {exc}")
+                reason = "request timed out" if isinstance(exc, httpx.TimeoutException) else "transport failed"
+                raise OSError(f"{error_prefix}: {reason}; {result_noun} is unknown") from exc
+            except ApiError as exc:
+                if self._is_missing_shell_session_error(exc):
+                    # The server has lost this generation. Forget it without replaying
+                    # the listing; the next call creates a fresh recovery session.
+                    self._default_shell_corrupted = True
+                    self._recovery_session_id = None
+                logger.error(f"Failed to {op_name} in sandbox: {exc}")
+                raise OSError(f"{error_prefix} in sandbox: {exc}") from exc
+            except Exception as e:
+                logger.error(f"Failed to {op_name} in sandbox: {e}")
+                raise OSError(f"{error_prefix} in sandbox: {e}") from e
+            return _validate_data(result, fence_default=True, client=client, session_id=session_id)
+
+        if self._lock.acquire(blocking=False):
+            try:
+                return _run_on_default_shell()
+            finally:
+                self._lock.release()
+
+        # The default shell is busy; run in a fresh ephemeral session so we
+        # neither wait behind the lead command nor overlap its shell session.
+        fallback_to_default = False
+        try:
+            with self._use_client() as client:
+                ephemeral_session_id: str | None = None
+                try:
+                    try:
+                        ephemeral_session_id = self._create_shell_session(client)
+                    except ApiError as exc:
+                        if exc.status_code in (404, 405, 501):
+                            fallback_to_default = True
+                        else:
+                            raise
+                    if not fallback_to_default:
+                        exec_kwargs = dict(kwargs)
+                        exec_kwargs["id"] = ephemeral_session_id
+                        result = client.shell.exec_command(**exec_kwargs)
+                        return _validate_data(result, fence_default=False, client=client, session_id=ephemeral_session_id)
+                except httpx.TransportError as exc:
+                    logger.error(f"Failed to {op_name} in sandbox: {exc}")
+                    reason = "request timed out" if isinstance(exc, httpx.TimeoutException) else "transport failed"
+                    raise OSError(f"{error_prefix}: {reason}; {result_noun} is unknown") from exc
+                except (OSError, TimeoutError):
+                    raise
+                except Exception as e:
+                    logger.error(f"Failed to {op_name} in sandbox: {e}")
+                    raise OSError(f"{error_prefix} in sandbox: {e}") from e
+                finally:
+                    if ephemeral_session_id is not None:
+                        self._cleanup_session_best_effort(
+                            client,
+                            ephemeral_session_id,
+                            context=f"{op_name} ephemeral session",
+                            request_options=self._bounded_cleanup_request_options(),
+                        )
+        except RuntimeError as exc:
+            raise OSError(f"{error_prefix} in sandbox: {exc}") from exc
+
+        with self._lock:
+            return _run_on_default_shell()
 
     @_sdk_operation
     def list_dir(self, path: str, max_depth: int = 2) -> list[str]:
@@ -1556,83 +1730,19 @@ class AioSandbox(Sandbox):
         resolved = path
         user_data = is_user_data_path(resolved)
         timeout = self._LIST_DIR_TIMEOUT_SECONDS
-        with self._lock:
-            client = self._client
-            session_id: str | None = None
-            try:
-                session_id = self._ensure_default_shell_session_id(client)
-
-                kwargs = {
-                    "command": remote_list_dir_command(resolved, max_depth, user_data=user_data),
-                    "no_change_timeout": self._effective_no_change_timeout(timeout),
-                    "hard_timeout": timeout,
-                    "request_options": self._command_request_options(timeout),
-                }
-                if session_id is not None:
-                    kwargs["id"] = session_id
-
-                result = client.shell.exec_command(**kwargs)
-            except httpx.TransportError as exc:
-                # The response never arrived, so we cannot tell whether ``find``
-                # is still running on the targeted shell generation. Fence that
-                # generation and replay nothing. Local recovery ownership is
-                # dropped before the cleanup attempt, so a failed cleanup can
-                # never leave the ambiguous session reusable.
-                self._default_shell_corrupted = True
-                if session_id is not None:
-                    self._recovery_session_id = None
-                    self._cleanup_session_best_effort(
-                        client,
-                        session_id,
-                        context="list_dir after transport failure",
-                        request_options=self._bounded_cleanup_request_options(),
-                    )
-                logger.error(f"Failed to list directory in sandbox: {exc}")
-                reason = "request timed out" if isinstance(exc, httpx.TimeoutException) else "transport failed"
-                raise OSError(f"Failed to list directory '{resolved}': {reason}; directory result is unknown") from exc
-            except ApiError as exc:
-                if self._is_missing_shell_session_error(exc):
-                    # The server has lost this generation. Forget it without replaying
-                    # the listing; the next call creates a fresh recovery session.
-                    self._default_shell_corrupted = True
-                    self._recovery_session_id = None
-                logger.error(f"Failed to list directory in sandbox: {exc}")
-                raise OSError(f"Failed to list directory '{resolved}' in sandbox: {exc}") from exc
-            except Exception as e:
-                logger.error(f"Failed to list directory in sandbox: {e}")
-                raise OSError(f"Failed to list directory '{resolved}' in sandbox: {e}") from e
-
-            data = result.data if result else None
-            if data is None:
-                raise OSError(f"Failed to list directory '{resolved}' in sandbox: empty response")
-
-            # Only a completed listing is a listing. ``list_dir`` returns
-            # ``list[str]`` or raises; it never surfaces a partial ``find`` as
-            # the directory's contents.
-            status = getattr(data, "status", None)
-            if status == "hard_timeout":
-                raise TimeoutError(f"Failed to list directory '{resolved}': find timed out after {timeout:g} seconds; directory result may be incomplete")
-            if self._is_session_invalidating_shell_status(status):
-                # Same contract as an ambiguous transport timeout: fence the
-                # generation that actually executed this listing, dropping local
-                # recovery ownership before the bounded cleanup attempt.
-                self._default_shell_corrupted = True
-                if session_id is not None:
-                    self._recovery_session_id = None
-                    self._cleanup_session_best_effort(
-                        client,
-                        session_id,
-                        context=f"list_dir after ambiguous status {status}",
-                        request_options=self._bounded_cleanup_request_options(),
-                    )
-                raise OSError(f"Failed to list directory '{resolved}' in sandbox: command status '{status}'; directory result is unknown")
-
-            return parse_remote_list_dir_output(
-                data.output or "",
-                resolved,
-                pipeline_exit_code=getattr(data, "exit_code", None),
-                user_data=user_data,
-            )
+        data = self._run_find_shell_command(
+            remote_list_dir_command(resolved, max_depth, user_data=user_data),
+            timeout=timeout,
+            op_name="list_dir",
+            error_prefix=f"Failed to list directory '{resolved}'",
+            result_noun="directory result",
+        )
+        return parse_remote_list_dir_output(
+            data.output or "",
+            resolved,
+            pipeline_exit_code=getattr(data, "exit_code", None),
+            user_data=user_data,
+        )
 
     @_sdk_operation
     def write_file(self, path: str, content: str, append: bool = False) -> None:
@@ -1643,12 +1753,12 @@ class AioSandbox(Sandbox):
             content: The text content to write to the file.
             append: Whether to append the content to the file.
         """
-        with self._lock:
+        with self._use_client() as client:
             try:
                 if append:
-                    self._client.file.write_file(file=path, content=content, append=True)
+                    client.file.write_file(file=path, content=content, append=True)
                 else:
-                    self._client.file.write_file(file=path, content=content)
+                    client.file.write_file(file=path, content=content)
             except Exception as e:
                 logger.error(f"Failed to write file in sandbox: {e}")
                 raise
@@ -1757,66 +1867,28 @@ class AioSandbox(Sandbox):
         # an exact fit from a truncated search without relying on SIGPIPE.
         candidate_budget = max(max_results * 4, max_results + 50)
         head_lines = candidate_budget + 1
-        with self._lock:
-            client = self._client
-            session_id: str | None = None
-            try:
-                session_id = self._ensure_default_shell_session_id(client)
-                command = remote_list_dir_command(
-                    path,
-                    None,
-                    limit=head_lines,
-                    user_data=user_data,
-                    name_glob=_pattern_name_glob(pattern),
-                    files_only=not include_dirs,
-                    glob=pattern,
-                )
-                kwargs = {
-                    "command": command,
-                    "no_change_timeout": self._effective_no_change_timeout(timeout),
-                    "hard_timeout": timeout,
-                    "request_options": self._command_request_options(timeout),
-                }
-                if session_id is not None:
-                    kwargs["id"] = session_id
-                result = client.shell.exec_command(**kwargs)
-            except httpx.TransportError as exc:
-                self._default_shell_corrupted = True
-                if session_id is not None:
-                    self._recovery_session_id = None
-                    self._cleanup_session_best_effort(client, session_id, context="glob after transport failure", request_options=self._bounded_cleanup_request_options())
-                logger.error(f"Failed to glob in sandbox: {exc}")
-                reason = "request timed out" if isinstance(exc, httpx.TimeoutException) else "transport failed"
-                raise OSError(f"Failed to glob '{path}': {reason}; result is unknown") from exc
-            except ApiError as exc:
-                if self._is_missing_shell_session_error(exc):
-                    self._default_shell_corrupted = True
-                    self._recovery_session_id = None
-                logger.error(f"Failed to glob in sandbox: {exc}")
-                raise OSError(f"Failed to glob '{path}' in sandbox: {exc}") from exc
-            except Exception as e:
-                logger.error(f"Failed to glob in sandbox: {e}")
-                raise OSError(f"Failed to glob '{path}' in sandbox: {e}") from e
-
-            data = result.data if result else None
-            if data is None:
-                raise OSError(f"Failed to glob '{path}' in sandbox: empty response")
-            status = getattr(data, "status", None)
-            if status == "hard_timeout":
-                raise TimeoutError(f"Failed to glob '{path}': find timed out after {timeout:g} seconds; result may be incomplete")
-            if self._is_session_invalidating_shell_status(status):
-                self._default_shell_corrupted = True
-                if session_id is not None:
-                    self._recovery_session_id = None
-                    self._cleanup_session_best_effort(client, session_id, context=f"glob after ambiguous status {status}", request_options=self._bounded_cleanup_request_options())
-                raise OSError(f"Failed to glob '{path}' in sandbox: command status '{status}'; result is unknown")
-
-            entries, find_truncated = parse_remote_find_output(
-                data.output or "",
-                path,
-                limit=head_lines,
-                pipeline_exit_code=getattr(data, "exit_code", None),
-            )
+        command = remote_list_dir_command(
+            path,
+            None,
+            limit=head_lines,
+            user_data=user_data,
+            name_glob=_pattern_name_glob(pattern),
+            files_only=not include_dirs,
+            glob=pattern,
+        )
+        data = self._run_find_shell_command(
+            command,
+            timeout=timeout,
+            op_name="glob",
+            error_prefix=f"Failed to glob '{path}'",
+            result_noun="result",
+        )
+        entries, find_truncated = parse_remote_find_output(
+            data.output or "",
+            path,
+            limit=head_lines,
+            pipeline_exit_code=getattr(data, "exit_code", None),
+        )
         matches, match_truncated = self._glob_matches(
             entries,
             root_path=root_path,
@@ -1946,10 +2018,10 @@ class AioSandbox(Sandbox):
             path: The absolute path of the file to update.
             content: The binary content to write to the file.
         """
-        with self._lock:
+        with self._use_client() as client:
             try:
                 base64_content = base64.b64encode(content).decode("utf-8")
-                self._client.file.write_file(file=path, content=base64_content, encoding="base64")
+                client.file.write_file(file=path, content=base64_content, encoding="base64")
             except Exception as e:
                 logger.error(f"Failed to update file in sandbox: {e}")
                 raise
