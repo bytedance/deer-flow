@@ -89,6 +89,28 @@ def _escape_slack_text(text: str) -> str:
     return re.sub(r"(?m)^&gt;", ">", escaped)
 
 
+# Both delimiters are complete backtick runs of the same length.
+_INLINE_CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)")
+_HELD_CODE_SPAN = re.compile("\x00([0-9]+)\x00")
+
+
+def _to_slack_mrkdwn(text: str) -> str:
+    """Convert a Markdown reply to Slack mrkdwn, keeping inline code as written.
+
+    The converter also applies its emphasis and link rules inside code spans,
+    which turns ``__init__.py`` into ``*init*.py`` and the cron ``0 9 * * *``
+    into ``0 9 _ _ *``. A placeholder stands in for each span while it runs.
+    """
+    spans: list[str] = []
+
+    def hold(match: re.Match[str]) -> str:
+        spans.append(match.group(0))
+        return f"\x00{len(spans) - 1}\x00"
+
+    held = _INLINE_CODE_SPAN.sub(hold, _escape_slack_text(text.replace("\x00", "")))
+    return _HELD_CODE_SPAN.sub(lambda match: spans[int(match.group(1))], _slack_md_converter.convert(held))
+
+
 def _parse_allowed_users(allowed_users: Any) -> frozenset[str] | None:
     """Parse Slack user IDs with the shared fail-closed allowlist semantics."""
     return parse_allowed_users(
@@ -253,7 +275,7 @@ class SlackChannel(Channel):
 
         kwargs: dict[str, Any] = {
             "channel": msg.chat_id,
-            "text": _slack_md_converter.convert(_escape_slack_text(msg.text)),
+            "text": _to_slack_mrkdwn(msg.text),
         }
         if msg.thread_ts:
             kwargs["thread_ts"] = msg.thread_ts
