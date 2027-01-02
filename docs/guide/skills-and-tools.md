@@ -89,6 +89,8 @@ Because a recovered sheet can change which table a SQL name refers to,
 find its table during a partial import, the error directs you to run
 `inspect` again after fixing the input or with only the readable files.
 
+Inspect samples display top-level `HUGEINT` and `DECIMAL` values without floating-point rounding.
+
 The data-analysis console displays carriage returns and line feeds as `\r`
 and `\n` in table and column names, sample rows (`inspect`), query results
 (`query`), and top values (`summary`). Literal `\r` and `\n` text looks the same.
