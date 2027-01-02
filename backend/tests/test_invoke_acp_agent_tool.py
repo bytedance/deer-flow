@@ -1041,6 +1041,7 @@ import acp
 from acp.schema import InitializeResponse, NewSessionResponse, PromptResponse
 
 model_api = sys.argv[4] if len(sys.argv) > 4 else ""
+payload_size = int(sys.argv[5]) if len(sys.argv) > 5 else 0
 
 
 class _TestAgent:
@@ -1061,7 +1062,8 @@ class _TestAgent:
 
     async def initialize(self, protocol_version, client_capabilities=None, client_info=None, **kwargs):
         await self._enter_phase("initialize")
-        return InitializeResponse(protocol_version=protocol_version)
+        field_meta = {"pad": "x" * payload_size} if payload_size else None
+        return InitializeResponse(protocol_version=protocol_version, field_meta=field_meta)
 
     async def new_session(self, cwd, additional_directories=None, mcp_servers=None, **kwargs):
         await self._enter_phase("new_session")
@@ -1113,6 +1115,8 @@ class _TestAgent:
         await self._enter_phase("prompt")
         if model_api:
             await self._conn.session_update(session_id=session_id, update=acp.update_agent_message_text(self._model))
+        if payload_size:
+            await self._conn.session_update(session_id=session_id, update=acp.update_agent_message_text("y" * payload_size))
         return PromptResponse(stop_reason="end_turn")
 
 
@@ -1154,14 +1158,14 @@ def acp_subprocess_tool(monkeypatch, tmp_path):
 
     monkeypatch.setattr(acp_module, "spawn_agent_process", _spying_spawn_agent_process)
 
-    def build_tool(hang_phase="", phase_delay=0, timeout_seconds=2, model=None, model_api=""):
+    def build_tool(hang_phase="", phase_delay=0, timeout_seconds=2, model=None, model_api="", payload_size=0):
         if hang_phase == "select_model":
             model, model_api = "chosen", "config"
         tool = build_invoke_acp_agent_tool(
             {
                 "test": ACPAgentConfig(
                     command=sys.executable,
-                    args=[str(script_path), hang_phase, str(phase_delay), str(phase_path), model_api],
+                    args=[str(script_path), hang_phase, str(phase_delay), str(phase_path), model_api, str(payload_size)],
                     description="Test ACP agent",
                     timeout_seconds=timeout_seconds,
                     model=model,
@@ -1812,77 +1816,10 @@ async def test_invoke_acp_agent_spawns_an_absolute_path_for_a_relative_path_entr
     assert result == "(no response)"
 
 
-_LARGE_LINE_ACP_AGENT_SCRIPT = """\
-import json
-import sys
-
-# Emit a >64 KiB JSON-RPC initialize line and a large session/update message chunk.
-payload_size = int(sys.argv[1])
-while True:
-    raw = sys.stdin.readline()
-    if not raw:
-        break
-    req = json.loads(raw)
-    method = req.get("method")
-    if method == "initialize":
-        resp = {
-            "jsonrpc": "2.0",
-            "id": req["id"],
-            "result": {
-                "protocolVersion": 1,
-                "agentCapabilities": {},
-                "authMethods": [],
-                "_meta": {"pad": "x" * payload_size},
-            },
-        }
-        sys.stdout.write(json.dumps(resp) + "\\n")
-        sys.stdout.flush()
-    elif method == "session/new":
-        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"sessionId": "large-line-session"}}
-        sys.stdout.write(json.dumps(resp) + "\\n")
-        sys.stdout.flush()
-    elif method == "session/prompt":
-        note = {
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": "large-line-session",
-                "update": {
-                    "sessionUpdate": "agent_message_chunk",
-                    "content": {"type": "text", "text": "y" * payload_size},
-                },
-            },
-        }
-        sys.stdout.write(json.dumps(note) + "\\n")
-        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"stopReason": "end_turn"}}
-        sys.stdout.write(json.dumps(resp) + "\\n")
-        sys.stdout.flush()
-"""
-
-
 @pytest.mark.anyio
-async def test_invoke_acp_agent_accepts_jsonrpc_lines_larger_than_64kib(monkeypatch, tmp_path):
-    from deerflow.config import paths as paths_module
-
-    monkeypatch.setattr(paths_module, "get_paths", lambda: paths_module.Paths(base_dir=tmp_path))
-    monkeypatch.setattr(
-        "deerflow.config.extensions_config.ExtensionsConfig.from_file",
-        classmethod(lambda cls: ExtensionsConfig(mcp_servers={}, skills={})),
-    )
-    script_path = tmp_path / "large_line_acp_agent.py"
-    script_path.write_text(_LARGE_LINE_ACP_AGENT_SCRIPT, encoding="utf-8")
-
+async def test_invoke_acp_agent_accepts_jsonrpc_lines_larger_than_64kib(acp_subprocess_tool):
     payload_size = 100_000
-    tool = build_invoke_acp_agent_tool(
-        {
-            "test": ACPAgentConfig(
-                command=sys.executable,
-                args=[str(script_path), str(payload_size)],
-                description="Large JSON-RPC line agent",
-                timeout_seconds=15,
-            )
-        }
-    )
+    tool = acp_subprocess_tool.build_tool(timeout_seconds=15, payload_size=payload_size)
     result = await asyncio.wait_for(tool.coroutine(agent="test", prompt="run"), timeout=30)
 
     assert result == "y" * payload_size
