@@ -53,7 +53,10 @@ logger = logging.getLogger(__name__)
 # page-state result carries the page URL, title and interactive element names,
 # and ``browser_get_text`` returns the visible text. ``browser_screenshot`` and
 # ``browser_close`` return only fixed DeerFlow text, so they are not listed.
-# The gate is name-based for the first-party web tools; MCP-sourced tools are
+# First-party knowledge retrieval tools (``knowledge_search`` /
+# ``knowledge_entries_search`` / ``entity_relations_search``) likewise return
+# provider-controlled document excerpts and entity titles.
+# The gate is name-based for these built-in tools; MCP-sourced tools are
 # covered by their ``deerflow_mcp`` metadata tag instead (every MCP server is
 # third-party remote code, so its results are untrusted regardless of what the
 # tool is named). A name heuristic for MCP tools (matching fetch/search/crawl
@@ -71,6 +74,9 @@ _REMOTE_CONTENT_TOOL_NAMES: frozenset[str] = frozenset(
         "browser_type",
         "browser_back",
         "browser_get_text",
+        "knowledge_search",
+        "knowledge_entries_search",
+        "entity_relations_search",
     }
 )
 
@@ -108,12 +114,24 @@ def _neutralize_content(content: object) -> object:
 
 def _sanitize_tool_message(message: ToolMessage) -> ToolMessage:
     """Return a copy of *message* with its content neutralized, or the original."""
+    from deerflow.agents.middlewares.input_sanitization_middleware import neutralize_untrusted_tags
+    from deerflow.knowledge.sources import transform_source_artifact
+
     new_content = _neutralize_content(message.content)
-    if new_content == message.content:
+    new_content, new_artifact, artifact_changed = transform_source_artifact(
+        new_content,
+        message.artifact,
+        neutralize_untrusted_tags,
+        original_content=message.content,
+    )
+    if new_content == message.content and not artifact_changed:
         return message
     new_kwargs = dict(message.additional_kwargs or {})
     append_tool_transform(new_kwargs, "sanitized", by="ToolResultSanitizationMiddleware")
-    return message.model_copy(update={"content": new_content, "additional_kwargs": new_kwargs})
+    updates: dict[str, object] = {"content": new_content, "additional_kwargs": new_kwargs}
+    if artifact_changed:
+        updates["artifact"] = new_artifact
+    return message.model_copy(update=updates)
 
 
 def _sanitize_result(result: ToolMessage | Command) -> ToolMessage | Command:
@@ -133,13 +151,10 @@ def _sanitize_result(result: ToolMessage | Command) -> ToolMessage | Command:
 class ToolResultSanitizationMiddleware(AgentMiddleware[AgentState]):
     """Escape injection/framework tags in remote tool results before the model sees them.
 
-    Results of the first-party network tools (``web_fetch`` / ``web_search`` /
-    ``image_search`` / ``web_capture``) and of the browser tools that return
-    page content are rewritten; every other tool's output is returned
-    unchanged. Mirrors the user-input guardrail so untrusted remote content and
-    untrusted user input receive the same structural neutralization.
+    Web, browser and knowledge tools that return remote content receive the
+    same structural neutralization as untrusted user input.
 
-    Scope: the built-in web tools are covered by name (``_REMOTE_CONTENT_TOOL_NAMES``),
+    Scope: the built-in remote-content tools are covered by name (``_REMOTE_CONTENT_TOOL_NAMES``),
     and every MCP-sourced tool is covered via its ``deerflow_mcp`` metadata tag —
     an MCP server is third-party remote code, so its results are untrusted by
     default. Neutralization only touches structural control tokens, so benign MCP

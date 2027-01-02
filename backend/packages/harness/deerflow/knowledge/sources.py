@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Annotated, Any
 
 from pydantic import BaseModel, Field, ValidationError
@@ -60,13 +60,63 @@ def _prune_citations(content: str, allowed: set[str]) -> str:
     return _CITATION_PATTERN.sub(lambda match: match[0] if match[2] in allowed else match[1], content)
 
 
+def _source_prefixes(artifact: Mapping) -> dict[str, set[str]]:
+    """Dependent hits insert an evidence line between the citation and excerpt."""
+    prefixes: dict[str, set[str]] = {}
+    if has_result_layout(artifact):
+        try:
+            layout = _ResultLayout.model_validate(artifact[_RESULT_LAYOUT_KEY])
+        except ValidationError:
+            return prefixes
+        for entry in layout.entries:
+            if entry.source_id and entry.depends_on:
+                prefixes.setdefault(entry.source_id, {""}).add(_evidence_line(entry.depends_on))
+    return prefixes
+
+
+def _rewrite_text_outside_entries(
+    text: str,
+    entry_rules: list[tuple[str, str]],
+    transform_outside: Callable[[str], str],
+) -> str:
+    if not entry_rules:
+        return transform_outside(text)
+    out: list[str] = []
+    pos = 0
+    limit = len(text)
+    while pos < limit:
+        best_idx = -1
+        best_rule: tuple[str, str] | None = None
+        for old_entry, new_entry in entry_rules:
+            if not old_entry:
+                continue
+            idx = text.find(old_entry, pos)
+            if idx != -1 and (best_rule is None or idx < best_idx or (idx == best_idx and len(old_entry) > len(best_rule[0]))):
+                best_idx = idx
+                best_rule = (old_entry, new_entry)
+        if best_rule is None:
+            out.append(transform_outside(text[pos:]))
+            break
+        if best_idx > pos:
+            out.append(transform_outside(text[pos:best_idx]))
+        out.append(best_rule[1])
+        pos = best_idx + len(best_rule[0])
+    return "".join(out)
+
+
 def prune_sources(content: str, artifact: Any) -> tuple[str, Any]:
     """Budget transformations retain only evidence still visible to the model."""
     if not isinstance(artifact, Mapping) or artifact.get("knowledge_sources_version") != ARTIFACT_VERSION:
         return content, artifact
     sources = sources_from_messages([{"type": "tool", "content": content, "artifact": artifact}])
     allowed = {source.id for source in sources}
-    content = _prune_citations(content, allowed)
+    prefixes = _source_prefixes(artifact)
+    entries = [f"{citation(source)}\n{prefix}{source.excerpt}" for source in sources for prefix in prefixes.get(source.id, {""})]
+    content = _rewrite_text_outside_entries(
+        content,
+        [(entry, entry) for entry in entries],
+        lambda segment: _prune_citations(segment, allowed),
+    )
     if "retrieval_sources" in artifact:
         return content, {**artifact, "retrieval_sources": [source.model_dump(mode="json", exclude_none=True) for source in sources]}
     return content, {**artifact, **source_artifact(sources)}
@@ -83,6 +133,178 @@ def truncate(value: str, max_chars: int, *, marker: str = "…") -> str:
 
 def source_artifact(sources: Iterable[KnowledgeSource]) -> dict[str, Any]:
     return {"knowledge_sources_version": ARTIFACT_VERSION, "knowledge_sources": [source.model_dump(mode="json", exclude_none=True) for source in sources]}
+
+
+def _rewrite_transformed_text(content: object, apply_replacements: Callable[[str], str]) -> object:
+    if isinstance(content, str):
+        return apply_replacements(content)
+    if isinstance(content, list):
+        rebuilt: list[object] = []
+        for block in content:
+            if isinstance(block, str):
+                rebuilt.append(apply_replacements(block))
+            elif isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                rebuilt.append({**block, "text": apply_replacements(block["text"])})
+            else:
+                rebuilt.append(block)
+        return rebuilt
+    return content
+
+
+def _refresh_result_layout(
+    artifact: dict[str, Any],
+    original: str,
+    content: str,
+    rewrite: Callable[[str], str],
+    source_ids: dict[str, str | None],
+) -> None:
+    """Remap validated entry spans only when they reproduce the rewritten message."""
+    try:
+        layout = _ResultLayout.model_validate(artifact[_RESULT_LAYOUT_KEY])
+    except ValidationError:
+        return
+    if layout.digest != _content_digest(original):
+        return
+    previous = offset = 0
+    entries = []
+    for entry in layout.entries:
+        if not previous <= entry.start < entry.end <= len(original):
+            return
+        gap = original[previous : entry.start]
+        text = rewrite(original[entry.start : entry.end])
+        if not content.startswith(gap + text, offset):
+            return
+        start = offset + len(gap)
+        offset = start + len(text)
+        source_id = source_ids.get(entry.source_id, entry.source_id) if entry.source_id else None
+        entries.append(entry.model_dump() | {"start": start, "end": offset, "source_id": source_id})
+        previous = entry.end
+    notice = rewrite(layout.file_notice) if layout.file_notice else layout.file_notice
+    _set_result_layout(artifact, content, entries, truncated=layout.truncated, file_notice=notice, preserve=True)
+
+
+def _transform_legacy_sources(artifact: Mapping, transform: Callable[[str], str]) -> Mapping:
+    legacy = artifact.get("knowledge_sources")
+    if isinstance(legacy, Mapping) and legacy.get("version") == 1 and isinstance(legacy.get("sources"), list):
+        new_legacy_sources: list[Any] = []
+        changed = False
+        for item in legacy["sources"]:
+            if not isinstance(item, Mapping):
+                new_legacy_sources.append(item)
+                continue
+            updated_item = dict(item)
+            for field in ("dataset_name", "document_name", "text"):
+                val = item.get(field)
+                if isinstance(val, str):
+                    new_val = transform(val)
+                    if new_val != val:
+                        updated_item[field] = new_val
+                        changed = True
+            new_legacy_sources.append(updated_item)
+        if not changed:
+            return artifact
+        return {**artifact, "knowledge_sources": {**legacy, "sources": new_legacy_sources}}
+
+    return artifact
+
+
+def transform_source_artifact(
+    content: object,
+    artifact: Any,
+    transform: Callable[[str], str],
+    *,
+    original_content: object = None,
+) -> tuple[object, Any, bool]:
+    """Align structured sources with already transformed content and its original layout."""
+    if not isinstance(artifact, Mapping):
+        return content, artifact, False
+
+    # Mixed results carry native RAGFlow snapshots alongside retrieval_sources.
+    original_artifact = artifact
+    artifact = _transform_legacy_sources(artifact, transform)
+    legacy_changed = artifact is not original_artifact
+    if type(artifact.get("knowledge_sources_version")) is int and artifact.get("knowledge_sources_version") == ARTIFACT_VERSION:
+        key = "knowledge_sources" if isinstance(artifact.get("knowledge_sources"), list) else "retrieval_sources" if isinstance(artifact.get("retrieval_sources"), list) else None
+        if key is None:
+            return content, artifact, legacy_changed
+        raw_sources = artifact[key]
+        prefixes = _source_prefixes(artifact)
+        new_sources: list[Any] = []
+        entry_rules: list[tuple[str, str]] = []
+        fallback_replacements: list[tuple[str, str]] = []
+        source_ids: dict[str, str | None] = {}
+        changed = False
+        for raw in raw_sources:
+            try:
+                old_source = KnowledgeSource.model_validate(raw)
+            except (ValidationError, TypeError):
+                changed = True
+                continue
+            if not isinstance(raw, Mapping) or raw.get("id") != old_source.id:
+                changed = True
+                continue
+            raw_transformed_excerpt = transform(old_source.excerpt)
+            new_title = truncate(transform(old_source.title), 500)
+            new_excerpt = truncate(raw_transformed_excerpt, 100_000)
+            new_dataset = truncate(transform(old_source.dataset_name), 500).strip() or None if old_source.dataset_name is not None else None
+            # A rewritten URL could still be valid but point to another record.
+            new_url = old_source.url
+            if new_url is not None and transform(str(new_url)) != str(new_url):
+                new_url = None
+            if (new_title, new_excerpt, new_dataset, new_url) != (old_source.title, old_source.excerpt, old_source.dataset_name, old_source.url):
+                candidate = {
+                    **old_source.model_dump(exclude={"id"}),
+                    "title": new_title,
+                    "excerpt": new_excerpt,
+                    "dataset_name": new_dataset,
+                    "url": new_url,
+                }
+                old_cit = transform(citation(old_source))
+                try:
+                    new_source = KnowledgeSource.model_validate(candidate)
+                except (ValidationError, TypeError):
+                    # A blank title or excerpt can no longer support a citation.
+                    source_ids[old_source.id] = None
+                    if old_source.id in old_cit:
+                        fallback_replacements.append((old_cit, "Unattributed content"))
+                    changed = True
+                    continue
+                new_sources.append(new_source.model_dump(mode="json", exclude_none=True))
+                source_ids[old_source.id] = new_source.id
+                new_cit = citation(new_source)
+                for prefix in prefixes.get(old_source.id, {""}):
+                    new_entry = f"{new_cit}\n{prefix}{new_source.excerpt}"
+                    entry_rules.append((f"{old_cit}\n{prefix}{raw_transformed_excerpt}", new_entry))
+                    if raw_transformed_excerpt != new_source.excerpt:
+                        entry_rules.append((f"{old_cit}\n{prefix}{new_source.excerpt}", new_entry))
+                if old_source.id in old_cit:
+                    fallback_replacements.append((old_cit, new_cit))
+                fallback_replacements.append((f"#knowledge-source-{old_source.id}", f"#knowledge-source-{new_source.id}"))
+                changed = True
+            else:
+                new_sources.append(raw)
+                for prefix in prefixes.get(old_source.id, {""}):
+                    entry_text = f"{citation(old_source)}\n{prefix}{old_source.excerpt}"
+                    entry_rules.append((entry_text, entry_text))
+        update_layout = has_result_layout(artifact) and isinstance(original_content, str) and (changed or original_content != content)
+        if not changed and not update_layout:
+            return content, artifact, legacy_changed
+
+        def replace_outside_evidence(segment: str) -> str:
+            for old, new in fallback_replacements:
+                segment = segment.replace(old, new)
+            return segment
+
+        def rewrite(text: str) -> str:
+            return _rewrite_text_outside_entries(text, entry_rules, replace_outside_evidence)
+
+        updated = {**artifact, key: new_sources}
+        content = _rewrite_transformed_text(content, rewrite)
+        if update_layout and isinstance(original_content, str) and isinstance(content, str):
+            _refresh_result_layout(updated, original_content, content, lambda text: rewrite(transform(text)), source_ids)
+        return content, updated, True
+
+    return content, artifact, legacy_changed
 
 
 def citation(source: KnowledgeSource) -> str:

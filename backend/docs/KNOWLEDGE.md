@@ -166,8 +166,17 @@ from local file paths. Unattributed chunks remain usable text without citations.
 Opaque IDs hash the provider, title, excerpt, and supplied locators. Provider
 dataset UUIDs, chunk IDs, and response-local reference IDs are not exposed in
 citations. The model uses `[citation:Title](#knowledge-source-ID)` to refer to
-the exact evidence. Both StructuredTools use `content_and_artifact`, with this
-envelope on `ToolMessage.artifact`:
+the exact evidence.
+
+Tool-result sanitization and opt-in PII redaction apply to `title`, `excerpt`,
+and `dataset_name`. If a policy changes a URL, DeerFlow drops `url`. It also
+drops an emptied `dataset_name` and omits the source if the title or excerpt
+becomes blank. DeerFlow recomputes content-based source IDs and updates
+citation anchors and evidence positions together so later budget limits can
+still preserve dependent results.
+
+Both StructuredTools use `content_and_artifact`, with this envelope on
+`ToolMessage.artifact`:
 
 ```json
 {
