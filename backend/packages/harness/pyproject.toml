@@ -14,6 +14,10 @@ dependencies = [
     # here would let pip resolve a newer contract package than this harness
     # implements, making newer extensions look supported at runtime.
     "deerflow-extension-api==0.2.16",
+    # Exact pin by design (sandbox-provider API contract): records the verified
+    # zero-dependency contract wheel implemented by this harness without
+    # coupling its SemVer to DeerFlow's release version.
+    "deerflow-sandbox-api==0.1.0",
     "dotenv>=0.9.9",
     "exa-py>=1.0.0",
     "httpx>=0.28.0",

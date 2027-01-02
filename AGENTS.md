@@ -44,6 +44,7 @@ Before changing ingress, port bindings or provisioner mounts, read
 | --- | --- |
 | `backend/packages/harness/` | `deerflow-harness`, import `deerflow.*`: the agent framework |
 | `backend/packages/extension-api/` | `deerflow-extension-api`: the public extension contract |
+| `backend/packages/sandbox-api/` | `deerflow-sandbox-api`: the public sandbox provider contract |
 | `backend/app/` | The Gateway and the IM channels, import `app.*` |
 | `frontend/` | The Next.js app (pnpm) |
 | `docker/`, `deploy/helm/` | Compose files, nginx config, provisioner, Helm chart |

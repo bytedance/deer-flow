@@ -6,7 +6,7 @@ select = ["E", "F", "I", "UP"]
 ignore = []
 
 [lint.isort]
-known-first-party = ["deerflow", "app"]
+known-first-party = ["deerflow", "deerflow_sandbox_api", "app"]
 
 [format]
 quote-style = "double"

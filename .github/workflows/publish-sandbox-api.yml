@@ -1,0 +1,193 @@
+name: Publish Sandbox API
+
+on:
+  push:
+    tags:
+      - 'sandbox-api-v*'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish to PyPI (false = build & smoke dry-run)
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-sandbox-api-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          # Must match backend/Dockerfile's UV_IMAGE tag; pinned by backend/tests/test_ci_uv_version_pin.py
+          version: '0.11.1'
+
+      - name: Verify sandbox-api package and runtime version (and tag on tag refs)
+        shell: bash
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import ast
+          import os
+          import tomllib
+          from pathlib import Path
+
+          pyproject = tomllib.loads(Path("backend/packages/sandbox-api/pyproject.toml").read_text(encoding="utf-8"))
+          pkg_version = pyproject["project"]["version"]
+
+          tree = ast.parse(Path("backend/packages/sandbox-api/deerflow_sandbox_api/constants.py").read_text(encoding="utf-8"))
+          api_version = None
+          for node in tree.body:
+              if isinstance(node, ast.Assign):
+                  for target in node.targets:
+                      if isinstance(target, ast.Name) and target.id == "SANDBOX_API_VERSION" and isinstance(node.value, ast.Constant):
+                          api_version = node.value.value
+              elif isinstance(node, ast.AnnAssign):
+                  if isinstance(node.target, ast.Name) and node.target.id == "SANDBOX_API_VERSION" and isinstance(node.value, ast.Constant):
+                      api_version = node.value.value
+          assert api_version == pkg_version, f"SANDBOX_API_VERSION {api_version!r} != pyproject.toml {pkg_version!r}"
+
+          ref = os.environ.get("GITHUB_REF", "")
+          if ref.startswith("refs/tags/sandbox-api-v"):
+              tag_version = os.environ["GITHUB_REF_NAME"].removeprefix("sandbox-api-v")
+              assert pkg_version == tag_version, f"pyproject.toml version {pkg_version!r} != tag {tag_version!r}"
+              assert api_version == tag_version, f"SANDBOX_API_VERSION {api_version!r} != tag {tag_version!r}"
+              print(f"OK: tag sandbox-api-v{tag_version} matches pyproject.toml and SANDBOX_API_VERSION")
+          else:
+              print(f"OK: pyproject.toml and SANDBOX_API_VERSION agree on {pkg_version}")
+          PY
+
+      - name: Verify lockfile and run sandbox API contract tests
+        working-directory: backend
+        run: |
+          uv lock --check
+          uv sync --locked
+          uv run --locked pytest tests/test_sandbox_api_contract.py -q
+
+      - name: Build sdist and wheel
+        working-directory: backend
+        run: uv build --package deerflow-sandbox-api --out-dir ../dist-sandbox-api
+
+      - name: Smoke-test wheel in isolated zero-dependency environment
+        shell: bash
+        run: |
+          uv venv --python 3.12 /tmp/sandbox-api-smoke
+          uv pip install --python /tmp/sandbox-api-smoke/bin/python --no-deps dist-sandbox-api/deerflow_sandbox_api-*.whl
+          /tmp/sandbox-api-smoke/bin/python - <<'PY'
+          import asyncio
+          import sys
+          import typing
+          from pathlib import Path
+          from types import SimpleNamespace
+
+          import deerflow_sandbox_api
+          from deerflow_sandbox_api import (
+              SANDBOX_API_VERSION,
+              CommandOutput,
+              Sandbox,
+              SandboxProvider,
+              SandboxProviderConfigView,
+              SkillProjectionPathsProtocol,
+              get_active_provider_config_view,
+              use_provider_config_view,
+              validate_extra_env,
+          )
+
+          for forbidden in ("deerflow", "pydantic", "regex", "redis", "httpx", "langchain", "langgraph", "fastapi"):
+              assert forbidden not in sys.modules, f"forbidden module loaded: {forbidden}"
+          assert (Path(deerflow_sandbox_api.__file__).parent / "py.typed").is_file(), "py.typed missing from built wheel"
+
+          class _SmokeSandbox(Sandbox):
+              def execute_command(self, command, env=None, timeout=None):
+                  validate_extra_env(env)
+                  return CommandOutput("ok", 0)
+              def read_file(self, path, start_line=None, end_line=None):
+                  return ""
+              def download_file(self, path, *, max_bytes=None):
+                  return b""
+              def list_dir(self, path, max_depth=2):
+                  return []
+              def write_file(self, path, content, append=False):
+                  pass
+              def glob(self, path, pattern, *, include_dirs=False, max_results=200):
+                  return [], False
+              def grep(self, path, pattern, *, glob=None, literal=False, case_sensitive=False, max_results=100):
+                  return [], False
+              def update_file(self, path, content):
+                  pass
+
+          class _SmokeProvider(SandboxProvider):
+              def __init__(self):
+                  self.sb = _SmokeSandbox("smoke-1")
+              def acquire(self, thread_id=None, *, user_id=None):
+                  return self.sb.id
+              def get(self, sandbox_id):
+                  return self.sb if sandbox_id == self.sb.id else None
+              def release(self, sandbox_id):
+                  pass
+
+          hints = typing.get_type_hints(SandboxProvider.sync_agent_skills)
+          assert hints["projection"] is SkillProjectionPathsProtocol
+
+          provider = _SmokeProvider()
+          proj = SimpleNamespace(public=Path("/p"), custom=Path("/c"), legacy=Path("/l"), integrations=Path("/i"))
+          assert isinstance(proj, SkillProjectionPathsProtocol)
+          asyncio.run(provider.sync_agent_skills_async("smoke-1", thread_id="t1", user_id="u1", projection=proj))
+
+          view = SandboxProviderConfigView(provider_id="smoke", factory_path="smoke:Provider", options={"k": "v"}, config_fingerprint="fp")
+          assert hash(view) == hash(SandboxProviderConfigView(provider_id="smoke", factory_path="smoke:Provider", config_fingerprint="fp"))
+          with use_provider_config_view(view):
+              assert get_active_provider_config_view() is view
+          assert get_active_provider_config_view() is None
+          assert "deerflow" not in sys.modules
+          print(f"OK: isolated wheel smoke check passed for deerflow-sandbox-api=={SANDBOX_API_VERSION}")
+          PY
+
+      - name: Upload built distributions
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sandbox-api-dist
+          path: dist-sandbox-api/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: github.repository == 'bytedance/deer-flow' && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/sandbox-api-v')) || (github.event_name == 'workflow_dispatch' && inputs.publish == true && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/sandbox-api-v'))))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    environment: pypi-sandbox-api
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sandbox-api-dist
+          path: dist-sandbox-api
+
+      - name: Publish to PyPI via Trusted Publisher
+        uses: pypa/gh-action-pypi-publish@ed0c53931b1dc9bd32cbe73a98c7f6766f8a527e # v1.13.0
+        with:
+          packages-dir: dist-sandbox-api/

@@ -242,6 +242,7 @@ def _reset_sandbox_binding_state():
             sandbox_provider._default_sandbox_provider_binding = None
             sandbox_provider._active_sandbox_binding = None
             sandbox_provider._active_binding_token = None
+            sandbox_provider._cached_provider_config_view_pair = None
             sandbox_provider._lifecycle_generation += 1
             sandbox_provider._state_generation += 1
         if provider is not None:

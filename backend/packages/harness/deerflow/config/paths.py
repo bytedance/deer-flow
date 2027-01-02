@@ -11,9 +11,7 @@ from pathlib import Path, PureWindowsPath
 from deerflow.config.runtime_paths import runtime_home
 from deerflow.utils.host_paths import extended_length_path
 from deerflow.utils.thread_id import validate_thread_id
-
-# Virtual path prefix seen by agents inside the sandbox
-VIRTUAL_PATH_PREFIX = "/mnt/user-data"
+from deerflow_sandbox_api.constants import VIRTUAL_PATH_PREFIX as VIRTUAL_PATH_PREFIX
 
 _SAFE_USER_ID_RE = re.compile(r"^[A-Za-z0-9_\-]+$")
 _SAFE_INTEGRATION_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")

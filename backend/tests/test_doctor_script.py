@@ -278,7 +278,7 @@ def test_memory_backend_config_failure_is_reported_end_to_end(doctor_checkout: P
     repo_packages = REPO_ROOT / "backend" / "packages"
     separator = ";" if os.name == "nt" else ":"
     env = {name: value for name, value in os.environ.items() if not name.startswith("DEER_FLOW_") and name not in {"PYTHONHOME"}}
-    env["PYTHONPATH"] = separator.join([str(repo_packages / "harness"), str(repo_packages / "extension-api"), str(REPO_ROOT / "backend")])
+    env["PYTHONPATH"] = separator.join([str(repo_packages / "harness"), str(repo_packages / "sandbox-api"), str(repo_packages / "extension-api"), str(REPO_ROOT / "backend")])
     result = subprocess.run(
         [sys.executable, str(doctor_checkout / "scripts" / "doctor.py")],
         cwd=doctor_checkout,

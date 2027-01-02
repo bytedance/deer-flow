@@ -208,7 +208,9 @@ Before implementing a feature by editing core code, evaluate whether it can ship
 packaged extension instead (non-invasive contribution). The public extension contract
 (`backend/packages/extension-api/`) supports: middleware, task-lifecycle and
 model/context observers, Gateway services, FastAPI routers, and full-stack plugins
-(model tools + browser pages).
+(model tools + browser pages). New third-party sandbox providers should likewise build
+against the zero-dependency sandbox provider contract (`backend/packages/sandbox-api/`,
+`deerflow-sandbox-api`).
 
 - Use an extension when the capability is self-contained and expressible through those
   contribution points.

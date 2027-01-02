@@ -61,9 +61,10 @@ The backend is two layers with a **strict one-way dependency**:
   FastAPI Gateway and IM channel integrations.
 
 **Rule**: App imports `deerflow`, but `deerflow` never imports `app`. This boundary is
-enforced in CI by `backend/tests/test_harness_boundary.py`. A thin third package,
-`deerflow-extension-api` (`backend/packages/extension-api/`), defines the host-independent
-extension contract that plugins implement.
+enforced in CI by `backend/tests/test_harness_boundary.py`. Two thin, zero-dependency
+contract packages sit beside the harness: `deerflow-extension-api`
+(`backend/packages/extension-api/`) for extensions/plugins, and `deerflow-sandbox-api`
+(`backend/packages/sandbox-api/`) for external sandbox providers.
 
 There is also an **embedded Python client** (`deerflow.client.DeerFlowClient`) used by
 scheduled tasks and tests to drive the same run lifecycle programmatically.

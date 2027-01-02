@@ -1,4 +1,4 @@
-"""Compatibility shim: the warm-pool lifecycle mixin now lives in ``deerflow.sandbox.warm_pool``."""
+"""Compatibility shim: re-exports ``WarmPoolLifecycleMixin`` from ``deerflow.sandbox.warm_pool`` (backed by ``deerflow_sandbox_api.warm_pool``)."""
 
 from deerflow.sandbox.warm_pool import DEFAULT_IDLE_TIMEOUT as DEFAULT_IDLE_TIMEOUT
 from deerflow.sandbox.warm_pool import DEFAULT_REPLICAS as DEFAULT_REPLICAS

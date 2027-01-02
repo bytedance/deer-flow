@@ -71,7 +71,7 @@ def database(request, tmp_path):
 def _gateway(root, client, port, generation):
     env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR", "LANG") if key in os.environ}
     env.update(
-        PYTHONPATH=os.pathsep.join(str(ROOT / path) for path in ("backend/packages/harness", "backend/packages/extension-api", "backend", "backend/tests")),
+        PYTHONPATH=os.pathsep.join(str(ROOT / path) for path in ("backend/packages/harness", "backend/packages/sandbox-api", "backend/packages/extension-api", "backend", "backend/tests")),
         DEER_FLOW_HOME=str(root / "home"),
         DEER_FLOW_PROJECT_ROOT=str(ROOT),
         DEER_FLOW_CONFIG_PATH=str(root / "config.yaml"),

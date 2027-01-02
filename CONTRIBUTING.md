@@ -491,7 +491,7 @@ uv run --with coverage python -m coverage json --data-file="$report_dir/.coverag
 Compare `executed_lines` and `executed_branches` for each file in the reports.
 If the behavior crosses package boundaries, repeat the comparison on both
 revisions with a broader scope such as
-`--source=app,packages/harness/deerflow,packages/extension-api/deerflow_extension_api`.
+`--source=app,packages/harness/deerflow,packages/extension-api/deerflow_extension_api,packages/sandbox-api/deerflow_sandbox_api`.
 Run the full suites in step 3 without tracing so instrumentation does not
 affect timing assertions.
 

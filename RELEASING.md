@@ -147,6 +147,36 @@ the upstream `larksuite/cli` version, so they publish independently via
 Both features stay opt-in: the provisioner ignores them until
 `LARK_CLI_INIT_IMAGE` / `LARK_CLI_BROKER_IMAGE` point at a published tag.
 
+## Independent `deerflow-sandbox-api` releases
+
+`deerflow-sandbox-api` (`backend/packages/sandbox-api/`) is a standalone,
+zero-dependency workspace package with its own SemVer cadence. It is **not**
+coupled to DeerFlow's `v*` version sources (`scripts/bump_version.sh` and
+`scripts/verify_versions.sh` intentionally do not touch it), and it publishes
+independently via `.github/workflows/publish-sandbox-api.yml`:
+
+- **One-time setup:** Configure a PyPI Trusted Publisher for
+  `deerflow-sandbox-api` targeting `bytedance/deer-flow`, workflow
+  `publish-sandbox-api.yml`, and GitHub environment `pypi-sandbox-api`.
+- **Dry run:** Trigger `publish-sandbox-api.yml` via `workflow_dispatch` with
+  `publish: false` (default) to verify version consistency, run `uv lock --check`
+  and `tests/test_sandbox_api_contract.py`, build the sdist/wheel, and run the
+  isolated `--no-deps` smoke test without uploading to PyPI. Manual
+  `workflow_dispatch` with `publish: true` is restricted to `refs/heads/main`
+  and `refs/tags/sandbox-api-v*` refs.
+- **Release:** Bump `version` in `backend/packages/sandbox-api/pyproject.toml`,
+  `SANDBOX_API_VERSION` in
+  `backend/packages/sandbox-api/deerflow_sandbox_api/constants.py`, and (if
+  adopted by the harness) the exact `deerflow-sandbox-api==X.Y.Z` pin in
+  `backend/packages/harness/pyproject.toml` plus `backend/uv.lock`. Commit, then
+  push a matching `sandbox-api-vX.Y.Z` tag. The `build` job verifies that the
+  tag matches both `pyproject.toml` and `SANDBOX_API_VERSION` before the
+  `publish` job uploads to PyPI via OIDC.
+- **Publish-before-pin ordering:** Always publish `deerflow-sandbox-api` `X.Y.Z`
+  to PyPI **before** tagging a DeerFlow `v*` release whose `deerflow-harness`
+  exact-pins `deerflow-sandbox-api==X.Y.Z`, so PyPI/downstream installs of
+  `deerflow-harness` can resolve the pinned contract wheel.
+
 ## Version gate
 
 Both publishing workflows call `.github/workflows/verify-versions.yml` as their

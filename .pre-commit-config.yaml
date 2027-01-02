@@ -19,7 +19,7 @@ repos:
         entry: bash -c 'cd backend && uv lock --check'
         language: system
         pass_filenames: false
-        files: ^backend/(pyproject\.toml|uv\.lock|packages/harness/pyproject\.toml)$
+        files: ^backend/(pyproject\.toml|uv\.lock|packages/(harness|sandbox-api)/pyproject\.toml)$
 
   # Frontend: eslint + prettier (must run from frontend/ for node_modules resolution)
   - repo: local

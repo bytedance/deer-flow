@@ -25,6 +25,7 @@ REPO_ROOT = resolve_repo_root(Path(__file__))
 DEFAULT_SCAN_PATHS = (
     REPO_ROOT / "backend" / "app",
     REPO_ROOT / "backend" / "packages" / "harness" / "deerflow",
+    REPO_ROOT / "backend" / "packages" / "sandbox-api" / "deerflow_sandbox_api",
     REPO_ROOT / "backend" / "scripts",
 )
 IGNORED_DIR_NAMES = {
@@ -1036,6 +1037,8 @@ def _scan_root(path: str) -> str:
     parts = path.split("/")
     if parts[:4] == ["backend", "packages", "harness", "deerflow"]:
         return "backend/packages/harness/deerflow"
+    if parts[:4] == ["backend", "packages", "sandbox-api", "deerflow_sandbox_api"]:
+        return "backend/packages/sandbox-api/deerflow_sandbox_api"
     if len(parts) >= 2 and parts[0] == "backend":
         return "/".join(parts[:2])
     return parts[0] if parts else path

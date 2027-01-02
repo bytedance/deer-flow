@@ -28,6 +28,7 @@ REPO_ROOT = resolve_repo_root(Path(__file__))
 DEFAULT_SCAN_PATHS = (
     REPO_ROOT / "backend" / "app",
     REPO_ROOT / "backend" / "packages" / "harness" / "deerflow",
+    REPO_ROOT / "backend" / "packages" / "sandbox-api" / "deerflow_sandbox_api",
 )
 IGNORED_DIR_NAMES = {
     ".git",
@@ -991,9 +992,12 @@ def inspect_configured_components(
 
 
 def _inspect_config_file(config_path: Path) -> RuntimeInventory:
-    harness_path = REPO_ROOT / "backend" / "packages" / "harness"
-    if str(harness_path) not in sys.path:
-        sys.path.insert(0, str(harness_path))
+    for pkg_path in (
+        REPO_ROOT / "backend" / "packages" / "sandbox-api",
+        REPO_ROOT / "backend" / "packages" / "harness",
+    ):
+        if str(pkg_path) not in sys.path:
+            sys.path.insert(0, str(pkg_path))
     from deerflow.config.app_config import AppConfig
 
     config = AppConfig.from_file(str(config_path))
