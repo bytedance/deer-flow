@@ -6,6 +6,7 @@ from firecrawl import FirecrawlApp
 from langchain.tools import tool
 
 from deerflow.community.provider_credentials import resolve_api_key
+from deerflow.community.search_filters import domain_list, matches_domain_scope
 from deerflow.community.search_max_results import DEFAULT_MAX_RESULTS, coerce_max_results
 from deerflow.community.url_safety import safe_public_result_url, validate_delegated_backend_url, validate_public_http_url
 from deerflow.config import get_app_config
@@ -99,16 +100,18 @@ def web_search_tool(query: str) -> str:
         query: The query to search for.
     """
     try:
-        config = get_app_config().get_tool_config("web_search")
-        max_results = DEFAULT_MAX_RESULTS
-        if config is not None:
-            max_results = coerce_max_results(config.model_extra.get("max_results", max_results), provider="fastCRW", logger=logger)
+        cfg = _get_tool_config_extra("web_search")
+        include = domain_list(cfg, "include_domains")
+        exclude = domain_list(cfg, "exclude_domains")
+        max_results = coerce_max_results(cfg.get("max_results", DEFAULT_MAX_RESULTS), provider="fastCRW", logger=logger)
 
-        client = _get_fastcrw_client("web_search")
+        client = _get_fastcrw_client("web_search", cfg=cfg)
         result = client.search(query, limit=max_results)
 
         # result.web contains list of SearchResultWeb objects
         web_results = result.web or []
+        if include or exclude:
+            web_results = [item for item in web_results if matches_domain_scope(getattr(item, "url", None), include, exclude)]
         normalized_results = [
             {
                 "title": getattr(item, "title", "") or "",
