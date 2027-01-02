@@ -689,6 +689,52 @@ def test_archive_reader_enforces_max_files_only_on_non_directory_entries(tmp_pat
     assert [entry["path"] for entry in snapshot["files"]] == ["SKILL.md", "scripts/a.py"]
 
 
+def test_archive_reader_unwraps_the_skill_folder_like_the_installer(tmp_path):
+    """Exported .skill files wrap the package in ``<name>/``; review reads it from there."""
+    archive = tmp_path / "demo-skill.skill"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("demo-skill/SKILL.md", _valid_skill())
+        zf.writestr("demo-skill/scripts/run.py", "print('ok')\n")
+        zf.writestr("demo-skill/extra/SKILL.md", _valid_skill("extra"))
+        zf.writestr("__MACOSX/demo-skill/._SKILL.md", "")
+
+    snapshot = ArchivePackageReader(archive).read()
+    facts = analyze_skill_package(snapshot)
+    rules = {(finding["rule_id"], finding["path"]) for finding in facts["findings"]}
+
+    assert [entry["path"] for entry in snapshot["files"]] == ["SKILL.md", "extra/SKILL.md", "scripts/run.py"]
+    assert facts["subject"]["declared_name"] == "demo-skill"
+    assert ("structure.missing-skill-md", None) not in rules
+    assert ("structure.nested-skill-md", "extra/SKILL.md") in rules
+
+
+def test_archive_reader_skips_wrapper_siblings_before_the_file_limit(tmp_path):
+    archive = tmp_path / "demo-skill.skill"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr(".DS_Store", "")
+        zf.writestr("__MACOSX/demo-skill/._SKILL.md", "")
+        zf.writestr("demo-skill/SKILL.md", _valid_skill())
+        zf.writestr("demo-skill/notes.txt", "notes\n")
+
+    snapshot = ArchivePackageReader(archive, limits=PackageLimits(max_files=2)).read()
+
+    assert snapshot["truncated"] is False
+    assert snapshot["reader_errors"] == []
+    assert [entry["path"] for entry in snapshot["files"]] == ["SKILL.md", "notes.txt"]
+
+
+def test_archive_reader_normalizes_the_wrapper_like_its_members(tmp_path):
+    archive = tmp_path / "demo-skill.skill"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr(" demo-skill/SKILL.md", _valid_skill())
+        zf.writestr(" demo-skill/scripts/run.py", "print('ok')\n")
+
+    snapshot = ArchivePackageReader(archive).read()
+
+    assert [entry["path"] for entry in snapshot["files"]] == ["SKILL.md", "scripts/run.py"]
+    assert analyze_skill_package(snapshot)["subject"]["declared_name"] == "demo-skill"
+
+
 def test_local_directory_reader_stops_immediately_when_symlinks_exceed_max_files(tmp_path):
     targets = tmp_path / "targets"
     target_dir = targets / "dir"
