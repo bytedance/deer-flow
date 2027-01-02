@@ -120,13 +120,12 @@ from deerflow_extension_api import ContentKind, provenance_kwargs
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
-from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import AnyMessage, HumanMessage, ToolMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
-from langchain_openai.chat_models.base import BaseChatOpenAI
 
 from deerflow.agents.middlewares.input_sanitization_middleware import neutralize_untrusted_tags
 from deerflow.agents.middlewares.tool_call_args import without_response_chain_id
+from deerflow.models.provider_types import is_base_chat_openai, is_chat_anthropic
 from deerflow.tools.resource_placeholder import model_visible_location, resource_placeholder_text
 
 logger = logging.getLogger(__name__)
@@ -175,7 +174,7 @@ def _accepts_http_file_urls(model: Any) -> bool:
         return False
     if getattr(model, "use_responses_api", False):
         return True
-    return isinstance(model, ChatAnthropic)
+    return is_chat_anthropic(model)
 
 
 def _accepts_plaintext_document(model: Any) -> bool:
@@ -185,7 +184,7 @@ def _accepts_plaintext_document(model: Any) -> bool:
     ``document`` block; OpenAI (Chat Completions and Responses) and Gemini
     reject ``text-plain`` during request serialization.
     """
-    return isinstance(model, ChatAnthropic)
+    return is_chat_anthropic(model)
 
 
 def _sanitize_block(block: Any, model: Any, supports_vision: bool | None) -> Any:
@@ -326,7 +325,7 @@ def _sends_text_only_tool_results(request: ModelRequest) -> bool:
     tool or setting that it adds is not part of the check.
     """
     model = request.model
-    if not isinstance(model, BaseChatOpenAI):
+    if not is_base_chat_openai(model):
         return False
     params = {**model._default_params, **request.model_settings}
     # Structured output also calls bind_tools, replacing defaults even with

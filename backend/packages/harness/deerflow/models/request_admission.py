@@ -24,10 +24,10 @@ from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.outputs import ChatResult
 from langchain_core.rate_limiters import BaseRateLimiter
 from langchain_core.tools import BaseTool
-from langchain_openai.chat_models.base import BaseChatOpenAI
 from pydantic import BaseModel
 
 from deerflow.config.model_config import RequestAdmissionConfig
+from deerflow.models.provider_types import is_base_chat_openai, is_chat_anthropic
 
 
 class AdmissionError(RuntimeError):
@@ -174,11 +174,9 @@ def _schema_defaults(model: BaseChatModel) -> dict[str, Any]:
     defaults = getattr(model, "model_kwargs", None)
     if not defaults or not any(key in defaults for key in _SCHEMA_KEYS):
         return {}
-    if isinstance(model, BaseChatOpenAI):
+    if is_base_chat_openai(model):
         return defaults
-    from langchain_anthropic import ChatAnthropic
-
-    return defaults if isinstance(model, ChatAnthropic) else {}
+    return defaults if is_chat_anthropic(model) else {}
 
 
 class _DeferredFunctions:
@@ -363,7 +361,7 @@ def _for_request(model: BaseChatModel, messages: list[BaseMessage], kwargs: dict
         request._admission_owner = model
     if provider_defaults:
         request.model_kwargs = {**model.model_kwargs, **provider_defaults}
-        if isinstance(model, BaseChatOpenAI):
+        if is_base_chat_openai(model):
             # MindIE selects streaming from explicit tools alone. Let OpenAI
             # adapters merge defaults themselves on the request copy.
             return request, messages

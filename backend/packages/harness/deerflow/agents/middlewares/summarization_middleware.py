@@ -39,12 +39,8 @@ from deerflow.config.task_continuity_config import TaskContinuityConfig
 from deerflow.extensions.notify import notify_context_compacted
 from deerflow.models import create_chat_model
 from deerflow.models.factory import configured_output_cap
-from deerflow.models.patched_deepseek import PatchedChatDeepSeek
-from deerflow.models.patched_mimo import PatchedChatMiMo
-from deerflow.models.patched_minimax import PatchedChatMiniMax
-from deerflow.models.patched_stepfun import PatchedChatStepFun
+from deerflow.models.provider_types import is_loaded_instance
 from deerflow.models.reasoning import resolve_reasoning_contract
-from deerflow.models.vllm_provider import VllmChatModel, count_tokens_with_replayed_reasoning
 from deerflow.runtime.events.catalog import MIDDLEWARE_SUMMARIZE_TAG
 from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL
@@ -215,6 +211,14 @@ def _resolve_agent_name(runtime: Runtime) -> str | None:
     return agent_name
 
 
+_REASONING_CONTENT_ADAPTERS = (
+    "deerflow.models.patched_deepseek:PatchedChatDeepSeek",
+    "deerflow.models.patched_mimo:PatchedChatMiMo",
+    "deerflow.models.patched_minimax:PatchedChatMiniMax",
+    "deerflow.models.patched_stepfun:PatchedChatStepFun",
+)
+
+
 def _reasoning_counter(model: Any) -> tuple[str, Callable[..., int]] | None:
     """Select the run model's replay counter and its release identity together."""
     bound_kwargs: dict[str, Any] = {}
@@ -225,17 +229,23 @@ def _reasoning_counter(model: Any) -> tuple[str, Callable[..., int]] | None:
         bound_kwargs = {**model.kwargs, **bound_kwargs}
         model = model.bound
 
-    if isinstance(model, VllmChatModel):
+    # An instance of a provider adapter implies its module is already imported,
+    # so the adapters (and their openai/langchain-openai imports) stay unloaded
+    # unless a model configuration actually selected one.
+    is_vllm = is_loaded_instance(model, "deerflow.models.vllm_provider:VllmChatModel")
+    if not is_vllm and not is_loaded_instance(model, *_REASONING_CONTENT_ADAPTERS):
+        return None
+    from deerflow.models.vllm_provider import count_tokens_with_replayed_reasoning
+
+    if is_vllm:
         if not model.replays_reasoning(**bound_kwargs):
             return None
         return "vllm_reasoning_v2", count_tokens_with_replayed_reasoning
-    if not isinstance(model, (PatchedChatDeepSeek, PatchedChatMiMo, PatchedChatMiniMax, PatchedChatStepFun)):
-        return None
     if model._use_responses_api({**model._default_params, **bound_kwargs}):
         return None
 
     # These adapters send only reasoning_content, even if a vLLM reasoning alias is present.
-    skip_fallback = isinstance(model, PatchedChatDeepSeek)
+    skip_fallback = is_loaded_instance(model, "deerflow.models.patched_deepseek:PatchedChatDeepSeek")
 
     def pick_reasoning(fields: Mapping[str, Any]) -> Any:
         if skip_fallback and fields.get("deerflow_error_fallback"):
