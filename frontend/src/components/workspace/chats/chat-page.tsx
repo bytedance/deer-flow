@@ -93,6 +93,7 @@ import { useThreadScheduledTaskEvents } from "@/core/scheduled-tasks/events";
 import { useScheduleToolResultRefresh } from "@/core/scheduled-tasks/hooks";
 import { useLocalSettings, useThreadSettings } from "@/core/settings";
 import { resolveThreadContext, selectThreadModel } from "@/core/settings/store";
+import type { AgentClientContext } from "@/core/threads";
 import { createThread } from "@/core/threads/api";
 import {
   useBranchThread,
@@ -153,6 +154,8 @@ export default function ChatPage() {
       (!workerNotFound && (workerTask === undefined || !!workerTaskError)));
   const isManagedWorkerThread =
     workerTask !== undefined || workerLookupUnresolved;
+  const allowFileUploads =
+    !isManagedWorkerThread && hasPermission(user, PERMISSIONS.THREADS_WRITE);
   const { data: workerTasks } = useThreadCoordinationTasks(
     workerDataEnabled && !isManagedWorkerThread ? threadId : undefined,
   );
@@ -201,6 +204,19 @@ export default function ChatPage() {
       queryClient.invalidateQueries({ queryKey: COORDINATION_TASKS_QUERY_KEY }),
   });
   const [settings, setSettings] = useThreadSettings(threadId);
+  const runContext = useMemo(() => {
+    const client = settings.context.client as AgentClientContext | undefined;
+    return {
+      ...settings.context,
+      client: {
+        ...client,
+        capabilities: {
+          ...client?.capabilities,
+          clarification_uploads: allowFileUploads,
+        },
+      },
+    };
+  }, [settings.context, allowFileUploads]);
   const modelControl = useModelControl(
     `${user?.id ?? "anonymous"}:${threadId}`,
     locale,
@@ -315,7 +331,7 @@ export default function ChatPage() {
     ...(workerTask?.assignment?.assistant_id
       ? { assistantId: workerTask.assignment.assistant_id }
       : {}),
-    context: settings.context,
+    context: runContext,
     isMock,
     // onSend only animates the UI; do NOT flip `isNewThread` here — the
     // LangGraph SDK eagerly fetches /history the moment it receives a
@@ -1040,6 +1056,7 @@ export default function ChatPage() {
                     isManagedWorkerThread ? undefined : handleEditAndRegenerate
                   }
                   activeHumanInputRequestId={activeRequestId}
+                  allowFileUploads={allowFileUploads}
                   onSubmitHumanInput={
                     !canCreateRuns ||
                     (isManagedWorkerThread && !activeRequestId) ||

@@ -229,9 +229,16 @@ def _is_visible_message(message: Any) -> bool:
     return _message_type(message) in {"human", "ai"}
 
 
+def _visible_message_text(message: Any) -> str:
+    if _message_type(message) != "ai":
+        return message_to_text(message).strip()
+    text = llm_text.extract_response_text(_message_field(message, "content"))
+    return llm_text.strip_think_blocks(text, preserve_markdown_code=True)
+
+
 def has_visible_assistant_evidence(messages: list[Any]) -> bool:
     """Return true when the evaluator can inspect at least one visible AI reply."""
-    return any(_is_visible_message(message) and _message_type(message) == "ai" and bool(message_to_text(message).strip()) for message in messages)
+    return _latest_visible_assistant_reply(messages) is not None
 
 
 def visible_conversation_signature(messages: list[Any]) -> str:
@@ -410,7 +417,7 @@ def format_visible_conversation(messages: list[Any], *, redact: bool = False) ->
                 lines.append(GOAL_CARD_ANSWER_PREFIX + _truncate(" ".join(answer["value"].split()), MAX_GOAL_REQUEST_CHARS))
             continue
         if message_type in {"human", "ai"}:
-            text = message_to_text(message).strip()
+            text = _visible_message_text(message)
             if text:
                 lines.append(f"{'User' if message_type == 'human' else 'Assistant'}: {text}")
             if message_type == "ai":
@@ -697,7 +704,7 @@ def _latest_visible_assistant_reply(messages: list[Any]) -> tuple[Any, str] | No
     for message in reversed(messages):
         if not _is_visible_message(message) or _message_type(message) != "ai":
             continue
-        text = message_to_text(message).strip()
+        text = _visible_message_text(message)
         if text:
             return message, text
     return None

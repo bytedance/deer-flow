@@ -8,6 +8,7 @@ import {
   createDefaultNavLayout,
   encodeNavLayoutCookie,
   parseNavLayout,
+  parseNavLayoutCookie,
   type NavLayout,
 } from "./nav-layout";
 
@@ -180,20 +181,67 @@ export function getLocalSettings(): LocalSettings {
   return DEFAULT_LOCAL_SETTINGS;
 }
 
+/**
+ * Writes the device-local blob without mirroring the layout cookie. A signed-in
+ * session persists device-local fields through this path: the account's layout
+ * lives in the account cache, and the cookie must keep showing it rather than
+ * the legacy layout stored under the shared key.
+ */
+export function saveLocalSettingsBlob(settings: LocalSettings): boolean {
+  if (!isBrowser()) {
+    return false;
+  }
+  return safeLocalStorage.setItem(LOCAL_SETTINGS_KEY, JSON.stringify(settings));
+}
+
 export function saveLocalSettings(settings: LocalSettings) {
   if (!isBrowser()) {
     return;
   }
-  safeLocalStorage.setItem(LOCAL_SETTINGS_KEY, JSON.stringify(settings));
+  saveLocalSettingsBlob(settings);
   saveNavLayoutCookie(settings.navLayout);
 }
 
-let lastNavLayoutCookie: string | undefined;
+/** The layout currently mirrored in the cookie, if there is a readable one. */
+export function getNavLayoutCookie(): NavLayout | undefined {
+  if (!isBrowser() || typeof document === "undefined") {
+    return undefined;
+  }
+  const entry = document.cookie
+    .split("; ")
+    .find((cookie) => cookie.startsWith(`${NAV_LAYOUT_COOKIE}=`));
+  return parseNavLayoutCookie(entry?.slice(NAV_LAYOUT_COOKIE.length + 1));
+}
+
+/** True when a non-empty layout cookie exists, readable or not. */
+export function hasNavLayoutCookie(): boolean {
+  if (!isBrowser() || typeof document === "undefined") {
+    return false;
+  }
+  return document.cookie
+    .split("; ")
+    .some(
+      (cookie) =>
+        cookie.startsWith(`${NAV_LAYOUT_COOKIE}=`) &&
+        cookie.length > NAV_LAYOUT_COOKIE.length + 1,
+    );
+}
+
+/**
+ * True while a non-empty layout cookie exists but this client cannot read it
+ * (a future-version mirror, for example). Explicit user edits and readable
+ * account layouts replace it; routine saves leave it for the newer client.
+ */
+export function hasProtectedNavLayoutCookie(): boolean {
+  return hasNavLayoutCookie() && !getNavLayoutCookie();
+}
 
 /**
  * Mirrors the layout into the cookie the workspace layout reads on the server.
- * The write is skipped while the value is unchanged so unrelated settings
- * saves (model, token usage) do not touch the cookie jar.
+ * The write is skipped while the cookie already holds this value so unrelated
+ * settings saves (model, token usage) do not touch the cookie jar. The current
+ * cookie is checked instead of a module-level cache so a cookie cleared
+ * externally is restored.
  */
 export function saveNavLayoutCookie(layout: NavLayout) {
   // Node tests stub `window` without a document, and the server never calls
@@ -202,9 +250,11 @@ export function saveNavLayoutCookie(layout: NavLayout) {
     return;
   }
   const value = encodeNavLayoutCookie(layout);
-  if (value === lastNavLayoutCookie) {
+  const entry = document.cookie
+    .split("; ")
+    .find((cookie) => cookie.startsWith(`${NAV_LAYOUT_COOKIE}=`));
+  if (entry === `${NAV_LAYOUT_COOKIE}=${value}`) {
     return;
   }
-  lastNavLayoutCookie = value;
   document.cookie = `${NAV_LAYOUT_COOKIE}=${value}; path=/; max-age=31536000; samesite=lax`;
 }
