@@ -27,6 +27,7 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -43,6 +44,7 @@ from .paths import (
     agent_usage_path,
     agent_watermark_path,
     fact_file_path,
+    is_valid_fact_id,
     memory_file_path,
     safe_user_id,
     validate_agent_name,
@@ -652,6 +654,20 @@ class MemoryStorage(abc.ABC):
         """Release optional storage resources."""
 
 
+@dataclass(frozen=True)
+class _PreparedChanges:
+    current_memory: dict[str, Any] | None
+    current_revision: int
+    base: dict[str, Any]
+    user_section: dict[str, Any]
+    history_section: dict[str, Any]
+    prepared: dict[str, tuple[dict[str, Any], dict[str, Any] | None, Path]]
+    removals: dict[str, tuple[dict[str, Any], Path]]
+    summaries_changed: bool
+    has_invalid_deletes: bool
+    needs_manifest_cleanup: bool
+
+
 class FileMemoryStorage(MemoryStorage):
     def __init__(self, config: DeerMemConfig, retrieval: RetrievalPort | None = None):
         self._config = config
@@ -763,7 +779,7 @@ class FileMemoryStorage(MemoryStorage):
             # Coordinate with deletion under the same lock. If a search raced
             # with an explicit delete, never recreate usage metadata for a fact
             # whose canonical file is already gone.
-            existing_ids = [fact_id for fact_id in unique_ids if fact_file_path(path, fact_id, agent_name=agent_name).exists()]
+            existing_ids = [fact_id for fact_id in unique_ids if is_valid_fact_id(fact_id) and fact_file_path(path, fact_id, agent_name=agent_name).exists()]
             if not existing_ids:
                 return
             raw = self._read_json_sidecar(sidecar_path, expected_type=dict)
@@ -1197,6 +1213,78 @@ class FileMemoryStorage(MemoryStorage):
         memory_file = self._load_memory_file(path)
         return memory_file is not None and ("facts" in memory_file or memory_file.get("version") != DOCUMENT_VERSION)
 
+    def _has_previous_default_bucket_locked(self, path: Path) -> bool:
+        legacy_agent_dir = path.parent / "agents" / "lead-agent"
+        return legacy_agent_dir.exists() and not (legacy_agent_dir / "config.yaml").is_file()
+
+    def _has_pending_migrations_locked(
+        self,
+        path: Path,
+        agent_name: str | None,
+        *,
+        user_id: str | None,
+    ) -> bool:
+        if self._global_json_needs_migration(path):
+            return True
+        if agent_name is not None and self._legacy_agent_memory_path(path, agent_name).exists():
+            return True
+        if agent_name == DEFAULT_AGENT_BUCKET and self._has_previous_default_bucket_locked(path):
+            return True
+        return False
+
+    def _pending_legacy_facts_locked(
+        self,
+        path: Path,
+        agent_name: str | None,
+        *,
+        user_id: str | None,
+        global_memory: dict[str, Any] | None,
+    ) -> dict[str, dict[str, Any]]:
+        """Collect unmigrated inline facts in memory without writing to disk."""
+        if agent_name is None:
+            return {}
+        pending: dict[str, dict[str, Any]] = {}
+        if agent_name == DEFAULT_AGENT_BUCKET and global_memory is not None and ("facts" in global_memory or global_memory.get("version") != DOCUMENT_VERSION):
+            source_document = self._document_from_memory_file(
+                global_memory,
+                path,
+                DEFAULT_AGENT_BUCKET,
+                user_id=user_id,
+                allow_legacy_facts=True,
+            )
+            scope = _scope_dict(user_id, DEFAULT_AGENT_BUCKET)
+            for raw_fact in source_document.get("facts", []):
+                if not isinstance(raw_fact, dict):
+                    raise MemoryStorageCorruption(f"Legacy fact in {path} is not an object")
+                candidate = _normalize_fact(raw_fact, scope=scope)
+                pending.setdefault(candidate["id"], candidate)
+
+        legacy_path = self._legacy_agent_memory_path(path, agent_name)
+        if legacy_path.exists():
+            legacy_memory = self._load_memory_file(legacy_path)
+            if legacy_memory is not None:
+                source_document = self._document_from_memory_file(
+                    legacy_memory,
+                    legacy_path,
+                    agent_name,
+                    user_id=user_id,
+                    allow_legacy_facts=True,
+                )
+                scope = _scope_dict(user_id, agent_name)
+                for raw_fact in source_document.get("facts", []):
+                    if not isinstance(raw_fact, dict):
+                        raise MemoryStorageCorruption(f"Legacy fact in {legacy_path} is not an object")
+                    candidate = _normalize_fact(raw_fact, scope=scope)
+                    pending.setdefault(candidate["id"], candidate)
+
+        if agent_name == DEFAULT_AGENT_BUCKET and self._has_previous_default_bucket_locked(path):
+            scope = _scope_dict(user_id, DEFAULT_AGENT_BUCKET)
+            for legacy_fact in self._load_agent_facts(path, "lead-agent", user_id=user_id):
+                candidate = _normalize_fact(legacy_fact, scope=scope)
+                pending.setdefault(candidate["id"], candidate)
+
+        return pending
+
     def _migrate_previous_default_bucket_locked(
         self,
         path: Path,
@@ -1369,10 +1457,11 @@ class FileMemoryStorage(MemoryStorage):
             shutil.rmtree(recovery_dir)
         journal_path.unlink(missing_ok=True)
 
-    def _commit_changes_locked(
+    def _prepare_changes_locked(
         self,
         path: Path,
         *,
+        current_memory: dict[str, Any] | None,
         user_id: str | None,
         agent_name: str | None,
         upserts: list[dict[str, Any]],
@@ -1381,14 +1470,9 @@ class FileMemoryStorage(MemoryStorage):
         expected_revision: int | None,
         delete_revisions: dict[str, int] | None = None,
         upsert_revisions: dict[str, int | None] | None = None,
-    ) -> tuple[dict[str, Any], list[RetrievalNotification]]:
-        """Commit only the addressed fact files plus the shared summary JSON.
-
-        Callers hold both locks and have already run journal recovery.  This is
-        deliberately not implemented as load-all/replace-all: unchanged fact
-        files are neither opened for backup nor rewritten nor re-indexed.
-        """
-        current_memory = self._load_memory_file(path)
+        pending_legacy_facts: dict[str, dict[str, Any]] | None = None,
+    ) -> _PreparedChanges:
+        """Validate and plan one change set without mutating the filesystem."""
         current_revision = int((current_memory or {}).get("revision") or 0)
         if expected_revision is not None and expected_revision != current_revision:
             raise MemoryManifestRevisionConflict(f"Expected user-memory revision {expected_revision}, found {current_revision}")
@@ -1415,6 +1499,8 @@ class FileMemoryStorage(MemoryStorage):
             if agent_name is None:  # guarded above
                 raise ValueError("agent_name is required for fact repository changes")
             existing, fact_path = self._read_fact(path, fact_id, user_id=user_id, agent_name=agent_name)
+            if existing is None and pending_legacy_facts is not None and fact_id in pending_legacy_facts:
+                existing = copy.deepcopy(pending_legacy_facts[fact_id])
             if upsert_revisions is not None and fact_id in upsert_revisions:
                 expected_fact_revision = upsert_revisions[fact_id]
                 if expected_fact_revision is None and existing is not None:
@@ -1430,13 +1516,19 @@ class FileMemoryStorage(MemoryStorage):
         delete_ids = [str(fact_id) for fact_id in deletes]
         if len(delete_ids) != len(set(delete_ids)):
             raise ValueError("Duplicate fact ids are not allowed in deletes")
+        has_invalid_deletes = False
         removals: dict[str, tuple[dict[str, Any], Path]] = {}
         for fact_id in delete_ids:
             if fact_id in prepared:
                 raise ValueError(f"Fact {fact_id!r} cannot be upserted and deleted together")
             if agent_name is None:  # guarded above
                 raise ValueError("agent_name is required for fact repository changes")
+            if not is_valid_fact_id(fact_id):
+                has_invalid_deletes = True
+                continue
             existing, fact_path = self._read_fact(path, fact_id, user_id=user_id, agent_name=agent_name)
+            if existing is None and pending_legacy_facts is not None and fact_id in pending_legacy_facts:
+                existing = copy.deepcopy(pending_legacy_facts[fact_id])
             if existing is None:
                 continue
             if delete_revisions and fact_id in delete_revisions and delete_revisions[fact_id] != existing.get("revision"):
@@ -1459,7 +1551,61 @@ class FileMemoryStorage(MemoryStorage):
                 history_section.update(copy.deepcopy(summaries["history"]))
         summaries_changed = user_section != base.get("user", {}) or history_section != base.get("history", {})
         needs_manifest_cleanup = current_memory is None or current_memory.get("version") != DOCUMENT_VERSION or "facts" in current_memory
-        if not prepared and not removals and not summaries_changed and not needs_manifest_cleanup:
+        return _PreparedChanges(
+            current_memory=current_memory,
+            current_revision=current_revision,
+            base=base,
+            user_section=user_section,
+            history_section=history_section,
+            prepared=prepared,
+            removals=removals,
+            summaries_changed=summaries_changed,
+            has_invalid_deletes=has_invalid_deletes,
+            needs_manifest_cleanup=needs_manifest_cleanup,
+        )
+
+    def _commit_changes_locked(
+        self,
+        path: Path,
+        *,
+        user_id: str | None,
+        agent_name: str | None,
+        upserts: list[dict[str, Any]],
+        deletes: list[str],
+        summaries: dict[str, Any] | None,
+        expected_revision: int | None,
+        delete_revisions: dict[str, int] | None = None,
+        upsert_revisions: dict[str, int | None] | None = None,
+    ) -> tuple[dict[str, Any], list[RetrievalNotification]]:
+        """Commit only the addressed fact files plus the shared summary JSON.
+
+        Callers hold both locks and have already run journal recovery.  This is
+        deliberately not implemented as load-all/replace-all: unchanged fact
+        files are neither opened for backup nor rewritten nor re-indexed.
+        """
+        current_memory = self._load_memory_file(path)
+        plan = self._prepare_changes_locked(
+            path,
+            current_memory=current_memory,
+            user_id=user_id,
+            agent_name=agent_name,
+            upserts=upserts,
+            deletes=deletes,
+            summaries=summaries,
+            expected_revision=expected_revision,
+            delete_revisions=delete_revisions,
+            upsert_revisions=upsert_revisions,
+        )
+        current_revision = plan.current_revision
+        base = plan.base
+        user_section = plan.user_section
+        history_section = plan.history_section
+        prepared = plan.prepared
+        removals = plan.removals
+        summaries_changed = plan.summaries_changed
+        has_invalid_deletes = plan.has_invalid_deletes
+        needs_manifest_cleanup = plan.needs_manifest_cleanup
+        if not prepared and not removals and not summaries_changed and (has_invalid_deletes or not needs_manifest_cleanup):
             memory_file = current_memory or {
                 "version": DOCUMENT_VERSION,
                 "revision": 0,
@@ -1899,6 +2045,8 @@ class FileMemoryStorage(MemoryStorage):
         if agent_name is None:
             raise ValueError("agent_name is required to get a fact")
         path = self._get_memory_file_path(agent_name, user_id=user_id)
+        if not is_valid_fact_id(fact_id):
+            return None
         key = self._cache_key(agent_name, user_id=user_id)
         with self._scope_lock(key), _process_file_lock(path.parent / ".memory.lock", float(getattr(self._config, "file_lock_timeout_seconds", 10))):
             # Migrating an agent rewrites the shared manifest, so migrate its global facts first.
@@ -1973,6 +2121,7 @@ class FileMemoryStorage(MemoryStorage):
         key = self._cache_key(agent_name, user_id=user_id)
         expected = expected_manifest_revision
         notifications: list[RetrievalNotification] = []
+        migration_notifications_by_agent: list[ScopedRetrievalNotifications] = []
         memory_file: dict[str, Any] | None = None
         committed: tuple[int, tuple[Any, ...]] | None = None
         safe_delete_rebase = not deletes or (isinstance(delete_revisions, dict) and all(str(fact_id) in delete_revisions for fact_id in deletes))
@@ -1981,22 +2130,71 @@ class FileMemoryStorage(MemoryStorage):
             try:
                 with self._scope_lock(key), _process_file_lock(path.parent / ".memory.lock", float(getattr(self._config, "file_lock_timeout_seconds", 10))):
                     self._recover_if_needed(path)
-                    pre_revision = int((self._load_memory_file(path) or {}).get("revision") or 0)
-                    memory_file, notifications = self._commit_changes_locked(
-                        path,
-                        user_id=user_id,
-                        agent_name=agent_name,
-                        upserts=upserts,
-                        deletes=[str(fact_id) for fact_id in deletes],
-                        summaries=copy.deepcopy(summaries),
-                        expected_revision=expected,
-                        delete_revisions=copy.deepcopy(delete_revisions),
-                        upsert_revisions=normalized_upsert_revisions,
-                    )
-                    # A no-op commit (unchanged values, empty change set) hands back
-                    # the unchanged manifest; only a real replacement may advance
-                    # the recorded index signatures.
-                    committed = (pre_revision, self._scope_signature(path, agent_name)) if int(memory_file.get("revision") or 0) != pre_revision else None
+                    current_memory = self._load_memory_file(path)
+                    pre_revision = int((current_memory or {}).get("revision") or 0)
+                    pending_migrations = self._has_pending_migrations_locked(path, agent_name, user_id=user_id)
+                    if pending_migrations:
+                        pending_legacy_facts = self._pending_legacy_facts_locked(
+                            path,
+                            agent_name,
+                            user_id=user_id,
+                            global_memory=current_memory,
+                        )
+                        plan = self._prepare_changes_locked(
+                            path,
+                            current_memory=current_memory,
+                            user_id=user_id,
+                            agent_name=agent_name,
+                            upserts=upserts,
+                            deletes=[str(fact_id) for fact_id in deletes],
+                            summaries=copy.deepcopy(summaries),
+                            expected_revision=expected,
+                            delete_revisions=copy.deepcopy(delete_revisions),
+                            upsert_revisions=normalized_upsert_revisions,
+                            pending_legacy_facts=pending_legacy_facts,
+                        )
+                        if not plan.prepared and not plan.removals and not plan.summaries_changed:
+                            memory_file = current_memory or {
+                                "version": DOCUMENT_VERSION,
+                                "revision": 0,
+                                "lastUpdated": plan.base.get("lastUpdated", utc_now_iso_z()),
+                                "user": plan.user_section,
+                                "history": plan.history_section,
+                            }
+                        else:
+                            migration_notifications_by_agent = self._run_read_migrations_locked(
+                                path,
+                                agent_name,
+                                user_id=user_id,
+                            )
+                            post_migration_revision = int((self._load_memory_file(path) or {}).get("revision") or 0)
+                            memory_file, notifications = self._commit_changes_locked(
+                                path,
+                                user_id=user_id,
+                                agent_name=agent_name,
+                                upserts=upserts,
+                                deletes=[str(fact_id) for fact_id in deletes],
+                                summaries=copy.deepcopy(summaries),
+                                expected_revision=post_migration_revision,
+                                delete_revisions=copy.deepcopy(delete_revisions),
+                                upsert_revisions=normalized_upsert_revisions,
+                            )
+                    else:
+                        memory_file, notifications = self._commit_changes_locked(
+                            path,
+                            user_id=user_id,
+                            agent_name=agent_name,
+                            upserts=upserts,
+                            deletes=[str(fact_id) for fact_id in deletes],
+                            summaries=copy.deepcopy(summaries),
+                            expected_revision=expected,
+                            delete_revisions=copy.deepcopy(delete_revisions),
+                            upsert_revisions=normalized_upsert_revisions,
+                        )
+                        # A no-op commit (unchanged values, empty change set) hands back
+                        # the unchanged manifest; only a real replacement may advance
+                        # the recorded index signatures.
+                        committed = (pre_revision, self._scope_signature(path, agent_name)) if int(memory_file.get("revision") or 0) != pre_revision else None
                 break
             except MemoryManifestRevisionConflict as exc:
                 can_rebase = allow_manifest_rebase and has_fact_changes and summaries is None and safe_delete_rebase and safe_upsert_rebase and attempt < 2
@@ -2005,6 +2203,8 @@ class FileMemoryStorage(MemoryStorage):
                 current = self._load_memory_file(path)
                 expected = int((current or {}).get("revision") or 0)
                 logger.info("Rebasing disjoint memory fact change after revision conflict: %s", exc)
+        for migrated_agent, migrated_notifications in migration_notifications_by_agent:
+            self._dispatch_retrieval_notifications(migrated_notifications, user_id=user_id, agent_name=migrated_agent)
         self._dispatch_retrieval_notifications(notifications, user_id=user_id, agent_name=agent_name, committed=committed)
         if memory_file is None:  # defensive: the bounded loop either commits or raises
             raise MemoryStorageError("Memory repository change did not produce a result")

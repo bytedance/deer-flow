@@ -14,6 +14,8 @@ from deerflow.agents.memory.backends.deermem.deermem.core.markdown_storage impor
 from deerflow.agents.memory.backends.deermem.deermem.core.paths import validate_agent_name
 from deerflow.agents.memory.backends.deermem.deermem.core.storage import (
     FileMemoryStorage,
+    MemoryFactRevisionConflict,
+    MemoryManifestRevisionConflict,
     MemoryStorage,
     MemoryStorageCorruption,
     create_empty_memory,
@@ -590,3 +592,348 @@ class TestFactMarkdownBom:
         assert fact["title"] == "Shared decision"
         assert fact["content"] == memory["facts"][0]["content"]
         assert fact["scope"] == {"userId": "alice", "agentName": "agent-a"}
+
+
+@pytest.mark.parametrize("bad_id", ["fact.1", "../secret", "a/b", "fact with space"])
+def test_file_memory_storage_treats_invalid_fact_ids_as_missing_on_lookup_and_delete(tmp_path, bad_id: str):
+    storage = _storage_at(tmp_path / "memory.json")
+    try:
+        assert storage.get_fact(bad_id, agent_name="agent-a", user_id="alice") is None
+        deleted = storage.delete_fact(bad_id, agent_name="agent-a", user_id="alice")
+        assert deleted["deletedFactIds"] == []
+        assert not (tmp_path / "memory.json").exists()
+
+        with pytest.raises(ValueError, match="Fact id may contain only"):
+            storage.apply_changes(
+                {"upserts": [{"id": bad_id, "content": "cannot write invalid filename"}]},
+                agent_name="agent-a",
+                user_id="alice",
+            )
+    finally:
+        storage.close()
+
+
+@pytest.mark.parametrize("storage_class", [FileMemoryStorage, MarkdownMemoryStorage])
+@pytest.mark.parametrize("agent_name", ["__default__", "agent-a"])
+def test_invalid_only_delete_preserves_unmigrated_v1_memory(tmp_path: Path, storage_class, agent_name: str):
+    storage = storage_class(DeerMemConfig(storage_path=str(tmp_path)))
+    memory_path = tmp_path / "users" / "alice" / "memory.json"
+    memory_path.parent.mkdir(parents=True, exist_ok=True)
+    v1_payload = create_empty_memory()
+    v1_payload["facts"] = [
+        {
+            "id": "fact_keep",
+            "title": "Keep me",
+            "content": "Existing v1 fact must survive invalid-only delete",
+            "category": "context",
+            "confidence": 0.9,
+            "createdAt": "2026-10-19T00:00:00Z",
+            "source": "manual",
+        }
+    ]
+    original_bytes = json.dumps(v1_payload, ensure_ascii=False, indent=2).encode("utf-8")
+    memory_path.write_bytes(original_bytes)
+
+    try:
+        deleted = storage.delete_fact("bad.id", agent_name=agent_name, user_id="alice")
+        assert deleted["deletedFactIds"] == []
+        assert deleted["upsertedFacts"] == []
+        assert deleted["revision"] == 0
+        assert memory_path.read_bytes() == original_bytes
+        assert not memory_path.with_name("memory.json.v1.bak").exists()
+
+        loaded = storage.load("__default__", user_id="alice")
+        assert loaded["version"] == "2.0"
+        assert [fact["id"] for fact in loaded["facts"]] == ["fact_keep"]
+        assert loaded["facts"][0]["content"] == "Existing v1 fact must survive invalid-only delete"
+        assert memory_path.with_name("memory.json.v1.bak").read_bytes() == original_bytes
+    finally:
+        storage.close()
+
+
+def test_mixed_valid_and_invalid_deletes_still_removes_existing_fact(tmp_path: Path):
+    storage = _storage_at(tmp_path / "memory.json")
+    try:
+        storage.upsert_fact(
+            {"id": "fact_keep", "content": "Delete me", "category": "context", "confidence": 0.9},
+            agent_name="agent-a",
+            user_id="alice",
+        )
+        delta = storage.apply_changes(
+            {"deletes": ["fact_keep", "bad.id"]},
+            agent_name="agent-a",
+            user_id="alice",
+        )
+        assert delta["deletedFactIds"] == ["fact_keep"]
+        assert storage.get_fact("fact_keep", agent_name="agent-a", user_id="alice") is None
+    finally:
+        storage.close()
+
+
+def _seed_v1_memory(memory_path: Path, *, facts: list[dict] | None = None, revision: int = 0) -> bytes:
+    memory_path.parent.mkdir(parents=True, exist_ok=True)
+    v1_payload = create_empty_memory()
+    v1_payload["version"] = "1.0"
+    v1_payload["revision"] = revision
+    v1_payload["facts"] = (
+        facts
+        if facts is not None
+        else [
+            {
+                "id": "legacy_keep",
+                "title": "Keep me",
+                "content": "Existing v1 fact must survive mixed apply_changes",
+                "category": "context",
+                "confidence": 0.9,
+                "createdAt": "2026-10-19T00:00:00Z",
+                "source": "manual",
+            }
+        ]
+    )
+    original_bytes = json.dumps(v1_payload, ensure_ascii=False, indent=2).encode("utf-8")
+    memory_path.write_bytes(original_bytes)
+    return original_bytes
+
+
+@pytest.mark.parametrize("storage_class", [FileMemoryStorage, MarkdownMemoryStorage])
+@pytest.mark.parametrize("agent_name", ["__default__", "agent-a"])
+def test_mixed_malformed_delete_and_upsert_preserves_unmigrated_v1_facts(tmp_path: Path, storage_class, agent_name: str):
+    storage = storage_class(DeerMemConfig(storage_path=str(tmp_path)))
+    memory_path = tmp_path / "users" / "alice" / "memory.json"
+    original_bytes = _seed_v1_memory(memory_path)
+
+    try:
+        delta = storage.apply_changes(
+            {
+                "deletes": ["bad.id"],
+                "upserts": [
+                    {
+                        "id": "fact_new",
+                        "title": "New fact",
+                        "content": "Fresh v2 fact alongside malformed delete",
+                        "category": "context",
+                        "confidence": 0.9,
+                    }
+                ],
+            },
+            agent_name=agent_name,
+            user_id="alice",
+        )
+        assert delta["deletedFactIds"] == []
+        assert [fact["id"] for fact in delta["upsertedFacts"]] == ["fact_new"]
+        assert memory_path.with_name("memory.json.v1.bak").read_bytes() == original_bytes
+        rewritten = json.loads(memory_path.read_text(encoding="utf-8"))
+        assert rewritten["version"] == "2.0"
+        assert "facts" not in rewritten
+
+        default_loaded = storage.load("__default__", user_id="alice")
+        expected_default_ids = ["fact_new", "legacy_keep"] if agent_name == "__default__" else ["legacy_keep"]
+        assert [fact["id"] for fact in default_loaded["facts"]] == expected_default_ids
+        legacy_fact = next(fact for fact in default_loaded["facts"] if fact["id"] == "legacy_keep")
+        assert legacy_fact["content"] == "Existing v1 fact must survive mixed apply_changes"
+
+        target_loaded = storage.load(agent_name, user_id="alice")
+        expected_target_ids = ["fact_new", "legacy_keep"] if agent_name == "__default__" else ["fact_new"]
+        assert [fact["id"] for fact in target_loaded["facts"]] == expected_target_ids
+    finally:
+        storage.close()
+
+
+@pytest.mark.parametrize("storage_class", [FileMemoryStorage, MarkdownMemoryStorage])
+@pytest.mark.parametrize("agent_name", ["__default__", "agent-a"])
+def test_mixed_malformed_delete_and_summary_change_preserves_unmigrated_v1_facts(tmp_path: Path, storage_class, agent_name: str):
+    storage = storage_class(DeerMemConfig(storage_path=str(tmp_path)))
+    memory_path = tmp_path / "users" / "alice" / "memory.json"
+    original_bytes = _seed_v1_memory(memory_path)
+
+    try:
+        delta = storage.apply_changes(
+            {
+                "deletes": ["bad.id"],
+                "summaries": {
+                    "user": {
+                        "workContext": {
+                            "summary": "Updated summary alongside malformed delete",
+                            "updatedAt": "2026-10-20T00:00:00Z",
+                        }
+                    }
+                },
+            },
+            agent_name=agent_name,
+            user_id="alice",
+        )
+        assert delta["deletedFactIds"] == []
+        assert delta["upsertedFacts"] == []
+        assert memory_path.with_name("memory.json.v1.bak").read_bytes() == original_bytes
+        rewritten = json.loads(memory_path.read_text(encoding="utf-8"))
+        assert rewritten["version"] == "2.0"
+        assert "facts" not in rewritten
+
+        loaded = storage.load("__default__", user_id="alice")
+        assert [fact["id"] for fact in loaded["facts"]] == ["legacy_keep"]
+        assert loaded["facts"][0]["content"] == "Existing v1 fact must survive mixed apply_changes"
+        assert loaded["user"]["workContext"]["summary"] == "Updated summary alongside malformed delete"
+    finally:
+        storage.close()
+
+
+def test_summary_only_apply_changes_without_agent_name_preserves_unmigrated_v1_facts(tmp_path: Path):
+    storage = FileMemoryStorage(DeerMemConfig(storage_path=str(tmp_path)))
+    memory_path = tmp_path / "users" / "alice" / "memory.json"
+    original_bytes = _seed_v1_memory(memory_path)
+
+    try:
+        delta = storage.apply_changes(
+            {
+                "summaries": {
+                    "user": {
+                        "workContext": {
+                            "summary": "Global summary update without agent_name",
+                            "updatedAt": "2026-10-20T00:00:00Z",
+                        }
+                    }
+                }
+            },
+            user_id="alice",
+        )
+        assert delta["deletedFactIds"] == []
+        assert delta["upsertedFacts"] == []
+        assert memory_path.with_name("memory.json.v1.bak").read_bytes() == original_bytes
+        loaded = storage.load("__default__", user_id="alice")
+        assert [fact["id"] for fact in loaded["facts"]] == ["legacy_keep"]
+        assert loaded["user"]["workContext"]["summary"] == "Global summary update without agent_name"
+    finally:
+        storage.close()
+
+
+@pytest.mark.parametrize(
+    "change_set,kwargs,expected_exc",
+    [
+        (
+            {"deletes": ["bad.id"], "upserts": [{"id": "bad.upsert", "content": "invalid upsert id"}]},
+            {"agent_name": "agent-a", "user_id": "alice"},
+            ValueError,
+        ),
+        (
+            {"deletes": ["bad.id"], "summaries": "not-an-object"},
+            {"agent_name": "agent-a", "user_id": "alice"},
+            ValueError,
+        ),
+        (
+            {
+                "deletes": ["bad.id"],
+                "upserts": [{"id": "fact_new", "content": "valid upsert"}],
+            },
+            {"agent_name": "agent-a", "user_id": "alice", "expected_manifest_revision": 99},
+            MemoryManifestRevisionConflict,
+        ),
+        (
+            {"deletes": ["legacy_keep", "bad.id"], "deleteRevisions": {"legacy_keep": 99}},
+            {"agent_name": "__default__", "user_id": "alice"},
+            MemoryFactRevisionConflict,
+        ),
+        (
+            {
+                "deletes": ["bad.id"],
+                "upserts": [{"id": "legacy_keep", "content": "updated inline"}],
+                "upsertRevisions": {"legacy_keep": 99},
+            },
+            {"agent_name": "__default__", "user_id": "alice"},
+            MemoryFactRevisionConflict,
+        ),
+    ],
+)
+def test_mixed_batch_validation_failure_does_not_mutate_unmigrated_v1_memory(tmp_path: Path, change_set: dict, kwargs: dict, expected_exc: type[Exception]):
+    storage = FileMemoryStorage(DeerMemConfig(storage_path=str(tmp_path)))
+    memory_path = tmp_path / "users" / "alice" / "memory.json"
+    original_bytes = _seed_v1_memory(memory_path, revision=3)
+
+    try:
+        with pytest.raises(expected_exc):
+            storage.apply_changes(change_set, **kwargs)
+
+        assert memory_path.read_bytes() == original_bytes
+        assert not memory_path.with_name("memory.json.v1.bak").exists()
+        assert not list(memory_path.parent.rglob("*.md"))
+    finally:
+        storage.close()
+
+
+def test_mixed_batch_on_v1_memory_syncs_retrieval_and_supports_inline_update_and_delete(tmp_path: Path):
+    class RecordingRetrieval:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, str, str]] = []
+
+        def upsert(self, fact, *, scope, path):
+            self.events.append(("upsert", scope["agentName"], fact["id"]))
+
+        def remove(self, fact_id, *, scope):
+            self.events.append(("remove", scope["agentName"], fact_id))
+
+        def search(self, query, *, scopes, top_k, mode, filters):
+            return []
+
+        def close(self) -> None:
+            pass
+
+    retrieval = RecordingRetrieval()
+    storage = FileMemoryStorage(DeerMemConfig(storage_path=str(tmp_path)), retrieval=retrieval)
+    memory_path = tmp_path / "users" / "alice" / "memory.json"
+    original_bytes = _seed_v1_memory(memory_path)
+
+    try:
+        delta = storage.apply_changes(
+            {
+                "deletes": ["bad.id"],
+                "upserts": [{"id": "fact_new", "content": "Indexed alongside legacy", "category": "context", "confidence": 0.9}],
+            },
+            agent_name="agent-a",
+            user_id="alice",
+        )
+        assert [fact["id"] for fact in delta["upsertedFacts"]] == ["fact_new"]
+        assert delta["deletedFactIds"] == []
+        assert ("upsert", "__default__", "legacy_keep") in retrieval.events
+        assert ("upsert", "agent-a", "fact_new") in retrieval.events
+
+        # Updating the migrated inline fact preserves createdAt and increments revision.
+        existing_legacy = storage.get_fact("legacy_keep", agent_name="__default__", user_id="alice")
+        assert existing_legacy is not None
+        update_payload = dict(existing_legacy)
+        update_payload["content"] = "Updated legacy content"
+        update_payload["confidence"] = 0.95
+        update_delta = storage.apply_changes(
+            {
+                "deletes": ["bad.id"],
+                "upserts": [update_payload],
+            },
+            agent_name="__default__",
+            user_id="alice",
+        )
+        assert [fact["id"] for fact in update_delta["upsertedFacts"]] == ["legacy_keep"]
+        updated = storage.get_fact("legacy_keep", agent_name="__default__", user_id="alice")
+        assert updated is not None
+        assert updated["content"] == "Updated legacy content"
+        assert updated["revision"] == 2
+        assert updated["createdAt"] == "2026-10-19T00:00:00Z"
+        assert memory_path.with_name("memory.json.v1.bak").read_bytes() == original_bytes
+    finally:
+        storage.close()
+
+
+def test_deleting_inline_v1_fact_backs_up_v1_and_removes_fact(tmp_path: Path):
+    storage = FileMemoryStorage(DeerMemConfig(storage_path=str(tmp_path)))
+    memory_path = tmp_path / "users" / "alice" / "memory.json"
+    original_bytes = _seed_v1_memory(memory_path)
+
+    try:
+        del_delta = storage.apply_changes(
+            {"deletes": ["legacy_keep", "bad.id"]},
+            agent_name="__default__",
+            user_id="alice",
+        )
+        assert del_delta["deletedFactIds"] == ["legacy_keep"]
+        assert del_delta["upsertedFacts"] == []
+        assert storage.load("__default__", user_id="alice")["facts"] == []
+        assert memory_path.with_name("memory.json.v1.bak").read_bytes() == original_bytes
+    finally:
+        storage.close()
