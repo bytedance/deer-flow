@@ -251,10 +251,27 @@ channel's `session.config` (for all channels, one channel or one user) takes
 precedence. The GitHub channel instead uses `250`, or a higher
 `session.config` value, unless the agent sets `github.recursion_limit`.
 Scheduled-task launches use `scheduler.recursion_limit` (default `1000`) as a
-raw super-step override. Embedded `DeerFlowClient` runs retain their own
-defaults and per-call options.
+raw super-step override.
 
-**Upgrade note (behavior change):** every run that sends no explicit
+**Embedded Python client**
+
+`DeerFlowClient.chat()` and `stream()` default to 100 graph super-steps
+independently of `lead_agent.max_turns`. Pass a positive integer `max_turns`
+to budget one call in model rounds. The final answer uses a round too.
+For example, seven successive tool rounds and a final answer need eight rounds.
+
+```python
+answer = client.chat("Inspect the failing test and suggest a fix", max_turns=8)
+```
+
+The client calculates the graph step limit from the assembled middleware,
+including custom hooks. Hooks that jump back to earlier nodes can consume
+extra steps and exhaust the graph budget before the last model round.
+Each call gets a fresh budget, even on the same thread.
+Exhausting the budget raises `GraphRecursionError`. To specify raw steps,
+pass `recursion_limit` instead. Supplying both limits raises `ValueError`.
+
+**Gateway upgrade note (behavior change):** every run that sends no explicit
 `recursion_limit` now gets the `lead_agent.max_turns` budget (default 50 turns).
 The Web UI used to send a hard-coded `1000` super-steps (about 55–60 turns). IM
 channels without a channel default and API callers that omitted the field used to get

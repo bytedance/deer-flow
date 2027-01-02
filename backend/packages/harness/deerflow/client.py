@@ -70,6 +70,7 @@ from deerflow.runtime.checkpoint_mode import (
     freeze_checkpoint_snapshot_frequency,
     inject_checkpoint_mode,
 )
+from deerflow.runtime.context_keys import LEAD_TURN_BUDGET_CONTEXT_KEY
 from deerflow.runtime.goal import DEFAULT_MAX_GOAL_CONTINUATIONS, build_goal_state, goal_thread_lock, read_thread_goal, write_thread_goal
 from deerflow.runtime.user_context import DEFAULT_USER_ID, bind_embedded_user, get_authenticated_user_id, get_current_user, get_effective_user_id, resolve_context_owner
 from deerflow.sandbox.config_validation import EffectiveSandboxBindingSpec
@@ -84,6 +85,7 @@ from deerflow.sandbox.security import is_host_bash_allowed
 from deerflow.skills.describe import build_skill_search_setup
 from deerflow.skills.storage import get_or_new_user_skill_storage
 from deerflow.subagents.capacity import configure_subagent_execution_capacity
+from deerflow.subagents.turn_budget import resolve_recursion_limit
 from deerflow.tools.builtins.tool_search import assemble_deferred_tools, build_mcp_routing_middleware, get_mcp_routing_hints_prompt_section
 from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, bind_trace_id, ensure_trace_id, generate_trace_id, get_current_trace_id, reset_trace_id
 from deerflow.tracing import build_tracing_callbacks, inject_langfuse_metadata
@@ -198,6 +200,7 @@ class _CachedAgent:
     # tuple means discovery ran and must still detect the first addition.
     personal_servers: tuple[str, ...] | None = None
     deployment_revision: str | None = None
+    turn_step_limit: int | None = None
 
     def matches_mcp_catalog(self, owner: str | None, plugins: list[str] | None) -> bool:
         if self.personal_servers is None:
@@ -438,12 +441,17 @@ class DeerFlowClient:
         }
         if "reasoning_effort" in overrides:
             configurable["reasoning_effort"] = overrides["reasoning_effort"]
-        return RunnableConfig(
-            configurable=configurable,
-            recursion_limit=overrides.get("recursion_limit", 100),
-        )
+        max_turns = overrides.get("max_turns")
+        if max_turns is not None:
+            if isinstance(max_turns, bool) or not isinstance(max_turns, int) or max_turns < 1:
+                raise ValueError("max_turns must be a positive integer")
+            if "recursion_limit" in overrides:
+                raise ValueError("Specify either max_turns or recursion_limit, not both")
+            # A raw limit would disable the turn guard during middleware assembly.
+            return RunnableConfig(configurable=configurable)
+        return RunnableConfig(configurable=configurable, recursion_limit=overrides.get("recursion_limit", 100))
 
-    def _ensure_agent(self, config: RunnableConfig, *, context: Mapping[str, Any] | None = None) -> tuple[CompiledStateGraph, str | None]:
+    def _ensure_agent(self, config: RunnableConfig, *, context: Mapping[str, Any] | None = None, max_turns: int | None = None) -> tuple[CompiledStateGraph, str | None]:
         """Return the graph and effective model for this call's configuration."""
         cfg = dict(config.get("configurable", {}) or {})
         if context is not None:
@@ -514,12 +522,15 @@ class DeerFlowClient:
             mcp_catalog_revision,
             authorization_identity,
             is_host_bash_allowed(self._app_config),
+            max_turns,
         )
 
         # Snapshot the key and graph together; another turn may replace the
         # cache entry without affecting the graph this turn has selected.
         cached = self._agent_cache
         if cached is not None and cached.key == key and cached.matches_mcp_catalog(owner, mcp_plugins):
+            if cached.turn_step_limit is not None:
+                config["recursion_limit"] = cached.turn_step_limit
             return cached.graph, cached.model_name
 
         thinking_enabled = cfg.get("thinking_enabled", True)
@@ -658,6 +669,12 @@ class DeerFlowClient:
         )
         mcp_routing_hints_section = get_mcp_routing_hints_prompt_section(authorized_tools, deferred_names=deferred_setup.deferred_names)
 
+        # Only this graph should see the per-call budget. Other callers may
+        # be assembling a different graph against the same startup config.
+        middleware_config = self._app_config
+        if max_turns is not None:
+            lead = middleware_config.lead_agent.model_copy(update={"max_turns": max_turns})
+            middleware_config = middleware_config.model_copy(update={"lead_agent": lead})
         middlewares, declared_authorized = narrow_declared_tools(
             build_middlewares(
                 config,
@@ -666,7 +683,7 @@ class DeerFlowClient:
                 available_skills=available_skills,
                 memory_enabled=memory_enabled,
                 custom_middlewares=self._middlewares,
-                app_config=self._app_config,
+                app_config=middleware_config,
                 deferred_setup=deferred_setup,
                 mcp_routing_middleware=mcp_routing_middleware,
                 user_id=effective_user_id,
@@ -687,6 +704,10 @@ class DeerFlowClient:
             self._checkpoint_snapshot_frequency,
         )
         verify_declared_tool_view(bound_middlewares, authorized_names=declared_authorized)
+        turn_step_limit = None
+        if max_turns is not None:
+            turn_step_limit = resolve_recursion_limit(max_turns, bound_middlewares)
+            config["recursion_limit"] = turn_step_limit
 
         kwargs: dict[str, Any] = {
             "model": chat_model,
@@ -720,7 +741,14 @@ class DeerFlowClient:
 
         graph = create_agent(**kwargs)
         if mcp_discovery_status["complete"]:
-            self._agent_cache = _CachedAgent(key, graph, model_name, mcp_discovery_status.get("personal_servers"), mcp_discovery_status.get("deployment_revision"))
+            self._agent_cache = _CachedAgent(
+                key,
+                graph,
+                model_name,
+                personal_servers=mcp_discovery_status.get("personal_servers"),
+                deployment_revision=mcp_discovery_status.get("deployment_revision"),
+                turn_step_limit=turn_step_limit,
+            )
         else:
             # A partial per-user catalog must not become sticky. Leave the
             # graph available for this invocation, then retry discovery on the
@@ -1048,6 +1076,9 @@ class DeerFlowClient:
         for the turn so logs, Langfuse metadata, and delegated work correlate.
         A caller that opened its own scope with ``request_trace_context`` keeps
         that id; otherwise the turn gets a fresh one.
+
+        Pass max_turns to limit model rounds, including the final answer.
+        Alternatively, recursion_limit sets the raw graph step budget (default 100).
         """
         yield from self._stream_with_trace(message, thread_id=thread_id, emit_values=True, overrides=kwargs)
 
@@ -1181,7 +1212,7 @@ class DeerFlowClient:
             emit_values: Serialize and emit full state snapshots for stream consumers.
             thread_id: Thread ID for conversation context. Auto-generated if None.
             **kwargs: Override client defaults (model_name, thinking_enabled,
-                plan_mode, subagent_enabled, recursion_limit). Trusted embedded
+                plan_mode, subagent_enabled, max_turns or recursion_limit). Trusted embedded
                 callers may also provide user_id, user_role, oauth_provider,
                 oauth_id, channel_user_id, is_internal, and authz_attributes.
 
@@ -1249,7 +1280,12 @@ class DeerFlowClient:
         # bucket with the user named "default", but their MCP catalogs differ.
         context["user_id"] = resolve_context_owner(context)
         effective_user_id = context["user_id"] or DEFAULT_USER_ID
-        agent, effective_model_name = self._ensure_agent(config, context=context)
+        max_turns = kwargs.get("max_turns")
+        if max_turns is not None:
+            context[LEAD_TURN_BUDGET_CONTEXT_KEY] = {"used": 0}
+            agent, effective_model_name = self._ensure_agent(config, context=context, max_turns=max_turns)
+        else:
+            agent, effective_model_name = self._ensure_agent(config, context=context)
         configurable = config.get("configurable") or {}
         inject_langfuse_metadata(
             config,
@@ -1518,7 +1554,7 @@ class DeerFlowClient:
         Args:
             message: User message text.
             thread_id: Thread ID for conversation context. Auto-generated if None.
-            **kwargs: Override client defaults (same as stream()).
+            **kwargs: Same as stream(), including max_turns or recursion_limit.
 
         Returns:
             The accumulated text of the last AI message, or empty string
