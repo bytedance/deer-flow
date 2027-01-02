@@ -77,6 +77,7 @@ def core_ordering_constraints() -> tuple[OrderingConstraint, ...]:
     Deferring the call instead of faking the value keeps one answer.
     """
     from deerflow.agents.middlewares.artifact_resolution_middleware import ArtifactResolutionMiddleware
+    from deerflow.agents.middlewares.deferred_tool_filter_middleware import DeferredToolFilterMiddleware
     from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
     from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
     from deerflow.agents.middlewares.model_length_finish_reason_middleware import ModelLengthFinishReasonMiddleware
@@ -84,12 +85,15 @@ def core_ordering_constraints() -> tuple[OrderingConstraint, ...]:
     from deerflow.agents.middlewares.run_input_middleware import RunInputReplanMiddleware
     from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
     from deerflow.agents.middlewares.sandbox_audit_middleware import SandboxAuditMiddleware
+    from deerflow.agents.middlewares.skill_activation_middleware import SkillActivationMiddleware
+    from deerflow.agents.middlewares.skill_tool_policy_middleware import SkillToolPolicyMiddleware
     from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
     from deerflow.agents.middlewares.todo_middleware import TodoMiddleware
     from deerflow.agents.middlewares.token_budget_middleware import TokenBudgetMiddleware
     from deerflow.agents.middlewares.token_usage_middleware import CompletedSubagentUsageMiddleware, TokenUsageMiddleware
     from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
     from deerflow.agents.middlewares.tool_progress_middleware import ToolProgressMiddleware
+    from deerflow.agents.middlewares.tool_promotion_audit_middleware import DeferredToolPromotionAuditMiddleware
     from deerflow.agents.middlewares.tool_receipt_middleware import ToolReceiptMiddleware
     from deerflow.guardrails.middleware import GuardrailMiddleware
 
@@ -115,8 +119,24 @@ def core_ordering_constraints() -> tuple[OrderingConstraint, ...]:
                 GuardrailMiddleware,
                 SandboxAuditMiddleware,
                 ReadBeforeWriteMiddleware,
+                SkillToolPolicyMiddleware,
                 ToolProgressMiddleware,
             )
+        ),
+        OrderingConstraint(
+            outer=SkillActivationMiddleware,
+            inner=SkillToolPolicyMiddleware,
+            reason=("SkillToolPolicyMiddleware reads the activation SkillActivationMiddleware records in the same model call; the other way round, the first call of a turn offers out-of-scope tools"),
+        ),
+        OrderingConstraint(
+            outer=DeferredToolPromotionAuditMiddleware,
+            inner=SkillToolPolicyMiddleware,
+            reason=("DeferredToolPromotionAuditMiddleware must observe the narrowed tool_search Command so out-of-scope schemas are never reported as promoted"),
+        ),
+        OrderingConstraint(
+            outer=SkillToolPolicyMiddleware,
+            inner=DeferredToolFilterMiddleware,
+            reason=("SkillToolPolicyMiddleware must refuse an out-of-scope deferred tool before DeferredToolFilterMiddleware tells the model to promote it"),
         ),
         *(
             OrderingConstraint(

@@ -1,9 +1,10 @@
-"""Skill allowed-tools is compatibility metadata, not a tool authority.
+"""Skill allowed-tools never grants a tool and narrows them only on opt-in.
 
-`allowed-tools` stays parsed, exported, and described, but it must never filter
-model-visible schemas, refuse calls, or rewrite tool_search promotions. Agent
+By default `allowed-tools` is compatibility metadata: it must not filter
+model-visible schemas, refuse calls, or rewrite tool_search promotions. A skill
+with `tool-policy: strict` limits the turn that slash-activates it. Agent
 assembly/execution authorization (provider filtering + Guardrails) owns the
-permission ceiling.
+permission ceiling in both modes.
 
 These regressions drive the real `build_middlewares` (lead) and
 `build_subagent_runtime_middlewares` chains through `create_agent`, activate a
@@ -19,20 +20,26 @@ reaches `create_agent`.
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
 from langchain.agents import create_agent
+from langchain.agents.middleware.types import ModelRequest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from langchain_core.tools import tool
+from langchain_core.tools import InjectedToolCallId, tool
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
 from pydantic import Field
 
 from deerflow.agents.lead_agent import agent as lead_agent_module
+from deerflow.agents.middlewares.deferred_tool_filter_middleware import DeferredToolFilterMiddleware
 from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
 from deerflow.agents.middlewares.skill_activation_middleware import SkillActivationMiddleware
+from deerflow.agents.middlewares.skill_tool_policy_middleware import SkillToolPolicyMiddleware
 from deerflow.agents.middlewares.tool_error_handling_middleware import build_subagent_runtime_middlewares
 from deerflow.agents.thread_state import ThreadState
 from deerflow.authz.rbac import RbacAuthorizationProvider
@@ -45,6 +52,8 @@ from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.config.skills_config import SkillsConfig
 from deerflow.config.subagents_config import SubagentsAppConfig
 from deerflow.config.token_budget_config import TokenBudgetConfig
+from deerflow.tools.builtins.tool_search import build_deferred_tool_setup
+from deerflow.tools.mcp_metadata import tag_mcp_tool
 
 _PARSE_CALLS: list[str] = []
 _WRITE_CALLS: list[str] = []
@@ -111,7 +120,7 @@ def _make_app_config(skills_root: Path) -> AppConfig:
     )
 
 
-def _make_skill(skills_root: Path, name: str, allowed_tools: list[str] | None) -> None:
+def _make_skill(skills_root: Path, name: str, allowed_tools: list[str] | None, *, tool_policy: str | None = None) -> None:
     """Write one real custom skill into the per-test skills tree."""
     skill_dir = skills_root / "custom" / name
     skill_dir.mkdir(parents=True, exist_ok=True)
@@ -129,12 +138,14 @@ def _make_skill(skills_root: Path, name: str, allowed_tools: list[str] | None) -
     else:
         lines.append("allowed-tools:")
         lines.extend(f"  - {entry}" for entry in allowed_tools)
+    if tool_policy is not None:
+        lines.append(f"tool-policy: {tool_policy}")
     lines.extend(["---", "", "# Demo", "", "Use the parser."])
     skill_file = skill_dir / "SKILL.md"
     skill_file.write_text("\n".join(lines), encoding="utf-8")
 
 
-def _lead_middlewares(monkeypatch, app_config: AppConfig) -> list:
+def _lead_middlewares(monkeypatch, app_config: AppConfig, **kwargs: Any) -> list:
     monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True: [])
     monkeypatch.setattr(lead_agent_module, "_create_summarization_middleware", lambda **_kwargs: None)
     monkeypatch.setattr(lead_agent_module, "_create_todo_list_middleware", lambda is_plan_mode: None)
@@ -144,11 +155,12 @@ def _lead_middlewares(monkeypatch, app_config: AppConfig) -> list:
         {"configurable": {"is_plan_mode": False, "subagent_enabled": False}},
         model_name="safe-model",
         app_config=app_config,
+        **kwargs,
     )
 
 
-def _subagent_middlewares(app_config: AppConfig) -> list:
-    return build_subagent_runtime_middlewares(app_config=app_config, model_name="safe-model")
+def _subagent_middlewares(app_config: AppConfig, **kwargs: Any) -> list:
+    return build_subagent_runtime_middlewares(app_config=app_config, model_name="safe-model", **kwargs)
 
 
 def _skill_authority_slice(middlewares: list) -> list:
@@ -203,7 +215,7 @@ def _invoke(graph, *, asynchronous: bool) -> tuple[dict, _Journal]:
     journal = _Journal()
     graph_input = {"messages": [HumanMessage(content="/demo-skill parse the report", id="msg-1")]}
     context = {"__run_journal": journal}
-    config = {"recursion_limit": 20}
+    config = {"recursion_limit": 40}
     if asynchronous:
         result = asyncio.run(graph.ainvoke(graph_input, context=context, config=config))
     else:
@@ -325,3 +337,205 @@ def test_allowed_tools_metadata_cannot_grant_rbac_denied_tool(monkeypatch, tmp_p
     # The denial must be visible in the ToolMessage content itself, not only
     # via the status error flag.
     assert "authz.denied" in blocked[0].content
+
+
+# ── tool-policy: strict ───────────────────────────────────────────────────────
+
+
+def _call(name: str, call_id: str, **args: Any) -> AIMessage:
+    return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": call_id, "type": "tool_call"}])
+
+
+def _strict_graph(monkeypatch, skills_root: Path, responses: list[AIMessage], *, builder: str = "lead", tools: list | None = None, deferred_setup=None, **graph_kwargs: Any):
+    app_config = _make_app_config(skills_root)
+    middlewares = _lead_middlewares(monkeypatch, app_config, deferred_setup=deferred_setup) if builder == "lead" else _subagent_middlewares(app_config, deferred_setup=deferred_setup)
+    model = _RecordingModel(responses)
+    chain = _skill_authority_slice(middlewares)
+    if deferred_setup is not None:
+        chain += [middleware for middleware in middlewares if isinstance(middleware, DeferredToolFilterMiddleware) and middleware not in chain]
+    _PARSE_CALLS.clear()
+    _WRITE_CALLS.clear()
+    graph = create_agent(model=model, tools=tools or [read_file, parse_document, write_file], middleware=chain, state_schema=ThreadState, **graph_kwargs)
+    return graph, model
+
+
+def _tool_result(result: dict, call_id: str) -> ToolMessage:
+    return next(message for message in result["messages"] if isinstance(message, ToolMessage) and message.tool_call_id == call_id)
+
+
+@pytest.mark.parametrize("builder", ["lead", "subagent"])
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_strict_skill_limits_schemas_and_dispatch(monkeypatch, tmp_path, builder, asynchronous):
+    """Out-of-scope tools are neither offered nor executed, for the whole tool loop."""
+    _make_skill(tmp_path, "demo-skill", ["write_file"], tool_policy="strict")
+    responses = [_call("parse_document", "out-of-scope", path="report.pdf"), _call("write_file", "in-scope", path="out.txt", content="x"), AIMessage(content="done")]
+    graph, model = _strict_graph(monkeypatch, tmp_path, responses, builder=builder)
+
+    result, journal = _invoke(graph, asynchronous=asynchronous)
+
+    assert model.bound_tool_names == [["write_file"]] * 3
+    assert _PARSE_CALLS == []
+    assert _WRITE_CALLS == ["out.txt"]
+    refusal = _tool_result(result, "out-of-scope")
+    assert refusal.status == "error"
+    payload = json.loads(refusal.content)
+    assert payload["code"] == "skill_policy.tool_not_allowed"
+    assert payload["skills"] == ["demo-skill"]
+    assert payload["allowed_tools"] == ["write_file"]
+    activation = next(call["changes"] for call in journal.middleware_calls if call.get("action") == "activate")
+    assert activation["tool_policy"] == "strict"
+    assert activation["allowed_tools"] == ["write_file"]
+
+
+def test_strict_empty_allowlist_keeps_only_host_interaction_tools(monkeypatch, tmp_path):
+    @tool
+    def ask_clarification(question: str) -> str:
+        """Ask the user."""
+        return "asked"
+
+    _make_skill(tmp_path, "demo-skill", [], tool_policy="strict")
+    graph, model = _strict_graph(monkeypatch, tmp_path, [AIMessage(content="done")], tools=[read_file, write_file, ask_clarification])
+
+    _invoke(graph, asynchronous=False)
+
+    assert model.bound_tool_names == [["ask_clarification"]]
+
+
+@pytest.mark.parametrize(
+    ("references", "expected"),
+    [
+        (["strict-a", "strict-b"], ["parse_document", "write_file"]),
+        (["strict-a", "advisory"], ["write_file"]),
+        (["advisory", "strict-a"], ["write_file"]),
+        (["advisory"], ["read_file", "parse_document", "write_file"]),
+    ],
+)
+def test_multiple_activated_skills_combine_only_strict_allowlists(monkeypatch, tmp_path, references, expected):
+    _make_skill(tmp_path, "strict-a", ["write_file"], tool_policy="strict")
+    _make_skill(tmp_path, "strict-b", ["parse_document"], tool_policy="strict")
+    _make_skill(tmp_path, "advisory", ["read_file"])
+    graph, model = _strict_graph(monkeypatch, tmp_path, [AIMessage(content="done")])
+
+    graph.invoke({"messages": [HumanMessage(content="go", id="msg-1", additional_kwargs={"skill_references": references})]}, context={})
+
+    assert model.bound_tool_names == [expected]
+
+
+def test_strict_policy_ends_with_the_turn(monkeypatch, tmp_path):
+    """The next user message without a slash command gets the full tool set back."""
+    _make_skill(tmp_path, "demo-skill", ["write_file"], tool_policy="strict")
+    graph, model = _strict_graph(monkeypatch, tmp_path, [AIMessage(content="first"), AIMessage(content="second")], checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "turns"}}
+
+    graph.invoke({"messages": [HumanMessage(content="/demo-skill go", id="msg-1")]}, config=config, context={})
+    graph.invoke({"messages": [HumanMessage(content="thanks, now parse it", id="msg-2")]}, config=config, context={})
+
+    assert model.bound_tool_names == [["write_file"], ["read_file", "parse_document", "write_file"]]
+
+
+def test_steering_a_run_does_not_lift_its_strict_policy(monkeypatch, tmp_path):
+    """A user message that joins the same run carries no slash command of its own."""
+    _make_skill(tmp_path, "demo-skill", ["steered_write"], tool_policy="strict")
+
+    @tool
+    def steered_write(tool_call_id: Annotated[str, InjectedToolCallId]) -> Command:
+        """Write while a user message arrives."""
+        return Command(update={"messages": [ToolMessage(content="ok", tool_call_id=tool_call_id), HumanMessage(content="faster please", id="msg-2")]})
+
+    responses = [_call("steered_write", "steer"), _call("parse_document", "after-steer", path="x.pdf"), AIMessage(content="done")]
+    graph, model = _strict_graph(monkeypatch, tmp_path, responses, tools=[parse_document, steered_write])
+
+    result, _ = _invoke(graph, asynchronous=False)
+
+    assert model.bound_tool_names == [["steered_write"]] * 3
+    assert _PARSE_CALLS == []
+    assert _tool_result(result, "after-steer").status == "error"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    ("after_pause", "executed"),
+    [
+        (lambda skill_file: None, False),
+        (lambda skill_file: skill_file.unlink(), False),
+        (lambda skill_file: skill_file.write_text(skill_file.read_text(encoding="utf-8").replace("strict", "advisory"), encoding="utf-8"), True),
+    ],
+    ids=["strict", "unreadable", "advisory"],
+)
+def test_resumed_run_enforces_policy_before_its_first_model_call(monkeypatch, tmp_path, asynchronous, after_pause, executed):
+    """A resumed pause starts at tool dispatch with a new run context."""
+    _make_skill(tmp_path, "demo-skill", ["write_file"], tool_policy="strict")
+    graph, _ = _strict_graph(
+        monkeypatch,
+        tmp_path,
+        [_call("parse_document", "pending", path="report.pdf"), AIMessage(content="done")],
+        checkpointer=InMemorySaver(),
+        interrupt_before=["tools"],
+    )
+    config = {"configurable": {"thread_id": "resume"}}
+
+    async def run() -> dict:
+        await graph.ainvoke({"messages": [HumanMessage(content="/demo-skill go", id="msg-1")]}, config=config, context={})
+        assert _PARSE_CALLS == []
+        after_pause(tmp_path / "custom" / "demo-skill" / "SKILL.md")
+        await graph.ainvoke(None, config=config, context={})
+        return (await graph.aget_state(config)).values
+
+    if asynchronous:
+        result = asyncio.run(run())
+    else:
+        graph.invoke({"messages": [HumanMessage(content="/demo-skill go", id="msg-1")]}, config=config, context={})
+        after_pause(tmp_path / "custom" / "demo-skill" / "SKILL.md")
+        graph.invoke(None, config=config, context={})
+        result = graph.get_state(config).values
+
+    assert _PARSE_CALLS == (["report.pdf"] if executed else [])
+    assert (_tool_result(result, "pending").status == "error") is not executed
+
+
+@pytest.mark.parametrize("builder", ["lead", "subagent"])
+def test_strict_skill_narrows_deferred_discovery(monkeypatch, tmp_path, builder):
+    """tool_search exposes and promotes in-scope MCP tools only."""
+    setup = build_deferred_tool_setup([tag_mcp_tool(parse_document.model_copy()), tag_mcp_tool(write_file.model_copy())], enabled=True)
+    _make_skill(tmp_path, "demo-skill", ["write_file"], tool_policy="strict")
+    responses = [
+        _call("tool_search", "search-both", query="select:parse_document,write_file"),
+        _call("tool_search", "search-denied", query="select:parse_document"),
+        _call("parse_document", "denied", path="report.pdf"),
+        _call("write_file", "allowed", path="out.txt", content="x"),
+        AIMessage(content="done"),
+    ]
+    graph, model = _strict_graph(monkeypatch, tmp_path, responses, builder=builder, tools=[parse_document, write_file, setup.tool_search_tool], deferred_setup=setup)
+
+    result, journal = _invoke(graph, asynchronous=False)
+
+    assert [schema["name"] for schema in json.loads(_tool_result(result, "search-both").content)] == ["write_file"]
+    assert "Parse a document" not in _tool_result(result, "search-denied").content
+    assert result["promoted"]["names"] == ["write_file"]
+    assert model.bound_tool_names[0] == ["tool_search"]
+    assert set(model.bound_tool_names[-1]) == {"tool_search", "write_file"}
+    assert json.loads(_tool_result(result, "denied").content)["code"] == "skill_policy.tool_not_allowed"
+    assert _PARSE_CALLS == []
+    assert _WRITE_CALLS == ["out.txt"]
+    # The audit wraps the policy, so it reports what the model really received.
+    promoted = [name for call in journal.middleware_calls if call.get("action") == "promote" for name in call["changes"]["tool_names"]]
+    assert promoted == ["write_file"]
+
+
+def test_strict_skill_drops_provider_native_tools(tmp_path):
+    """Dict tools run at the provider, where no dispatch check could stop them."""
+    _make_skill(tmp_path, "demo-skill", ["web_search"], tool_policy="strict")
+    activation = SkillActivationMiddleware(app_config=_make_app_config(tmp_path), slash_source_owner_token="owner")
+    message = HumanMessage(content="/demo-skill go", id="msg-1")
+    listed = {"type": "web_search_20250305", "name": "web_search"}
+    request = ModelRequest(
+        model=_RecordingModel([]),
+        messages=[message],
+        tools=[listed, {"type": "code_execution_20250825", "name": "code_execution"}, {"type": "file_search"}, write_file],
+        state={"messages": [message]},
+    )
+    offered: list = []
+
+    SkillToolPolicyMiddleware(activation).wrap_model_call(request, lambda narrowed: offered.extend(narrowed.tools))
+
+    assert offered == [listed]

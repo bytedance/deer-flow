@@ -228,6 +228,12 @@ def _make_skill_activation_middleware():
     return SkillActivationMiddleware(available_skills={"skill-b", "skill-a"}, slash_source_owner_token="test-owner-token")
 
 
+def _make_skill_tool_policy_middleware():
+    from deerflow.agents.middlewares.skill_tool_policy_middleware import SkillToolPolicyMiddleware
+
+    return SkillToolPolicyMiddleware(_make_skill_activation_middleware())
+
+
 def _make_system_message_coalescing_middleware():
     from deerflow.agents.middlewares.system_message_coalescing_middleware import SystemMessageCoalescingMiddleware
 
@@ -293,6 +299,7 @@ _MIDDLEWARE_DECLARATIONS = [
     ("deerflow.agents.middlewares.durable_context_middleware", "DurableContextMiddleware", _make_durable_context_middleware),
     ("deerflow.agents.middlewares.tool_output_budget_middleware", "ToolOutputBudgetMiddleware", _make_tool_output_budget_middleware),
     ("deerflow.agents.middlewares.skill_activation_middleware", "SkillActivationMiddleware", _make_skill_activation_middleware),
+    ("deerflow.agents.middlewares.skill_tool_policy_middleware", "SkillToolPolicyMiddleware", _make_skill_tool_policy_middleware),
     ("deerflow.agents.middlewares.system_message_coalescing_middleware", "SystemMessageCoalescingMiddleware", _make_system_message_coalescing_middleware),
     ("deerflow.agents.middlewares.context_usage_middleware", "ContextUsageMiddleware", _make_context_usage_middleware),
     # The date middlewares declare the effective timezone the injected

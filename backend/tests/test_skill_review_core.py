@@ -108,6 +108,20 @@ def test_review_core_reports_non_string_frontmatter_key_as_unknown_field(tmp_pat
     assert "unexpected-field" in finding["message"]
 
 
+@pytest.mark.parametrize(
+    ("declaration", "reported"),
+    [("allowed-tools: [bash]\ntool-policy: strict", False), ("tool-policy: strict", True), ("allowed-tools: []\ntool-policy: on", True)],
+)
+def test_review_core_reports_unenforceable_tool_policy(tmp_path, declaration, reported):
+    _write(tmp_path / "SKILL.md", _valid_skill().replace("allowed-tools: []", declaration))
+
+    facts = analyze_skill_package(LocalDirectoryReader(tmp_path).read())
+
+    rule_ids = {finding["rule_id"] for finding in facts["findings"]}
+    assert ("structure.invalid-tool-policy" in rule_ids) is reported
+    assert "structure.unknown-frontmatter-field" not in rule_ids
+
+
 def test_review_core_reports_non_boolean_required_secret_optional(tmp_path):
     _write(
         tmp_path / "SKILL.md",

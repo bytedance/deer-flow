@@ -26,7 +26,7 @@ class SubagentConfig:
                 subagent. An explicit non-empty list applies independently of the
                 parent agent's skill list while remaining subject to host skill
                 authorization. Skill bodies load lazily at runtime;
-                allowed-tools is compatibility metadata only and never restricts
+                allowed-tools is compatibility metadata here and never restricts
                 this subagent's tools.
         model: Model to use - 'inherit' uses parent's model.
         thinking_enabled: Whether to enable thinking/reasoning for this subagent.

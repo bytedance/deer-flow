@@ -32,25 +32,26 @@ The middleware chain is built once per agent invocation, based on the current co
 1. Runtime middlewares (`InputSanitizationMiddleware` for input sanitization → `ToolOutputBudgetMiddleware` for output-budget truncation → `ToolResultSanitizationMiddleware` for tool-result sanitization, then thread data, uploads, sandbox, dangling tool-call patching, and LLM error handling; tool receipts (if enabled), authorization/guardrail (if enabled), sandbox audit, read-before-write (if enabled), tool progress (if enabled), and tool error handling follow)
 2. `DynamicContextMiddleware` — current date and optional memory context
 3. `SkillActivationMiddleware` — slash-skill activation
-4. `DurableContextMiddleware` — captures durable summary, delegation, and skill-reference state
-5. `SummarizationMiddleware` — context compression (if enabled)
-6. `TodoMiddleware` — task list management (plan mode only)
-7. `TokenUsageMiddleware` — token tracking (if enabled)
-8. `TitleMiddleware` — automatic thread title generation
-9. `MemoryMiddleware` — cross-session memory injection and queuing
-10. `ViewImageMiddleware` — image details injection (if model supports vision)
-11. `DeferredToolFilterMiddleware` — hides deferred tool schemas (if tool search enabled)
-12. `ContextUsageMiddleware` — snapshots the model request's token composition (if token usage is enabled)
-13. `SystemMessageCoalescingMiddleware` — coalesces provider-facing system messages
-14. `LoopDetectionMiddleware` — breaks repetitive tool call loops
-15. `SubagentLimitMiddleware` — limits parallel subagent calls (if subagents enabled)
-16. `TokenBudgetMiddleware` — per-run token budget enforcement (if enabled)
-17. Custom middlewares (if any)
-18. Configured extension middlewares (if any)
-19. `TerminalResponseMiddleware` — retries an empty final response once
-20. `ModelLengthFinishReasonMiddleware` — records a length-capped completion
-21. `SafetyFinishReasonMiddleware` — suppresses tool execution after safety-terminated responses (if enabled)
-22. `ClarificationMiddleware` — intercepts clarification requests (always last)
+4. `SkillToolPolicyMiddleware` — limits the turn to the tools of an activated `tool-policy: strict` skill
+5. `DurableContextMiddleware` — captures durable summary, delegation, and skill-reference state
+6. `SummarizationMiddleware` — context compression (if enabled)
+7. `TodoMiddleware` — task list management (plan mode only)
+8. `TokenUsageMiddleware` — token tracking (if enabled)
+9. `TitleMiddleware` — automatic thread title generation
+10. `MemoryMiddleware` — cross-session memory injection and queuing
+11. `ViewImageMiddleware` — image details injection (if model supports vision)
+12. `DeferredToolFilterMiddleware` — hides deferred tool schemas (if tool search enabled)
+13. `ContextUsageMiddleware` — snapshots the model request's token composition (if token usage is enabled)
+14. `SystemMessageCoalescingMiddleware` — coalesces provider-facing system messages
+15. `LoopDetectionMiddleware` — breaks repetitive tool call loops
+16. `SubagentLimitMiddleware` — limits parallel subagent calls (if subagents enabled)
+17. `TokenBudgetMiddleware` — per-run token budget enforcement (if enabled)
+18. Custom middlewares (if any)
+19. Configured extension middlewares (if any)
+20. `TerminalResponseMiddleware` — retries an empty final response once
+21. `ModelLengthFinishReasonMiddleware` — records a length-capped completion
+22. `SafetyFinishReasonMiddleware` — suppresses tool execution after safety-terminated responses (if enabled)
+23. `ClarificationMiddleware` — intercepts clarification requests (always last)
 
 The ordering is significant. Durable context capture runs before summarization so delegated task dispatches, terminal delegation results, and loaded skill references survive compaction. Clarification always runs last so it can intercept after all other middlewares have had their turn.
 

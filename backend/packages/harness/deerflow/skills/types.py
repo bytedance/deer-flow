@@ -24,6 +24,17 @@ class SkillCategory(StrEnum):
     LEGACY = "legacy"
 
 
+class SkillToolPolicy(StrEnum):
+    """How DeerFlow treats a skill's ``allowed-tools`` declaration.
+
+    - ``ADVISORY`` (default): compatibility metadata that never filters tools.
+    - ``STRICT``: explicit slash activation limits the turn to the listed tools.
+    """
+
+    ADVISORY = "advisory"
+    STRICT = "strict"
+
+
 @dataclass(frozen=True)
 class SecretRequirement:
     """A request-scoped secret a skill declares it needs (issue #3861).
@@ -55,6 +66,8 @@ class Skill:
     # autonomous model load (skill_context), or only on explicit /slash
     # activation. Frontmatter: ``secrets-autonomous`` (default true).
     secrets_autonomous: bool = True
+    # Frontmatter: ``tool-policy``. A strict skill always declares allowed_tools.
+    tool_policy: SkillToolPolicy = SkillToolPolicy.ADVISORY
 
     @property
     def skill_path(self) -> str:

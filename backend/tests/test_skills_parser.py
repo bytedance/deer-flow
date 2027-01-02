@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from deerflow.skills.parser import parse_skill_file
+from deerflow.skills.types import SkillToolPolicy
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -213,6 +214,37 @@ def test_parse_allowed_tools_string_rejects_unmatched_closing_parenthesis(tmp_pa
     )
 
     assert parse_skill_file(skill_file, category="custom") is None
+
+
+@pytest.mark.parametrize(
+    ("declaration", "expected"),
+    [
+        ("allowed-tools: [bash]", SkillToolPolicy.ADVISORY),
+        ("allowed-tools: [bash]\ntool-policy: advisory", SkillToolPolicy.ADVISORY),
+        ("allowed-tools: Bash Read\ntool-policy: strict", SkillToolPolicy.STRICT),
+        ("allowed-tools: []\ntool-policy: strict", SkillToolPolicy.STRICT),
+    ],
+)
+def test_parse_tool_policy(tmp_path, declaration, expected):
+    skill = parse_skill_file(_write_skill(tmp_path, f"name: my-skill\ndescription: Test\n{declaration}"), category="custom")
+    assert skill is not None
+    assert skill.tool_policy is expected
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "tool-policy: strict",
+        "allowed-tools: [bash]\ntool-policy: Strict",
+        "allowed-tools: [bash]\ntool-policy: true",
+        "allowed-tools: [bash]\ntool-policy: [strict]",
+        "allowed-tools: Bash(git *)\ntool-policy: strict",
+        "allowed-tools: ['bash, read_file']\ntool-policy: strict",
+    ],
+)
+def test_unenforceable_tool_policy_does_not_load(tmp_path, declaration):
+    """Loading such a skill as advisory would silently drop its restriction."""
+    assert parse_skill_file(_write_skill(tmp_path, f"name: my-skill\ndescription: Test\n{declaration}"), category="custom") is None
 
 
 def test_parse_invalid_allowed_tools_returns_none(tmp_path):

@@ -36,7 +36,8 @@ from deerflow.runtime.secret_context import (
 from deerflow.skills.slash import parse_slash_skill_reference, resolve_slash_skill
 from deerflow.skills.storage import get_or_new_skill_storage, get_or_new_user_skill_storage
 from deerflow.skills.storage.skill_storage import SkillStorage
-from deerflow.skills.types import SKILL_MD_FILE, SecretRequirement, Skill, SkillCategory
+from deerflow.skills.tool_policy import StrictToolScope
+from deerflow.skills.types import SKILL_MD_FILE, SecretRequirement, Skill, SkillCategory, SkillToolPolicy
 from deerflow.utils.messages import get_original_user_content_text, is_real_user_message
 
 if TYPE_CHECKING:
@@ -90,6 +91,8 @@ class _Activation:
     remaining_text: str
     editable: bool
     required_secrets: tuple[SecretRequirement, ...] = ()
+    # The enforced allowlist of a ``tool-policy: strict`` skill, else ``None``.
+    strict_tools: tuple[str, ...] | None = None
     additional_activations: tuple[_Activation, ...] = ()
 
 
@@ -122,6 +125,45 @@ def is_slash_skill_activation_reminder(message: object) -> bool:
 
 def _is_user_activation_target(message: object) -> bool:
     return is_real_user_message(message)
+
+
+def _strict_tools(skill: Skill) -> tuple[str, ...] | None:
+    return (skill.allowed_tools or ()) if skill.tool_policy is SkillToolPolicy.STRICT else None
+
+
+def _activation_reference_names(target: HumanMessage) -> list[str]:
+    """Skill names a user message explicitly activates; malformed references yield none."""
+    explicit_names = target.additional_kwargs.get("skill_references")
+    if explicit_names is None or explicit_names == []:
+        reference = parse_slash_skill_reference(get_original_user_content_text(target.content, target.additional_kwargs))
+        return [reference.name] if reference is not None else []
+    names: list[str] = []
+    if isinstance(explicit_names, list) and 1 <= len(explicit_names) <= 16:
+        for name in explicit_names:
+            reference = parse_slash_skill_reference(f"/{name}") if isinstance(name, str) else None
+            if reference is not None and reference.name == name:
+                names.append(name)
+    return names
+
+
+def activated_skill_names(messages: list) -> list[str]:
+    """Skill names the latest real user message explicitly activates (no storage I/O)."""
+    target = next((message for message in reversed(messages) if _is_user_activation_target(message)), None)
+    return _activation_reference_names(target) if target is not None else []
+
+
+def recorded_strict_tool_scope(run_context: object) -> tuple[bool, StrictToolScope | None]:
+    """``(recorded, scope)`` for the skills this run activated.
+
+    The record outlives a mid-run user message without a slash command, so
+    steering a run cannot lift the policy. It is an in-process object, which a
+    caller-supplied (JSON) run context cannot forge.
+    """
+    recorded = run_context.get(_SLASH_SKILL_ACTIVATION_RUN_KEY) if isinstance(run_context, dict) else None
+    if not isinstance(recorded, _RecordedActivation):
+        return False, None
+    items = (recorded.activation, *recorded.activation.additional_activations)
+    return True, StrictToolScope.combine({item.skill_name: item.strict_tools for item in items})
 
 
 class SkillActivationMiddleware(AgentMiddleware):
@@ -221,18 +263,7 @@ class SkillActivationMiddleware(AgentMiddleware):
         messages = list(request.messages)
         for index in range(len(messages) - 1, -1, -1):
             if _is_user_activation_target(messages[index]):
-                content = get_original_user_content_text(messages[index].content, messages[index].additional_kwargs)
-                explicit_names = messages[index].additional_kwargs.get("skill_references")
-                if explicit_names is not None and explicit_names != []:
-                    if isinstance(explicit_names, list) and 1 <= len(explicit_names) <= 16:
-                        for name in explicit_names:
-                            reference = parse_slash_skill_reference(f"/{name}") if isinstance(name, str) else None
-                            if reference is not None and reference.name == name:
-                                names.append(name)
-                else:
-                    reference = parse_slash_skill_reference(content)
-                    if reference is not None:
-                        names.append(reference.name)
+                names = _activation_reference_names(messages[index])
                 break
         state = getattr(request, "state", None) or {}
         try:
@@ -290,6 +321,22 @@ class SkillActivationMiddleware(AgentMiddleware):
         if self._app_config is not None:
             return get_or_new_skill_storage(app_config=self._app_config)
         return get_or_new_skill_storage()
+
+    def load_strict_tool_scope(self, skill_names: list[str]) -> StrictToolScope | None:
+        """Read the policy of explicitly activated skills from storage (blocking).
+
+        Used when the run holds no activation record: a run that resumes an
+        approval pause dispatches the pending tool call before its first model
+        call. Enabled state and ``skill:activate`` are not re-checked, because
+        this result only narrows tools. A skill that cannot be read has an
+        unknown policy and therefore permits no business tool.
+        """
+        try:
+            skills = {skill.name: skill for skill in self._storage().load_skills(enabled_only=False)}
+        except Exception:
+            logger.exception("Failed to load activated skills for tool-policy enforcement")
+            skills = {}
+        return StrictToolScope.combine({name: _strict_tools(skills[name]) if name in skills else () for name in skill_names})
 
     @staticmethod
     def _read_skill_content(skill_file: Path, skills_root: Path, *, storage: SkillStorage | None = None) -> str:
@@ -375,6 +422,7 @@ class SkillActivationMiddleware(AgentMiddleware):
                 remaining_text=resolved.remaining_text,
                 editable=editable,
                 required_secrets=tuple(resolved.skill.required_secrets or ()),
+                strict_tools=_strict_tools(resolved.skill),
             )
         )
 
@@ -554,6 +602,7 @@ Follow this skill before choosing a general workflow. Load supporting resources 
                     "category": activation.category,
                     "path": activation.container_file_path,
                     "content_hash": activation.content_hash,
+                    **({"tool_policy": "strict", "allowed_tools": sorted(activation.strict_tools)} if activation.strict_tools is not None else {}),
                 },
             )
         except Exception:

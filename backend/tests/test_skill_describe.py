@@ -1,5 +1,6 @@
 """Tests for describe_skill tool and skill index prompt rendering."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,7 @@ from deerflow.skills.describe import (
     build_skill_search_setup,
     get_skill_index_prompt_section,
 )
-from deerflow.skills.types import Skill, SkillCategory
+from deerflow.skills.types import Skill, SkillCategory, SkillToolPolicy
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
@@ -73,6 +74,11 @@ def test_render_no_allowed_tools_shows_not_declared(sample_skills: list[Skill]):
     no_tools = [s for s in sample_skills if s.allowed_tools is None]
     rendered = _render_skill_metadata(no_tools[:1], "/mnt/skills")
     assert "Allowed tools (compatibility metadata, not enforced): (not declared)" in rendered
+
+
+def test_render_strict_skill_states_when_its_tools_are_enforced():
+    strict = replace(_make_skill("release", "Publish a release", allowed_tools=("bash",)), tool_policy=SkillToolPolicy.STRICT)
+    assert "Allowed tools (enforced after slash activation): bash" in _render_skill_metadata([strict], "/mnt/skills")
 
 
 def test_render_multiple_skills(sample_skills: list[Skill]):

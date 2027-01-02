@@ -51,7 +51,7 @@ def validate_skill(skill_path):
     # rules in backend/packages/harness/deerflow/skills/validation.py: a skill
     # that the runtime accepts must not be rejected here before packaging.
     ALLOWED_PROPERTIES = {
-        'name', 'description', 'license', 'allowed-tools', 'argument-hint',
+        'name', 'description', 'license', 'allowed-tools', 'tool-policy', 'argument-hint',
         'required-secrets', 'secrets-autonomous', 'metadata', 'compatibility',
         'version', 'author',
     }
@@ -143,6 +143,17 @@ def validate_skill(skill_path):
                     return False, "allowed-tools cannot contain empty tool names"
         else:
             return False, "allowed-tools must be a space-separated string or list of strings"
+
+    # Same rules as parse_tool_policy in the runtime parser.
+    tool_policy = frontmatter.get('tool-policy')
+    if tool_policy is not None and tool_policy not in ('advisory', 'strict'):
+        return False, "tool-policy must be 'advisory' or 'strict'"
+    if tool_policy == 'strict':
+        if allowed_tools is None:
+            return False, "tool-policy: strict requires allowed-tools"
+        names = allowed_tools.split() if isinstance(allowed_tools, str) else [item.strip() for item in allowed_tools]
+        if any(re.search(r'[\s()]', name) for name in names):
+            return False, "tool-policy: strict requires plain tool names in allowed-tools; scoped patterns cannot be enforced"
 
     # Validate the DeerFlow-specific declarations with the same shapes the
     # runtime validator enforces, so a malformed skill fails before packaging.
