@@ -18,6 +18,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
 
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
+from deerflow.config.subagents_config import SubagentsAppConfig
 from deerflow.sandbox.security import LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE
 from deerflow.sandbox.skill_view import (
     SHARED_THREAD_SKILL_VIEW_KEY,
@@ -1882,7 +1883,7 @@ def test_task_tool_runtime_none_passes_groups_none(monkeypatch):
     monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: events.append)
     monkeypatch.setattr(task_tool_module.asyncio, "sleep", _no_sleep)
     monkeypatch.setattr("deerflow.tools.get_available_tools", get_available_tools)
-    fallback_app_config = SimpleNamespace(models=[SimpleNamespace(name="default-model")])
+    fallback_app_config = SimpleNamespace(models=[SimpleNamespace(name="default-model")], subagents=SubagentsAppConfig())
     monkeypatch.setattr(task_tool_module, "get_app_config", lambda: fallback_app_config)
 
     output = _run_task_tool(
@@ -1950,7 +1951,7 @@ def test_task_tool_inherit_model_resolves_app_config_off_loop(monkeypatch):
 
     def record_get_app_config():
         caller_threads.append(threading.get_ident())
-        return SimpleNamespace(models=[SimpleNamespace(name="default-model")])
+        return SimpleNamespace(models=[SimpleNamespace(name="default-model")], subagents=SubagentsAppConfig())
 
     class DummyExecutor:
         def __init__(self, **kwargs):
@@ -4414,7 +4415,6 @@ def test_parallel_task_choices_do_not_mutate_parent_or_shared_config(monkeypatch
 def _preflight(**overrides):
     kwargs = {
         "subagent_type": "general-purpose",
-        "context_mode": "isolated",
         "runtime_app_config": None,
         "allowed_subagents": None,
     }
@@ -4423,18 +4423,14 @@ def _preflight(**overrides):
 
 
 def test_preflight_resolves_catalog_after_guards(monkeypatch):
-    """Illegal context_mode must short-circuit before the catalog store lookup.
-
-    This guards against the regression where catalog discovery was hoisted out
-    of the helper and ran before any guard, so a typo in context_mode could
-    hit the managed-subagent store instead of returning failed."""
     get_names = MagicMock(return_value=["general-purpose"])
     monkeypatch.setattr(task_tool_module, "get_available_subagent_names", get_names)
 
-    config, error = _preflight(context_mode="thread")
+    result = _run_task_tool(runtime=_make_runtime(app_config=SimpleNamespace(custom_agents={})), prompt="lookup", subagent_type="general-purpose", tool_call_id="bad-mode", context_mode="thread")
 
-    assert config is None
-    assert error == "Unknown context_mode 'thread'. Use isolated or snapshot."
+    message = _task_tool_message(result)
+    assert message.additional_kwargs[SUBAGENT_STATUS_KEY] == "failed"
+    assert message.additional_kwargs[SUBAGENT_ERROR_KEY] == "Unknown context_mode 'thread'. Use isolated or snapshot."
     get_names.assert_not_called()
 
 
@@ -4449,16 +4445,34 @@ def test_preflight_returns_the_resolved_config_on_success(monkeypatch):
     assert config is resolved
 
 
-def test_preflight_rejects_unknown_context_mode(monkeypatch):
+def test_preflight_rejects_unknown_context_mode(tmp_path, monkeypatch):
+    from deerflow.config import app_config
+    from deerflow.runtime.runs.input_control import RunInputControl
+    from deerflow.runtime.runs.inputs import INPUT_CONTEXT_KEY, RunInputs
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    # A direct caller can bypass schema validation. Neither a missing host
+    # config nor a pending child receipt should hide the original input error.
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(tmp_path / "missing.yaml"))
+    monkeypatch.setattr(app_config, "_app_config", None)
+    monkeypatch.setattr(app_config, "_app_config_source", None)
     get_config = MagicMock()
+    get_names = MagicMock()
     monkeypatch.setattr(task_tool_module, "get_subagent_config", get_config)
+    monkeypatch.setattr(task_tool_module, "get_available_subagent_names", get_names)
+    runtime = _make_runtime()
+    control = RunInputControl(RunInputs(MemoryRunStore(), "run", "owner", "worker"), agent_runs=None, thread_id=runtime.context["thread_id"], checkpointer=None)
+    runtime.context[INPUT_CONTEXT_KEY] = control
+    pending = control.child("bad-mode")
 
-    config, error = _preflight(context_mode="thread")
+    result = _run_task_tool(runtime=runtime, prompt="lookup", subagent_type="general-purpose", tool_call_id="bad-mode", context_mode="thread")
 
-    assert config is None
-    assert error == "Unknown context_mode 'thread'. Use isolated or snapshot."
-    # The cheapest guard must fail before any registry lookup.
+    message = _task_tool_message(result)
+    assert message.id == pending.result_id
+    assert message.additional_kwargs[SUBAGENT_STATUS_KEY] == "failed"
+    assert message.additional_kwargs[SUBAGENT_ERROR_KEY] == "Unknown context_mode 'thread'. Use isolated or snapshot."
     get_config.assert_not_called()
+    get_names.assert_not_called()
 
 
 def test_preflight_rejects_bash_when_host_bash_is_disabled(monkeypatch):

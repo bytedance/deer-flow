@@ -99,10 +99,17 @@ def action_fingerprint(descriptor: dict, arguments: dict, policy_digest: str) ->
     return digest({"tool": descriptor, "arguments": arguments, "policy": policy_digest})
 
 
-def is_routine_tool(descriptor: dict, tool: Any) -> bool:
+def is_routine_tool(descriptor: dict, tool: Any, *, shared_task_policy: HitlApprovalConfig | None = None) -> bool:
     """Only concrete host implementations qualify; remote read-only hints do not."""
     if descriptor["source"].get("mcp_server") or descriptor["source"].get("namespace"):
         return False
+    if descriptor["name"] == "task":
+        from deerflow.tools.builtins.task_tool import assembled_task_config
+
+        # SDK callers can pass a preassembled tool to an independent reviewer.
+        # Both the middleware and the winning task must share the host policy.
+        config = assembled_task_config(tool)
+        return config is not None and config.hitl_approval.enabled and config.hitl_approval == shared_task_policy
     implementation = descriptor["implementation"]
     trusted = {
         "deerflow.sandbox.tools:ls_tool",
@@ -110,7 +117,6 @@ def is_routine_tool(descriptor: dict, tool: Any) -> bool:
         "deerflow.sandbox.tools:grep_tool",
         "deerflow.sandbox.tools:read_file_tool",
         "deerflow.tools.builtins.clarification_tool:ask_clarification_tool",
-        "deerflow.tools.builtins.task_tool:task_tool",
         "deerflow.tools.builtins.view_image_tool:_view_image",
         "deerflow.tools.builtins.present_file_tool:present_file_tool",
     }

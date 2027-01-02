@@ -600,6 +600,55 @@ Native workers support per-subagent `thinking_enabled` and `reasoning_effort` th
 
 For example, independent read-only research can run concurrently when the wall-clock savings outweigh duplicated discovery and synthesis cost, while a repository refactor with shared files and sequential test feedback remains with the lead agent. When `max_concurrent_subagents` is `1`, parallel and multi-batch routing guidance is disabled; delegation remains available only for material specialist or context-isolation benefit.
 
+## Select MCP tools for a direct task
+
+By default, a subagent inherits the lead agent's MCP selection. To let a
+specialist use an installation that the lead does not bind, enable independent
+selection in the operator's `config.yaml`.
+
+```yaml
+subagents:
+  independent_mcp_enabled: true
+  agents:
+    general-purpose:
+      mcp_plugins: []
+  custom_agents:
+    tickets:
+      description: Look up support tickets
+      system_prompt: Search tickets and report their status.
+      mcp_plugins: ["ticket-desk"]
+```
+
+With `mcp_plugins: []` on the lead, only the `tickets` worker in this example
+can see tools from the installation with ID `ticket-desk`. Use the same stable
+installation IDs as for the lead. Omit the field or use `null` to inherit,
+use `[]` to select none, or list IDs to replace the inherited selection.
+A non-null `subagents.agents.<name>.mcp_plugins` overrides the custom definition,
+including when the override is empty. Unknown, disabled or ambiguous IDs
+contribute no tools.
+
+Selection uses the caller's deployment and personal MCP catalog. The caller's
+identity, host authorization, approvals and per-agent credential checks still
+apply. If you set `tools`, include the exact MCP tool names there too.
+`disallowed_tools` takes precedence.
+
+In a direct SDK graph built with `create_deerflow_agent`, an injected Ask
+policy reviews delegation before the worker starts. This includes a native
+task supplied through `tools`, even if its worker uses the same policy or has
+approvals disabled. Approving delegation does not approve the worker's own
+tool calls. In a normally assembled lead, the native task keeps its routine
+status under the shared policy unless the operator requires review of `task`.
+
+Resuming a paused SDK graph starts a new invocation. A bound runtime keeps
+its configuration. Without a binding or request configuration, the SDK
+reads the process defaults again. If the effective installation IDs have
+changed, the previous approval no longer authorizes the task.
+
+This setting applies to direct `task` calls for built-in and YAML-defined
+subagents. Managed definitions, nested calls and `batch_task` keep their
+existing behavior. Set `independent_mcp_enabled: false` to restore inheritance
+without removing the lists.
+
 ## Tool restrictions
 
 Subagent `tools` allowlists and `disallowed_tools` denylists apply to middleware-declared tools as well as inherited tools, even when global authorization is disabled. Denylists take precedence; an empty allowlist excludes all middleware declarations.

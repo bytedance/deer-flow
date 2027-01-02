@@ -6,6 +6,7 @@ import asyncio
 import copy
 import logging
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 from uuid import uuid4
 
@@ -162,8 +163,9 @@ class ToolApprovalMiddleware(AgentMiddleware):
     an entire delegated task to obtain a decision.
     """
 
-    def __init__(self, policy, *, app_config, reviewer=None, supports_resume=True, model_name=None):
+    def __init__(self, policy, *, app_config, reviewer=None, supports_resume=True, model_name=None, shared_task_policy: bool = False):
         self.policy = policy.model_copy(deep=True)
+        self._shared_task_policy = self.policy if shared_task_policy else None
         self.app_config = app_config
         self.reviewer = reviewer
         self.supports_resume = supports_resume
@@ -198,11 +200,43 @@ class ToolApprovalMiddleware(AgentMiddleware):
     async def aafter_model(self, state, runtime):
         return self.after_model(state, runtime)
 
+    async def _pin_task_config(self, request):
+        if request.tool_call["name"] != "task":
+            return request
+        from deerflow.tools.builtins.task_tool import is_host_task_tool, resolve_task_app_config, task_context
+
+        if not is_host_task_tool(request.tool):
+            return request
+        # Pin the execution snapshot for this invocation, independently of the reviewer.
+        context = task_context(request.runtime)
+        if not context.get("is_subagent"):
+            config = await resolve_task_app_config(context, tool=request.tool)
+            if config is not context.get("app_config"):
+                context = {**context, "app_config": config}
+        if context is request.runtime.context:
+            return request
+        return replace(request, runtime=replace(request.runtime, context=context))
+
+    def _operation_descriptor(self, request) -> dict:
+        descriptor = tool_descriptor(request.tool)
+        context = _context(request)
+        if descriptor["name"] == "task" and not context.get("is_subagent"):
+            from deerflow.tools.builtins.task_tool import is_host_task_tool, task_mcp_selection
+
+            # Compare the effective set across checkpoint recovery, including
+            # inheritance. Changing its source alone does not change the task.
+            target = request.tool_call["args"].get("subagent_type")
+            if isinstance(target, str) and is_host_task_tool(request.tool):
+                selected, _ = task_mcp_selection(target, context.get("app_config"), context, request.runtime.config.get("metadata", {}))
+                if selected is not None:
+                    descriptor["binding"] = digest([descriptor["binding"], sorted(set(selected))])
+        return descriptor
+
     async def _prepare(self, request) -> dict:
         context = _context(request)
         bridge = context.get(APPROVAL_RUNTIME_KEY)
         mode = bridge.mode if bridge is not None else resolve_mode(self.policy, context)
-        descriptor = tool_descriptor(request.tool)
+        descriptor = self._operation_descriptor(request)
         args = copy.deepcopy(request.tool_call["args"])
         fingerprint = action_fingerprint(descriptor, args, self.policy_digest)
         plan = {
@@ -236,7 +270,7 @@ class ToolApprovalMiddleware(AgentMiddleware):
                 return {**plan, "outcome": "allow", "reason": "The operator explicitly allows unattended operations."}
         if mode == "full" or name in self.policy.allow_tools:
             return {**plan, "outcome": "allow", "reason": "Allowed by the selected permission mode or operator rule."}
-        if name not in self.policy.tools and is_routine_tool(descriptor, request.tool):
+        if name not in self.policy.tools and is_routine_tool(descriptor, request.tool, shared_task_policy=self._shared_task_policy):
             return {**plan, "outcome": "allow", "reason": "Trusted host read or navigation tool."}
         if not self.policy.review_unknown_tools and name not in self.policy.tools:
             return {**plan, "outcome": "allow", "reason": "The operator limits review to explicitly selected tools."}
@@ -315,7 +349,7 @@ class ToolApprovalMiddleware(AgentMiddleware):
         context = _context(request)
         if plan["policy_digest"] != self.policy_digest or plan["owner"] != context.get("user_id") or plan["thread_id"] != context.get("thread_id"):
             return denial(request, "The policy or request owner changed while approval was pending.")
-        if plan["fingerprint"] != action_fingerprint(tool_descriptor(request.tool), request.tool_call["args"], self.policy_digest):
+        if plan["fingerprint"] != action_fingerprint(self._operation_descriptor(request), request.tool_call["args"], self.policy_digest):
             return denial(request, "The tool or its arguments changed after review.")
         bridge = context.get(APPROVAL_RUNTIME_KEY)
         if plan.get("basis") == "thread_grant" and (bridge is None or not await bridge.has_grant(plan["fingerprint"])):
@@ -380,6 +414,7 @@ class ToolApprovalMiddleware(AgentMiddleware):
             return await self._prepare(request)
 
         try:
+            request = await self._pin_task_config(request)
             plan = await prepare()
             decision = await self._decide(request, plan)
         except GraphBubbleUp:
@@ -397,6 +432,8 @@ class ToolApprovalMiddleware(AgentMiddleware):
             return asyncio.run(self._prepare(request))
 
         try:
+            if request.tool_call["name"] == "task":
+                request = asyncio.run(self._pin_task_config(request))
             plan = prepare().result()
             decision = asyncio.run(self._decide(request, plan))
         except GraphBubbleUp:
