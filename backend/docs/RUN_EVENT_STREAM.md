@@ -368,8 +368,14 @@ Schema. It is the authoritative field-level reference.
 | Memory audit | Filters run events to `context:memory` and compares `content_sha256`; full memory text is not duplicated into the event store. |
 | Workspace review | `GET /api/threads/{thread_id}/runs/{run_id}/workspace-changes` projects the latest `workspace_changes` payload. |
 
-The run-events endpoint combines all provided filters before applying the
-page limit. Older rows without a dispatch ID are only eligible when the
+The run-events endpoint checks `runs:read` and thread access on every page.
+The `after_seq` cursor only identifies where to resume. If the session
+remains valid but the user loses `runs:read`, the next request returns
+HTTP 403 before querying the event store. After access is restored, reuse
+the last successful cursor with the same task and dispatch filters.
+
+The endpoint combines all provided filters before applying the page limit.
+Older rows without a dispatch ID are only eligible when the
 `dispatch_message_id` filter is omitted.
 
 Extension-provided stores opt in by declaring the `dispatch_message_id` keyword
