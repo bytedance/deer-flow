@@ -22,6 +22,7 @@ from langchain_core.callbacks import AsyncCallbackManagerForLLMRun, CallbackMana
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
+from langgraph_sdk.sse import aiter_lines_raw, iter_lines_raw
 
 from deerflow.models.credential_loader import CodexCliCredential, load_codex_cli_credential
 from deerflow.utils.file_io import await_drained
@@ -404,7 +405,7 @@ class CodexChatModel(BaseChatModel):
         with httpx.Client(timeout=300) as client:
             with client.stream("POST", f"{CODEX_BASE_URL}/responses", headers=headers, json=payload) as resp:
                 resp.raise_for_status()
-                for line in resp.iter_lines():
+                for line in iter_lines_raw(resp):
                     data = self._parse_sse_data_line(line)
                     if data and collector.feed(data):
                         break
@@ -420,7 +421,7 @@ class CodexChatModel(BaseChatModel):
         try:
             async with client.stream("POST", f"{CODEX_BASE_URL}/responses", headers=headers, json=payload) as resp:
                 resp.raise_for_status()
-                async for line in resp.aiter_lines():
+                async for line in aiter_lines_raw(resp):
                     data = self._parse_sse_data_line(line)
                     if data and collector.feed(data):
                         break
@@ -429,8 +430,11 @@ class CodexChatModel(BaseChatModel):
         return collector.finish()
 
     @staticmethod
-    def _parse_sse_data_line(line: str) -> dict[str, Any] | None:
+    def _parse_sse_data_line(line: str | bytes | bytearray | memoryview) -> dict[str, Any] | None:
         """Parse a data line from the SSE stream, skipping terminal markers."""
+        # HTTPX's text line reader also splits on Unicode separators inside JSON strings.
+        if not isinstance(line, str):
+            line = str(line, "utf-8", errors="replace")
         if not line.startswith("data:"):
             return None
 

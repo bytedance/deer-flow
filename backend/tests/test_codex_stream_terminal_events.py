@@ -27,7 +27,7 @@ class EventStream(httpx.SyncByteStream, httpx.AsyncByteStream):
 
     def __iter__(self) -> Iterator[bytes]:
         for event in self.events:
-            yield f"data: {json.dumps(event)}\n\n".encode()
+            yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
         self.read_past_events = True
         if self.tail_error is not None:
             raise self.tail_error
@@ -282,6 +282,25 @@ def test_completed_response_without_usage_preserves_output(model, serve_events, 
     assert result.response_metadata["usage"] == {}
     assert result.response_metadata["model"] == "gpt-5.4"
     assert result.response_metadata["token_usage"] == {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    assert len(requests) == 1
+    assert stream.closed
+    assert not stream.read_past_events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invocation", ["invoke", "ainvoke"])
+@pytest.mark.parametrize("recover_streamed_output", [False, True])
+async def test_unicode_separators_inside_codex_output_are_not_sse_line_breaks(model, serve_events, invocation, recover_streamed_output):
+    text = "First\u2028second\u2029third\u0085last"
+    item = message_item(text)
+    events = [{"type": "response.output_item.done", "output_index": 0, "item": item}] if recover_streamed_output else []
+    events.append({"type": "response.completed", "response": {"status": "completed", "output": [] if recover_streamed_output else [item]}})
+    stream, requests = serve_events(events)
+    messages = [HumanMessage(content="Read the report")]
+
+    result = model.invoke(messages) if invocation == "invoke" else await model.ainvoke(messages)
+
+    assert result.content == text
     assert len(requests) == 1
     assert stream.closed
     assert not stream.read_past_events
