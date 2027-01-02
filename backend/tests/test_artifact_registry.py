@@ -1052,8 +1052,9 @@ def test_delimited_sandbox_path_keeps_a_literal_trailing_backslash(escaped):
     assert [ref["ref"] for ref in _detect_refs_in_text(f"Created {delimiter}{path}{delimiter}.")] == [path]
 
 
-def test_json_escaped_path_deduplicates_against_a_structured_reference():
-    path = "/mnt/user-data/outputs/quarterly report.pdf"
+@pytest.mark.parametrize("filename", ["quarterly report.pdf", "销售报告.pdf"])
+def test_json_escaped_path_deduplicates_against_a_structured_reference(filename):
+    path = f"/mnt/user-data/outputs/{filename}"
     message = ToolMessage(
         content=json.dumps(f'Created "{path}" successfully.'),
         tool_call_id="export-json",
@@ -1160,15 +1161,25 @@ def test_review_quote_wrappers_deduplicate_structured_refs_and_keep_order(opener
 
 
 @pytest.mark.parametrize("text_block", [False, True])
-def test_raw_json_text_preserves_a_quoted_sandbox_path(text_block):
-    path = "/mnt/user-data/outputs/quarterly report.pdf"
+@pytest.mark.parametrize("filename", ["quarterly report.pdf", "季度报告 📈.pdf"])
+def test_raw_json_text_preserves_a_quoted_sandbox_path(text_block, filename):
+    path = f"/mnt/user-data/outputs/{filename}"
     text = json.dumps({"message": f'Created "{path}" successfully.'})
     message = ToolMessage(content=[{"type": "text", "text": text}] if text_block else text, tool_call_id="export-json", name="export_report")
 
     entries = extract_artifacts_from_result(message, thread_id="demo")
 
     assert [entry["real_ref"] for entry in entries] == [path]
-    assert entries[0]["display_name"] == "quarterly report.pdf"
+    assert entries[0]["display_name"] == filename
+
+
+def test_json_sandbox_paths_decode_unicode_once_before_validation():
+    path = "/mnt/user-data/outputs/销售报告.pdf"
+    literal = r"/mnt/user-data/outputs/\u9500.pdf"
+    text = json.dumps({"files": [path, literal, "/mnt/user-data/outputs/a\u2028b.pdf"]})
+
+    assert [ref["ref"] for ref in _detect_refs_in_text(text)] == [path, literal]
+    assert [ref["ref"] for ref in _detect_refs_in_text(f'Created "{literal}".')] == [literal]
 
 
 @pytest.mark.parametrize(
