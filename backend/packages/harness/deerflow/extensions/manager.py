@@ -552,7 +552,12 @@ class ExtensionManager:
         """Return configured extensions in their deterministic load order."""
         from deerflow.extensions.loader import ExtensionSpec
 
-        _, plugins = self._read_plugins()
+        # Overlay installs do not require an operator config.yaml. Deployments
+        # without the overlay still report a missing config.
+        if _overlay_extension_enabled() and not self.config_path.is_file():
+            plugins: list[Any] = []
+        else:
+            _, plugins = self._read_plugins()
         configured: list[ConfiguredExtension] = []
         for plugin in plugins:
             spec = ExtensionSpec.model_validate(plugin)

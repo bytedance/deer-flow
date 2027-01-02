@@ -138,6 +138,23 @@ def _default_packages() -> dict[str, dict[str, object]]:
     }
 
 
+def _installer_with_entry_points(body: str):
+    """Fake installer that replaces the extension's ``entry_points.txt``."""
+    base = _installer(_default_packages(), [])
+
+    def run(command: list[str], cwd: Path) -> None:
+        base(command, cwd)
+        if "--no-deps" not in command:
+            return
+        target = Path(command[command.index("--target") + 1])
+        for dist_info in target.glob("*.dist-info"):
+            entry_points = dist_info / "entry_points.txt"
+            if entry_points.is_file():
+                entry_points.write_text(body, encoding="utf-8")
+
+    return run
+
+
 def _manifest(root: Path) -> dict:
     return json.loads((root / "manifest.json").read_text(encoding="utf-8"))
 
@@ -974,3 +991,49 @@ def test_provider_upgrade_ignores_unchanged_dependency_failures(overlay_env, tmp
     packages["demo-dep"]["version"] = "2.1"
     manager.upgrade("deerflow-extension-demo", yes=True)
     assert _manifest(overlay_env)["extensions"][0]["dependencies"] == {"demo-dep": "2.1"}
+
+
+def test_overlay_entry_point_name_keeps_case_against_config(overlay_env, tmp_path, monkeypatch):
+    """``MyExt`` must not be lowercased into ``myext`` and skip the config.yaml conflict check."""
+    project, config_path = _write_project(
+        tmp_path,
+        "plugins:\n  - name: MyExt\n    package: deerflow-extension-baked\n    use: baked_extension:install\n    enabled: true\n",
+    )
+    monkeypatch.setattr(overlay, "_run_uv", _installer_with_entry_points("[deerflow.extensions]\nMyExt = deerflow_extension_demo:install\n"))
+    manager = ExtensionManager(project, config_path=config_path)
+
+    with pytest.raises(ValueError, match="MyExt"):
+        manager.install("deerflow-extension-demo==1.2.3", yes=True)
+
+    assert not (overlay_env / "manifest.json").exists()
+
+
+def test_overlay_entry_point_matches_importlib_metadata_semantics(overlay_env, tmp_path, monkeypatch):
+    """``[DEFAULT]`` stays its own group and ``%`` values are not interpolated."""
+    project, config_path = _write_project(tmp_path)
+    monkeypatch.setattr(
+        overlay,
+        "_run_uv",
+        _installer_with_entry_points("[DEFAULT]\nnote = 100%safe\nshared = other_extension:install\n\n[deerflow.extensions]\nMyExt = deerflow_extension_demo:install\n"),
+    )
+    manager = ExtensionManager(project, config_path=config_path)
+
+    installed = manager.install("deerflow-extension-demo==1.2.3", yes=True)
+
+    assert installed.name == "MyExt"
+    assert installed.use == "deerflow_extension_demo:install"
+    assert _manifest(overlay_env)["extensions"][0]["name"] == "MyExt"
+
+
+def test_list_configured_allows_missing_config_yaml_in_overlay_mode(overlay_env, tmp_path, monkeypatch):
+    project, config_path = _write_project(tmp_path)
+    config_path.unlink()
+    monkeypatch.setattr(overlay, "_run_uv", _installer(_default_packages(), []))
+    manager = ExtensionManager(project, config_path=config_path)
+    manager.install("deerflow-extension-demo==1.2.3", yes=True)
+
+    assert [item.name for item in manager.list_configured()] == ["demo"]
+
+    monkeypatch.delenv(overlay.OVERLAY_ENV)
+    with pytest.raises(FileNotFoundError, match="config not found"):
+        ExtensionManager(project, config_path=config_path).list_configured()
