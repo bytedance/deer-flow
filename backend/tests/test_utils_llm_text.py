@@ -175,6 +175,19 @@ def test_strip_think_blocks_preserves_indented_code_after_stripped_reasoning(tex
     assert strip_think_blocks(text, preserve_markdown_code=True) == expected
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("<think>one</think>    <think>attempt 1</think>Still working", "Still working"),
+        ("<think>one</think>\t<think>attempt 1</think>Still working", "Still working"),
+        ("Intro<think>a</think><think>b</think>\n    <think>attempt 2</think>Still working", "Intro\n    Still working"),
+        ("Intro<think>a</think>\n    <think>attempt 2</think>Still working", "Intro\n    Still working"),
+    ],
+)
+def test_strip_think_blocks_removes_thoughts_after_same_line_or_prose_lines(text: str, expected: str) -> None:
+    assert strip_think_blocks(text, preserve_markdown_code=True) == expected
+
+
 def test_reasoning_in_a_list_preserves_the_following_code_fence():
     text = "1. Example:<think>draft</think>\n    ~~~xml\n    <think>\n    ~~~\n\nDone"
     assert strip_think_blocks(text, preserve_markdown_code=True) == "1. Example:\n    ~~~xml\n    <think>\n    ~~~\n\nDone"

@@ -210,8 +210,24 @@ def strip_think_blocks(text: str, *, truncate_unclosed: bool = True, preserve_ma
             # column for the removed tag when the previous line has prose, without
             # inventing a paragraph before a root-level indented code block.
             prev = parts[-1] if parts else ""
-            last_line = prev.rsplit("\n", 1)[-1].rsplit("\r", 1)[-1]
-            prefix = prev + "x" if last_line.strip() else prev
+            # Text emitted before this tag, including the gap since the last removal.
+            before = "".join(parts) + text[start : match.start()]
+            line_start = max(before.rfind("\n"), before.rfind("\r")) + 1
+            if before[line_start:].strip():
+                # Prose earlier on the same line: keep the removed tag's column.
+                keep_column = True
+            elif line_start == 0:
+                # First line: same line as an earlier removed tag when something was removed.
+                keep_column = bool(parts)
+            else:
+                # The tag starts its own line: only a blank preceding line makes it
+                # root-level indented code; prose on the preceding line does not.
+                prev_end = line_start - 1
+                if before[prev_end] == "\n" and prev_end > 0 and before[prev_end - 1] == "\r":
+                    prev_end -= 1
+                prev_start = max(before.rfind("\n", 0, prev_end), before.rfind("\r", 0, prev_end)) + 1
+                keep_column = bool(before[prev_start:prev_end].strip())
+            prefix = prev + "x" if keep_column and parts else prev
             match = _markdown_think_open(text, start, match, prefix)
             if match is None:
                 break
