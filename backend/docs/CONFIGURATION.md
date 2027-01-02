@@ -1283,6 +1283,20 @@ The reader receives an accepted URL exactly as supplied, including encoded paths
 and repeated query parameters such as `tag[]=api&tag[]=guides`. The reader
 resolves the hostname in its own network.
 
+#### Blood Browser fetch
+
+Use [Blood Browser](https://github.com/context-dot-dev/blood-browser) (a lightweight 26 MB standalone browser) as the `web_fetch` provider to render JavaScript pages into Markdown via `blood-browser serve` (`server_url` / `BLOOD_BROWSER_URL`) or the `blood-browser` CLI (`blood_path` / `BLOOD_BROWSER_PATH`):
+
+```yaml
+tools:
+  - name: web_fetch
+    group: web
+    use: deerflow.community.blood_browser.tools:web_fetch_tool
+    timeout: 30
+    max_chars: 4096
+    # server_url: http://127.0.0.1:9222
+```
+
 #### Jina fetch retries
 
 Jina's `web_fetch` keeps one attempt by default. Configure retries on its existing
