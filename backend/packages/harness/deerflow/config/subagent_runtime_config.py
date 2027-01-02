@@ -12,6 +12,10 @@ class SubagentRuntimeConfig(BaseModel):
         default=False,
         description="Persist native task checkpoint history through a loop-owned saver. Requires file-backed SQLite checkpoint storage and a Gateway restart.",
     )
+    batch_resume_enabled: bool = Field(
+        default=False,
+        description="Persist and resume durable batch_task checkpoints for retry-policy items across retries and Gateway restarts. Supports file-backed SQLite and PostgreSQL checkpoint storage and requires a Gateway restart.",
+    )
 
     max_running: int = Field(
         default=3,

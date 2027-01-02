@@ -438,12 +438,14 @@ class SubagentBatchService:
         dispatch_continuation=None,
         cancel_continuation=None,
         resolve_principal: Callable[[dict[str, Any]], Awaitable[Principal]] | None = None,
+        checkpoint_runtime: Any | None = None,
     ) -> None:
         self._repository = repository
         self._config = config
         self._runtime_config = runtime_config
         self._app_config = app_config
         self._execution_capacity = execution_capacity
+        self._checkpoint_runtime = checkpoint_runtime
         # One worker owns one generation, including recovered durable items.
         # Never persist this Python object in the serializable execution_spec.
         self._extensions = extensions if extensions is not None else get_loaded_extensions()
@@ -1131,6 +1133,18 @@ class SubagentBatchService:
                 executor_kwargs[THREAD_INCARNATION_CONTEXT_KEY] = spec[THREAD_INCARNATION_CONTEXT_KEY]
             if view_pin is not None:
                 executor_kwargs["parent_sandbox_skills"] = view_pin.skills
+            if not conservative and getattr(self._runtime_config, "batch_resume_enabled", False) is True:
+                from deerflow.subagents.checkpoints import BatchResumeKey
+
+                executor_kwargs["batch_resume"] = BatchResumeKey(
+                    thread_id=batch["thread_id"],
+                    batch_id=batch["id"],
+                    item_id=item_id,
+                    retry_generation=int(item.get("retry_generation") or 0),
+                    recovery_policy="retry",
+                )
+                if self._checkpoint_runtime is not None:
+                    executor_kwargs["batch_checkpoint_runtime"] = self._checkpoint_runtime
             executor = SubagentExecutor(
                 config=config,
                 tools=tools,
