@@ -145,6 +145,10 @@ _CJK_SEARCH_RE = re.compile(rf"[{_CJK_KANA_CLASS}\uac00-\ud7a3]")
 _TOKEN_RE = re.compile(rf"(?P<cjk>[{_CJK_KANA_CLASS}]+)|(?P<word>(?:(?![{_CJK_KANA_CLASS}])[\w./:-])+)")
 _BASH_NOISE_FLAGS = frozenset({"-q", "-v", "-vv", "-vvv", "-s", "-x", "--quiet", "--verbose", "--no-header"})
 _BASH_NOISE_PREFIXES = ("--tb=", "--color=", "-k")
+# `2>&1` whole, and the `2` of `2>/dev/null`. A shell reads digits as a descriptor
+# only where a word starts, so the `1` of `--fold=1>&2` stays an argument.
+_BASH_FD_RE = re.compile(r"(?:(?<![^\s;|&()])\d+)?>&(?:\d+|-)(?![\w./:-])|(?<![^\s;|&()])\d+(?=>>?\s*/dev/null)")
+_BASH_TARGET_WORD_RE = re.compile(r"[\w./:-]+")
 
 type _RunScopeKey = tuple[str, str | None]
 type _FileVersions = frozenset[tuple[str, str]]
@@ -369,6 +373,12 @@ def _tokenize_jitter_text(raw: str) -> frozenset[str]:
     return frozenset(tokens)
 
 
+def _normalize_bash_command(command: str) -> str:
+    """Drop the words that change only what a command prints, and extra whitespace."""
+    parts = _BASH_FD_RE.sub(" ", command).split()
+    return " ".join(part for part in parts if part not in _BASH_NOISE_FLAGS and not part.startswith(_BASH_NOISE_PREFIXES))
+
+
 def _extract_jitter_feature(tool_calls: Sequence[dict]) -> tuple[str, frozenset[str]] | None:
     """Extract normalized (tool_name, token_set) for single-tool jitter detection."""
     if len(tool_calls) != 1:
@@ -390,9 +400,7 @@ def _extract_jitter_feature(tool_calls: Sequence[dict]) -> tuple[str, frozenset[
             return None
         raw = f"{parsed.netloc} {parsed.path}"
     elif name in _BASH_TOOL_NAMES:
-        cmd = str(args.get("command") or "")
-        kept = [part for part in cmd.split() if part not in _BASH_NOISE_FLAGS and not any(part.startswith(prefix) for prefix in _BASH_NOISE_PREFIXES)]
-        raw = " ".join(kept)
+        raw = _normalize_bash_command(str(args.get("command") or ""))
     else:
         raw = f"{args.get('path', '')} {args.get('pattern', '')}"
 
@@ -408,13 +416,16 @@ def _extract_target_signature(tool_calls: Sequence[dict]) -> str | None:
         return None
     tc = tool_calls[0]
     name = str(tc.get("name") or "")
-    args, _ = _normalize_tool_call_args(tc.get("args", {}))
+    args, fallback_key = _normalize_tool_call_args(tc.get("args", {}))
     if name in _FILE_WRITE_TOOLS or name == "read_file":
         path = _tool_file_path(tc)
         return f"{name}:{path}" if path else None
     if name in _BASH_TOOL_NAMES:
-        feat = _extract_jitter_feature(tool_calls)
-        return f"bash:{' '.join(sorted(feat[1]))}" if feat else None
+        # Requoting a command is still a retry, but unlike the jitter tokens the
+        # target keeps order, case and single characters: `--fold 1` is not `--fold 2`.
+        command = fallback_key or _normalize_bash_command(str(args.get("command") or ""))
+        words = _BASH_TARGET_WORD_RE.findall(command)
+        return f"bash:{' '.join(words)}" if words else None
     if name == "web_fetch":
         url = str(args.get("url") or "").rstrip("/")
         return f"web_fetch:{url}" if url else None
