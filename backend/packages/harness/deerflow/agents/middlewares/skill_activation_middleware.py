@@ -12,14 +12,16 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING, Any, override
 
 from deerflow_extension_api import ContentKind, provenance_kwargs
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.runtime import Runtime
 
 from deerflow.agents.middlewares.skill_usage import SKILL_USAGE_KEY, SKILL_USAGES_KEY, build_skill_usage, record_skill_usage
+from deerflow.agents.thread_state import SkillEntry, ThreadState
 from deerflow.authz.activation_decisions import ActivationDecisions
 from deerflow.runtime.events.catalog import (
     MIDDLEWARE_SKILL_ACTIVATION_TAG,
@@ -1035,6 +1037,55 @@ Follow this skill before choosing a general workflow. Load supporting resources 
         if isinstance(prepared, AIMessage):
             return prepared
         return self._stamp_usage(await handler(prepared), activation)
+
+    @override
+    def after_agent(self, state: ThreadState, runtime: Runtime) -> dict[str, Any] | None:
+        return self._persist_activated_skill_entries(state, runtime)
+
+    @override
+    async def aafter_agent(self, state: ThreadState, runtime: Runtime) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self._persist_activated_skill_entries, state, runtime)
+
+    def _persist_activated_skill_entries(self, state: ThreadState, runtime: Runtime) -> dict[str, Any] | None:
+        """Keep a slash-activated skill in ``skill_context`` for later turns.
+
+        Slash activation is request-scoped: the run context and the injected
+        reminder die with the request, so a follow-up user message lost the
+        skill's declared secrets and the sandbox command failed until the user
+        typed ``/name`` again (issue #9125). Persist a reference to the skill the
+        model already saw activated — never its body and never a secret value.
+        The next turn re-validates that reference against the live registry
+        (enabled, allowlist, ``skill:activate`` and the ``secrets-autonomous``
+        opt-out), so revocation and the opt-out keep working.
+
+        The persisted entry only feeds the thread's "loaded skills" membership;
+        the activation itself happened this turn, under this turn's decisions.
+        The channel reducer dedupes by path and keeps the cap.
+        """
+        context = getattr(runtime, "context", None)
+        recorded = context.get(_SLASH_SKILL_ACTIVATION_RUN_KEY) if isinstance(context, dict) else None
+        if not isinstance(recorded, _RecordedActivation):
+            return None
+        registry = self._load_skill_registry_by_path()
+        if not registry:
+            return None
+        entries: list[SkillEntry] = []
+        for activation in (recorded.activation, *recorded.activation.additional_activations):
+            path = posixpath.normpath(activation.container_file_path)
+            skill = registry.get(path)
+            if skill is None or not skill.enabled:
+                continue
+            entries.append(
+                {
+                    "name": skill.name,
+                    "path": path,
+                    "description": skill.description or "",
+                    "loaded_at": 0,
+                }
+            )
+        if not entries:
+            return None
+        return {"skill_context": entries}
 
 
 def note_slash_activation_answered(messages: list, run_context: object) -> None:
