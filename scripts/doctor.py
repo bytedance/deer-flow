@@ -265,7 +265,9 @@ def check_uv() -> CheckResult:
 
 def check_nginx() -> CheckResult:
     if shutil.which("nginx"):
-        out = _run(["nginx", "-v"]) or ""
+        out = _run(["nginx", "-v"])
+        if out is None:
+            return CheckResult("nginx", "fail", "nginx -v failed", fix="Run nginx -v in your terminal to see the error.")
         version = out.split("/", 1)[-1] if "/" in out else out
         return CheckResult("nginx", "ok", version)
     return CheckResult(

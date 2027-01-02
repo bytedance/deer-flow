@@ -158,7 +158,10 @@ def main() -> int:
     print("Checking nginx...")
     if shutil.which("nginx"):
         nginx_version_text = run_command(["nginx", "-v"])
-        if nginx_version_text and "/" in nginx_version_text:
+        if nginx_version_text is None:
+            print("  FAIL nginx -v failed")
+            failed = True
+        elif "/" in nginx_version_text:
             nginx_version = nginx_version_text.split("/", 1)[1]
             print(f"  OK nginx {nginx_version}")
         else:

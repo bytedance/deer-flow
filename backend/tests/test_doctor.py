@@ -133,6 +133,17 @@ class TestCheckPnpm:
         assert result.fix is not None
 
 
+class TestCheckNginx:
+    def test_fails_when_nginx_version_command_fails(self, monkeypatch):
+        monkeypatch.setattr(doctor.shutil, "which", lambda name: f"/fake/{name}")
+        monkeypatch.setattr(doctor, "_run", lambda cmd: None)
+
+        result = doctor.check_nginx()
+
+        assert result.status == "fail"
+        assert "nginx -v" in result.detail
+
+
 # ---------------------------------------------------------------------------
 # check_config_exists
 # ---------------------------------------------------------------------------
