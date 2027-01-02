@@ -482,16 +482,19 @@ disk until the agent reads them. Tell the agent when to read each file in
 > Before writing a shipping query, read `references/database-map.md` next to
 > this `SKILL.md` and use the table names it defines.
 
-Check the tool calls for the turn. If the skill path is
-`/mnt/skills/custom/shipping-sql-assistant/SKILL.md`, expect a call like
+Find the sandbox path on the `Location` line of `describe_skill` output.
+If it is `/mnt/skills/custom/shipping-sql-assistant/SKILL.md`, check the
+turn's tool calls for a read of the reference file:
 `read_file(path="/mnt/skills/custom/shipping-sql-assistant/references/database-map.md")`.
 Use the skill's advertised sandbox path, even if you can see the file in
 `skills_view` on the host.
 
 If `read_file` is unavailable, check the deployment's tool configuration and
 the agent's permissions. In `config.example.yaml`, `read_file` belongs to
-`file:read`. A custom agent with an explicit `tool_groups` allowlist needs
-that group. Adding `read_file` to the skill's `allowed-tools` cannot grant it.
+`file:read`. For a custom agent created in the UI or via the API, include
+`file:read` in any explicit `tool_groups` allowlist. For a subagent defined in
+`config.yaml`, list `read_file` by name in `subagents.custom_agents.<name>.tools`.
+Adding `read_file` to the skill's `allowed-tools` cannot grant it.
 
 The built-in `image-generation` skill supports Gemini, MiniMax,
 OpenAI-compatible Images APIs, and BytePlus Agent Plan (Seedream). Select
