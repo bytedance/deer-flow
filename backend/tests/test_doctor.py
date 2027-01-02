@@ -676,6 +676,17 @@ class TestCheckWebSearch:
         monkeypatch.setattr(youcom, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda name: SimpleNamespace(model_extra={"api_key": "your-tavily-api-key"})))
         assert youcom._resolve_tool_settings("web_search")[0] is None
 
+    def test_keenable_names_an_ignored_placeholder_in_config(self, tmp_path, monkeypatch):
+        """Keenable drops it and uses the keyless endpoint, so the status stays ok but the field is named."""
+        monkeypatch.delenv("KEENABLE_API_KEY", raising=False)
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text("config_version: 5\ntools:\n  - name: web_search\n    use: deerflow.community.keenable.tools:web_search_tool\n    api_key: your-tavily-api-key\n")
+
+        result = doctor.check_web_search(cfg)
+
+        assert result.status == "ok"
+        assert result.detail.endswith("; api_key in config holds the .env.example placeholder and is ignored")
+
     def test_tavily_with_env_template_placeholder_warns(self, tmp_path, monkeypatch):
         """The runtime drops an ``.env.example`` value, so doctor must not call it configured."""
         monkeypatch.setenv("TAVILY_API_KEY", "your-tavily-api-key")
