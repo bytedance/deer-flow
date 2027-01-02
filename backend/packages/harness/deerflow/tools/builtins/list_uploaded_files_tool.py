@@ -16,13 +16,12 @@ from pathlib import Path
 from stat import S_ISREG
 from typing import Annotated, Any
 
-from langchain.tools import tool
-from langgraph.config import get_config
-
 from deerflow.agents.middlewares.input_sanitization_middleware import neutralize_untrusted_tags
 from deerflow.config.paths import get_paths
 from deerflow.runtime.user_context import get_effective_user_id
-from deerflow.tools.types import Runtime
+from deerflow.tools.context import ToolExecutionContext
+from deerflow.tools.langgraph_adapter import context_tool
+from deerflow.tools.langgraph_adapter import resolve_tool_thread_id as _resolve_thread_id
 from deerflow.uploads.companions import companion_names
 from deerflow.uploads.manager import is_upload_staging_file
 from deerflow.utils.file_outline import extract_outline_for_file
@@ -61,24 +60,7 @@ def _format_omitted_summary(omitted: list[str]) -> str:
     return neutralize_untrusted_tags(", ".join(parts))
 
 
-def _resolve_thread_id(runtime: Runtime) -> str | None:
-    """Resolve the current thread id from runtime context or RunnableConfig."""
-    thread_id = runtime.context.get("thread_id") if runtime.context else None
-    if thread_id:
-        return thread_id
-
-    runtime_config = getattr(runtime, "config", None) or {}
-    thread_id = runtime_config.get("configurable", {}).get("thread_id")
-    if thread_id:
-        return thread_id
-
-    try:
-        return get_config().get("configurable", {}).get("thread_id")
-    except RuntimeError:
-        return None
-
-
-def _resolve_user_id(runtime: Runtime) -> str:
+def _resolve_user_id(runtime: ToolExecutionContext) -> str:
     """Resolve the current user id."""
     from deerflow.runtime.user_context import resolve_runtime_user_id
 
@@ -132,7 +114,7 @@ def _matches_filters(
 def _list_uploaded_files_impl(
     include_outline: bool | list[str] = False,
     max_results: int = _DEFAULT_MAX_RESULTS,
-    runtime: Runtime | None = None,
+    runtime: ToolExecutionContext | None = None,
     *,
     query: str | None = None,
     extensions: list[str] | None = None,
@@ -294,9 +276,9 @@ def _list_uploaded_files_impl(
     return result
 
 
-@tool
+@context_tool()
 def list_uploaded_files(
-    runtime: Runtime,
+    runtime: ToolExecutionContext,
     include_outline: Annotated[
         bool | list[str],
         "Control which files get their document outline (headings/preview) returned. "

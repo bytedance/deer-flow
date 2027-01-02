@@ -5,15 +5,14 @@ import tempfile
 from pathlib import Path
 
 from langchain_core.messages import ToolMessage
-from langchain_core.tools import tool
-from langgraph.types import Command
 
 from deerflow.config.agents_config import SOUL_FILENAME, validate_agent_name
 from deerflow.config.paths import get_paths
 from deerflow.knowledge_scope import canonicalize_knowledge_scope
 from deerflow.persistence.agents import get_agent_store
 from deerflow.runtime.user_context import resolve_runtime_user_id
-from deerflow.tools.types import Runtime
+from deerflow.tools.context import ToolExecutionContext, ToolStateUpdate
+from deerflow.tools.langgraph_adapter import context_tool
 from deerflow.utils.atomic_write import cleanup_failed_atomic_write
 
 logger = logging.getLogger(__name__)
@@ -54,13 +53,13 @@ def _publish_text(target: Path, text: str) -> None:
             cleanup_failed_atomic_write(temporary)
 
 
-@tool(parse_docstring=True)
+@context_tool(parse_docstring=True)
 def setup_agent(
     soul: str,
     description: str,
-    runtime: Runtime,
+    runtime: ToolExecutionContext,
     skills: list[str] | None = None,
-) -> Command:
+) -> ToolStateUpdate:
     """Setup the custom DeerFlow agent.
 
     Args:
@@ -77,7 +76,7 @@ def setup_agent(
     # together with the upstream agent_name fix, prevents the global default
     # SOUL.md from being overwritten with empty content.
     if not soul or not soul.strip():
-        return Command(
+        return ToolStateUpdate(
             update={
                 "messages": [
                     ToolMessage(
@@ -126,7 +125,7 @@ def setup_agent(
             _publish_text(paths.base_dir / SOUL_FILENAME, soul)
 
         logger.info(f"[agent_creator] Created agent '{agent_name}'")
-        return Command(
+        return ToolStateUpdate(
             update={
                 "created_agent_name": agent_name,
                 "messages": [ToolMessage(content=f"Agent '{agent_name}' created successfully!", tool_call_id=runtime.tool_call_id)],
@@ -135,4 +134,4 @@ def setup_agent(
 
     except Exception as e:
         logger.error(f"[agent_creator] Failed to create agent '{agent_name}': {e}", exc_info=True)
-        return Command(update={"messages": [ToolMessage(content=f"Error: {e}", tool_call_id=runtime.tool_call_id)]})
+        return ToolStateUpdate(update={"messages": [ToolMessage(content=f"Error: {e}", tool_call_id=runtime.tool_call_id)]})

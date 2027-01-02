@@ -8,15 +8,12 @@ import time
 import uuid
 from contextvars import ContextVar
 from dataclasses import replace
-from functools import partial
+from functools import partial, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
-from langchain.tools import InjectedToolCallId, tool
 from langchain_core.callbacks import BaseCallbackManager
 from langchain_core.messages import ToolMessage
-from langgraph.config import get_stream_writer
-from langgraph.types import Command
 from pydantic import Field
 
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
@@ -55,8 +52,9 @@ from deerflow.subagents.status_contract import (
     format_subagent_result_message,
     make_subagent_additional_kwargs,
 )
+from deerflow.tools.context import ToolExecutionContext, ToolStateUpdate
+from deerflow.tools.langgraph_adapter import context_tool
 from deerflow.tools.sync import make_sync_tool_wrapper
-from deerflow.tools.types import Runtime
 from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, resolve_trace_id
 from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.custom_events import aemit_custom_event
@@ -415,7 +413,7 @@ def _cleanup_poll_budget(timeout_seconds: int) -> int:
 
 
 async def _finalize_interrupted_subagent(
-    runtime: Runtime,
+    runtime: ToolExecutionContext,
     execution_id: str,
     trace_id: str,
     max_polls: int,
@@ -659,6 +657,7 @@ def bind_task_tool(
     if original_coroutine is None:  # pragma: no cover - task_tool is async by contract
         raise RuntimeError("task tool has no async implementation")
 
+    @wraps(original_coroutine)
     async def bound_coroutine(**kwargs):
         capacity_token = _explicit_execution_capacity.set(execution_capacity)
         config_token = _explicit_app_config.set(app_config)
@@ -680,7 +679,7 @@ def bind_task_tool(
 
 
 def _schedule_deferred_subagent_cleanup(
-    runtime: Runtime,
+    runtime: ToolExecutionContext,
     execution_id: str,
     trace_id: str,
     max_polls: int,
@@ -890,7 +889,7 @@ def _task_result_command(
     receipt_verdict: dict | None = None,
     acceptance_verdict: dict | None = None,
     knowledge_sources: list[dict] | None = None,
-) -> Command:
+) -> ToolStateUpdate:
     content, metadata_error = format_subagent_result_message(status, result=result, error=error, stop_reason=stop_reason)
     if acceptance_verdict is not None:
         # RFC #4651 PR4: the rendered checklist rides the model-visible result
@@ -906,7 +905,7 @@ def _task_result_command(
         else:
             # Preserve the native RAGFlow envelope for existing history and batch readers.
             artifact = {**artifact, "retrieval_sources": unified_artifact["knowledge_sources"], "knowledge_sources_version": 1}
-    return Command(
+    return ToolStateUpdate(
         update={
             "messages": [
                 ToolMessage(
@@ -932,18 +931,17 @@ def _task_result_command(
     )
 
 
-@tool("task", parse_docstring=True)
+@context_tool("task", parse_docstring=True)
 async def task_tool(
-    runtime: Runtime,
+    runtime: ToolExecutionContext,
     prompt: str,
     subagent_type: str,
-    tool_call_id: Annotated[str, InjectedToolCallId],
     *,
     acceptance_criteria: Annotated[list[Annotated[str, Field(max_length=MAX_CRITERION_CHARS)]] | None, Field(max_length=MAX_ACCEPTANCE_CRITERIA)] = None,
     description: str = "",
     context_mode: Literal["isolated", "snapshot"] = "isolated",
     model_name: str | None = None,
-) -> str | Command:
+) -> str | ToolStateUpdate:
     """Delegate a bounded task to a specialized subagent in its own context.
 
     Delegate only when expected benefit clearly exceeds delegation overhead.
@@ -1067,11 +1065,11 @@ async def task_tool(
     # Scope assembly and the context copied to the child loop together.
     owner = resolve_runtime_owner(runtime)
     with bind_embedded_user(get_current_user(), owner, get_authenticated_user_id()):
-        return await _delegate_task(runtime, prompt, subagent_type, tool_call_id, user_id=owner, acceptance_criteria=acceptance_criteria, description=description, context_mode=context_mode, model_name=model_name)
+        return await _delegate_task(runtime, prompt, subagent_type, runtime.tool_call_id, user_id=owner, acceptance_criteria=acceptance_criteria, description=description, context_mode=context_mode, model_name=model_name)
 
 
 async def _delegate_task(
-    runtime: Runtime,
+    runtime: ToolExecutionContext,
     prompt: str,
     subagent_type: str,
     tool_call_id: str,
@@ -1081,7 +1079,7 @@ async def _delegate_task(
     description: str,
     context_mode: Literal["isolated", "snapshot"],
     model_name: str | None,
-) -> str | Command:
+) -> str | ToolStateUpdate:
     from deerflow.runtime.runs.input_control import run_input_control
 
     # The declared schema bounds the criteria, but a tool call can also reach
@@ -1402,7 +1400,7 @@ async def _delegate_task(
     try:
         if input_control is not None:
             input_control.bind_execution(tool_call_id, execution_id, dispatch_message_id=dispatch_message_id)
-        writer = get_stream_writer()
+        writer = runtime.stream_writer
         # Send Task Started message. This is a real await point (registered
         # handlers run here), so it belongs inside the guarded region: an emit
         # failure must take the same cooperative-cancel + deferred-cleanup

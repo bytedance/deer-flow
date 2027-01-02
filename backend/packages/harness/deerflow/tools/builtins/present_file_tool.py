@@ -1,37 +1,18 @@
 from pathlib import Path
-from typing import Annotated
 
-from langchain.tools import InjectedToolCallId, tool
 from langchain_core.messages import ToolMessage
-from langgraph.config import get_config
-from langgraph.types import Command
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, current_thread_file_path, get_paths
 from deerflow.runtime.user_context import resolve_runtime_user_id
-from deerflow.tools.types import Runtime
+from deerflow.tools.context import ToolExecutionContext, ToolStateUpdate
+from deerflow.tools.langgraph_adapter import context_tool
+from deerflow.tools.langgraph_adapter import resolve_tool_thread_id as _get_thread_id
 
 OUTPUTS_VIRTUAL_PREFIX = f"{VIRTUAL_PATH_PREFIX}/outputs"
 
 
-def _get_thread_id(runtime: Runtime) -> str | None:
-    """Resolve the current thread id from runtime context or RunnableConfig."""
-    thread_id = runtime.context.get("thread_id") if runtime.context else None
-    if thread_id:
-        return thread_id
-
-    runtime_config = getattr(runtime, "config", None) or {}
-    thread_id = runtime_config.get("configurable", {}).get("thread_id")
-    if thread_id:
-        return thread_id
-
-    try:
-        return get_config().get("configurable", {}).get("thread_id")
-    except RuntimeError:
-        return None
-
-
 def _normalize_presented_filepath(
-    runtime: Runtime,
+    runtime: ToolExecutionContext,
     filepath: str,
 ) -> str:
     """Normalize a presented file path to the `/mnt/user-data/outputs/*` contract.
@@ -86,12 +67,11 @@ def _normalize_presented_filepath(
     return f"{OUTPUTS_VIRTUAL_PREFIX}/{relative_path.as_posix()}"
 
 
-@tool("present_files", parse_docstring=True)
+@context_tool("present_files", parse_docstring=True)
 def present_file_tool(
-    runtime: Runtime,
+    runtime: ToolExecutionContext,
     filepaths: list[str],
-    tool_call_id: Annotated[str, InjectedToolCallId],
-) -> Command:
+) -> ToolStateUpdate:
     """Make files visible to the user for viewing and rendering in the client interface.
 
     When to use the present_files tool:
@@ -114,14 +94,14 @@ def present_file_tool(
     try:
         normalized_paths = [_normalize_presented_filepath(runtime, filepath) for filepath in filepaths]
     except ValueError as exc:
-        return Command(
-            update={"messages": [ToolMessage(f"Error: {exc}", tool_call_id=tool_call_id)]},
+        return ToolStateUpdate(
+            update={"messages": [ToolMessage(f"Error: {exc}", tool_call_id=runtime.tool_call_id)]},
         )
 
     # The merge_artifacts reducer will handle merging and deduplication
-    return Command(
+    return ToolStateUpdate(
         update={
             "artifacts": normalized_paths,
-            "messages": [ToolMessage("Successfully presented files", tool_call_id=tool_call_id)],
+            "messages": [ToolMessage("Successfully presented files", tool_call_id=runtime.tool_call_id)],
         },
     )

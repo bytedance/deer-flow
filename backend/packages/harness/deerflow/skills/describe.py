@@ -4,24 +4,17 @@ Builds the ``describe_skill`` tool as a closure over a :class:`SkillCatalog`.
 The tool returns structured metadata (description, allowed tools, file location)
 so the LLM can decide whether to ``read_file`` the full SKILL.md.
 
-Shares query forms, ``Command`` + ``ToolMessage`` return shape, and fail-safe
+Shares query forms, state updates with ``ToolMessage`` results, and fail-safe
 degradation with ``build_tool_search_tool`` from ``tool_search.py``. Skill
 queries intentionally rank literal intent terms rather than matching regexes.
 """
 
-from __future__ import annotations
-
 import html
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Annotated
 
 from langchain_core.messages import ToolMessage
-from langchain_core.tools import InjectedToolCallId
-from langgraph.types import Command
-
-if TYPE_CHECKING:
-    from langchain.tools import BaseTool
+from langchain_core.tools import BaseTool
 
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH
 from deerflow.skills.catalog import SkillCatalog
@@ -75,6 +68,11 @@ def build_describe_skill_tool(
     (authorization disabled) describes everything in the catalog.
     """
 
+    # The executor imports skills during initialization. Loading the tools
+    # package at module scope would import task_tool and re-enter the executor.
+    from deerflow.tools.context import ToolExecutionContext, ToolStateUpdate
+    from deerflow.tools.langgraph_adapter import context_tool_from_function
+
     def _log_omissions(omitted: int) -> None:
         if omitted:
             logger.info("describe_skill: omitted %d skill(s) denied by the skill:activate policy", omitted)
@@ -100,12 +98,12 @@ def build_describe_skill_tool(
         _log_omissions(len(matched) - len(kept))
         return kept
 
-    def _command(matched: list, name: str, tool_call_id: str) -> Command:
+    def _command(matched: list, name: str, tool_call_id: str) -> ToolStateUpdate:
         if not matched:
             content = f"No skills matched: {name}"
         else:
             content = _render_skill_metadata(matched, container_base_path)
-        return Command(
+        return ToolStateUpdate(
             update={
                 "messages": [
                     ToolMessage(
@@ -119,8 +117,8 @@ def build_describe_skill_tool(
 
     def describe_skill(
         name: str,
-        tool_call_id: Annotated[str, InjectedToolCallId],
-    ) -> Command:
+        runtime: ToolExecutionContext,
+    ) -> ToolStateUpdate:
         """Fetch usage metadata for installed skills so you can decide whether to load them.
 
         Skills appear by name in <skill_index> in the system prompt.  Until
@@ -134,22 +132,20 @@ def build_describe_skill_tool(
           - "chart visualization" -- keyword search, best matches (up to 5)
           - "+podcast gen" -- require "podcast" in the name, rank by remaining terms (up to 5)
         """
-        return _command(_filter_activation_denied(catalog.search(name)), name, tool_call_id)
+        return _command(_filter_activation_denied(catalog.search(name)), name, runtime.tool_call_id)
 
     async def adescribe_skill(
         name: str,
-        tool_call_id: Annotated[str, InjectedToolCallId],
-    ) -> Command:
-        return _command(await _afilter_activation_denied(catalog.search(name)), name, tool_call_id)
+        runtime: ToolExecutionContext,
+    ) -> ToolStateUpdate:
+        return _command(await _afilter_activation_denied(catalog.search(name)), name, runtime.tool_call_id)
 
-    from langchain_core.tools import StructuredTool
-
-    return StructuredTool.from_function(
+    return context_tool_from_function(
         func=describe_skill,
         coroutine=adescribe_skill,
         name="describe_skill",
         description=describe_skill.__doc__,
-        parse_docstring=False,
+        standalone=True,
     )
 
 

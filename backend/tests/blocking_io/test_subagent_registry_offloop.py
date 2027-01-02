@@ -126,7 +126,6 @@ async def test_task_tool_registry_reads_resolve_off_loop(monkeypatch, tmp_path):
     # it here so the probe target stays the registry sweep.
     monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **_kwargs: [])
     monkeypatch.setattr(task_tool_module, "get_background_task_result", lambda _task_id: _completed_result())
-    monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: lambda _event: None)
 
     async def _no_sleep(_: float) -> None:
         return None
@@ -238,7 +237,6 @@ async def test_task_tool_sandbox_policy_resolves_off_loop(monkeypatch, tmp_path)
     monkeypatch.setattr(task_tool_module, "get_app_config", lambda: SimpleNamespace(models=[SimpleNamespace(name="default-model")]))
     monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **_kwargs: [])
     monkeypatch.setattr(task_tool_module, "get_background_task_result", lambda _task_id: _completed_result())
-    monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: lambda _event: None)
 
     async def _no_sleep(_: float) -> None:
         return None

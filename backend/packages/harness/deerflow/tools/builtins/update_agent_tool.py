@@ -30,8 +30,6 @@ import logging
 from typing import Annotated, Any
 
 from langchain_core.messages import ToolMessage
-from langchain_core.tools import tool
-from langgraph.types import Command
 from pydantic import BaseModel, BeforeValidator
 
 from deerflow.config.agents_config import preserve_non_managed_fields, shared_agent_owner, validate_agent_name
@@ -40,7 +38,8 @@ from deerflow.config.paths import get_paths
 from deerflow.persistence.agents import get_agent_store
 from deerflow.persistence.agents.file import FileAgentStore
 from deerflow.runtime.user_context import resolve_runtime_user_id
-from deerflow.tools.types import Runtime
+from deerflow.tools.context import ToolExecutionContext, ToolStateUpdate
+from deerflow.tools.langgraph_adapter import context_tool
 
 logger = logging.getLogger(__name__)
 
@@ -74,15 +73,15 @@ OptionalText = Annotated[str | None, BeforeValidator(_normalize_nullish_string)]
 OptionalStringList = Annotated[list[str] | None, BeforeValidator(_normalize_nullish_string)]
 
 
-@tool(parse_docstring=True)
+@context_tool(parse_docstring=True)
 def update_agent(
-    runtime: Runtime,
+    runtime: ToolExecutionContext,
     soul: OptionalText = None,
     description: OptionalText = None,
     skills: OptionalStringList = None,
     tool_groups: OptionalStringList = None,
     model: OptionalText = None,
-) -> Command:
+) -> ToolStateUpdate:
     """Persist updates to the current custom agent's SOUL.md and config.yaml.
 
     Use this when the user asks to refine the agent's identity, description,
@@ -116,8 +115,8 @@ def update_agent(
     agent_name_raw: str | None = runtime.context.get("agent_name") if runtime.context else None
     channel_name: str | None = runtime.context.get("channel_name") if runtime.context else None
 
-    def _err(message: str) -> Command:
-        return Command(update={"messages": [ToolMessage(content=f"Error: {message}", tool_call_id=tool_call_id, status="error")]})
+    def _err(message: str) -> ToolStateUpdate:
+        return ToolStateUpdate(update={"messages": [ToolMessage(content=f"Error: {message}", tool_call_id=tool_call_id, status="error")]})
 
     # Defence in depth — the lead-agent factory already withholds this
     # tool from webhook-channel runs (see ``_WEBHOOK_CHANNELS`` in
@@ -165,7 +164,7 @@ def update_agent(
     if model is not None and get_app_config().get_model_config(model) is None:
         return _err(f"Unknown model '{model}'. Pass a model name that exists in config.yaml's models section.")
 
-    def _not_owned() -> Command:
+    def _not_owned() -> ToolStateUpdate:
         if shared_agent_owner(agent_name, user_id=user_id) is not None:
             return _err(f"Agent '{agent_name}' is shared with the current user by an administrator and can only be changed by its owner.")
         return _err(f"Agent '{agent_name}' does not exist for the current user. Use setup_agent to create a new agent first.")
@@ -266,10 +265,10 @@ def update_agent(
             return _err(f"Failed to update agent '{agent_name}': {e}")
 
     if not updated_fields:
-        return Command(update={"messages": [ToolMessage(content=f"No changes applied to agent '{agent_name}'. The provided values matched the existing config.", tool_call_id=tool_call_id)]})
+        return ToolStateUpdate(update={"messages": [ToolMessage(content=f"No changes applied to agent '{agent_name}'. The provided values matched the existing config.", tool_call_id=tool_call_id)]})
 
     logger.info("[update_agent] Updated agent '%s' (user=%s) fields: %s", agent_name, user_id, updated_fields)
-    return Command(
+    return ToolStateUpdate(
         update={
             "messages": [
                 ToolMessage(

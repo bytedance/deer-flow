@@ -6,11 +6,12 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
-from langchain.tools import BaseTool, tool
+from langchain.tools import BaseTool
 from langchain_core.messages import AIMessage
 
 from deerflow.runtime.context_keys import CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY
-from deerflow.tools.types import Runtime
+from deerflow.tools.context import ToolExecutionContext
+from deerflow.tools.langgraph_adapter import context_tool
 
 _SUBAGENT_DISPATCH_TOOL_NAMES = frozenset({"task", "batch_task"})
 
@@ -104,8 +105,8 @@ def snapshot_run_status(state: Mapping[str, Any], context: Mapping[str, Any], *,
 def build_inspect_run_status_tool(*, context_window: int | None) -> BaseTool:
     """Bind the effective model's configured context size at assembly time."""
 
-    @tool("inspect_run_status")
-    def inspect_run_status(runtime: Runtime) -> str:
+    @context_tool("inspect_run_status")
+    def inspect_run_status(runtime: ToolExecutionContext) -> str:
         """Inspect visible run usage, context fill, and progress counters.
 
         Read-only; returns no conversation text. Counts may omit compacted

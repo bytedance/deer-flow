@@ -4,17 +4,14 @@ import mimetypes
 from collections.abc import Mapping
 from pathlib import Path
 from stat import S_ISREG
-from typing import Annotated
 
-from langchain.tools import InjectedToolCallId
 from langchain_core.messages import ToolMessage
-from langchain_core.tools import StructuredTool
-from langgraph.types import Command
 
 from deerflow.agents.thread_state import ThreadDataState, ViewedImageData
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
 from deerflow.sandbox.download import MAX_IMAGE_BYTES as _MAX_IMAGE_BYTES
-from deerflow.tools.types import Runtime
+from deerflow.tools.context import ToolExecutionContext, ToolStateUpdate
+from deerflow.tools.langgraph_adapter import context_tool_from_function
 from deerflow.utils.image_format import IMAGE_EXTENSION_TO_MIME, detect_image_mime
 
 logger = logging.getLogger(__name__)
@@ -39,7 +36,7 @@ def _sanitize_image_error(error: Exception, thread_data: ThreadDataState | None)
     return mask_local_paths_in_output(f"{type(error).__name__}: {error}", thread_data)
 
 
-def _get_thread_id(runtime: Runtime) -> str | None:
+def _get_thread_id(runtime: ToolExecutionContext) -> str | None:
     """Resolve advisory blob provenance without depending on ambient config."""
     context = getattr(runtime, "context", None)
     if isinstance(context, Mapping):
@@ -106,10 +103,9 @@ def _read_verified_host_copy(
 
 
 def _view_image(
-    runtime: Runtime,
+    runtime: ToolExecutionContext,
     image_path: str,
-    tool_call_id: Annotated[str, InjectedToolCallId],
-) -> Command:
+) -> ToolStateUpdate:
     """Read an image file.
 
     Use this tool to read an image file and make it available for display.
@@ -127,16 +123,16 @@ def _view_image(
     from deerflow.sandbox.tools import sandbox_authorization_scope
 
     with sandbox_authorization_scope(runtime):
-        return _view_image_authorized(runtime, image_path, tool_call_id)
+        return _view_image_authorized(runtime, image_path, runtime.tool_call_id)
 
 
-def _missing_image_result(image_path: str, tool_call_id: str) -> Command:
-    return Command(
+def _missing_image_result(image_path: str, tool_call_id: str) -> ToolStateUpdate:
+    return ToolStateUpdate(
         update={"messages": [ToolMessage(f"Error: Image file not found: {image_path}", tool_call_id=tool_call_id, status="error")]},
     )
 
 
-def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str) -> Command:
+def _view_image_authorized(runtime: ToolExecutionContext, image_path: str, tool_call_id: str) -> ToolStateUpdate:
     """Read image bytes only after the sandbox execution gate has passed."""
     from deerflow.sandbox.exceptions import SandboxRuntimeError
     from deerflow.sandbox.overwrite import unwrap_sandbox
@@ -150,7 +146,7 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
     thread_data = get_thread_data(runtime)
 
     if not _is_allowed_image_virtual_path(image_path):
-        return Command(
+        return ToolStateUpdate(
             update={
                 "messages": [
                     ToolMessage(
@@ -165,14 +161,14 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
         validate_local_tool_path(image_path, thread_data, read_only=True)
         actual_path = resolve_and_validate_user_data_path(image_path, thread_data)
     except (PermissionError, SandboxRuntimeError) as e:
-        return Command(
+        return ToolStateUpdate(
             update={"messages": [ToolMessage(f"Error: {str(e)}", tool_call_id=tool_call_id)]},
         )
 
     image_suffix = Path(image_path).suffix.lower()
     expected_mime_type = IMAGE_EXTENSION_TO_MIME.get(image_suffix)
     if expected_mime_type is None:
-        return Command(
+        return ToolStateUpdate(
             update={"messages": [ToolMessage(f"Error: Unsupported image format: {image_suffix}. Supported formats: {', '.join(IMAGE_EXTENSION_TO_MIME)}", tool_call_id=tool_call_id)]},
         )
 
@@ -194,7 +190,7 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
             image_data = sandbox.download_file(image_path, max_bytes=_MAX_IMAGE_BYTES)
             read_source_sandbox_id = sandbox_id
         except IsADirectoryError:
-            return Command(
+            return ToolStateUpdate(
                 update={"messages": [ToolMessage(f"Error: Path is not a file: {image_path}", tool_call_id=tool_call_id)]},
             )
         except Exception as e:
@@ -221,7 +217,7 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
             elif _is_file_not_found_error(e):
                 return _missing_image_result(image_path, tool_call_id)
             else:
-                return Command(
+                return ToolStateUpdate(
                     update={"messages": [ToolMessage(f"Error reading image file: {_sanitize_image_error(e, thread_data)}", tool_call_id=tool_call_id)]},
                 )
         image_size = len(image_data)
@@ -231,19 +227,19 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
         except (FileNotFoundError, NotADirectoryError):
             return _missing_image_result(image_path, tool_call_id)
         except OSError as e:
-            return Command(
+            return ToolStateUpdate(
                 update={
                     "messages": [ToolMessage(f"Error reading image metadata: {_sanitize_image_error(e, thread_data)}", tool_call_id=tool_call_id, status="error")],
                 },
             )
 
         if not S_ISREG(metadata.st_mode):
-            return Command(
+            return ToolStateUpdate(
                 update={"messages": [ToolMessage(f"Error: Path is not a file: {image_path}", tool_call_id=tool_call_id)]},
             )
         image_size = metadata.st_size
         if image_size > _MAX_IMAGE_BYTES:
-            return Command(
+            return ToolStateUpdate(
                 update={"messages": [ToolMessage(f"Error: Image file is too large: {image_size} bytes. Maximum supported size is {_MAX_IMAGE_BYTES} bytes", tool_call_id=tool_call_id)]},
             )
 
@@ -253,27 +249,27 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
         except (FileNotFoundError, NotADirectoryError):
             return _missing_image_result(image_path, tool_call_id)
         except Exception as e:
-            return Command(
+            return ToolStateUpdate(
                 update={"messages": [ToolMessage(f"Error reading image file: {_sanitize_image_error(e, thread_data)}", tool_call_id=tool_call_id)]},
             )
 
         if len(image_data) != image_size:
-            return Command(
+            return ToolStateUpdate(
                 update={"messages": [ToolMessage("Error: Image file changed during read", tool_call_id=tool_call_id)]},
             )
 
     if image_size > _MAX_IMAGE_BYTES:
-        return Command(
+        return ToolStateUpdate(
             update={"messages": [ToolMessage(f"Error: Image file is too large: {image_size} bytes. Maximum supported size is {_MAX_IMAGE_BYTES} bytes", tool_call_id=tool_call_id)]},
         )
 
     detected_mime_type = detect_image_mime(image_data)
     if detected_mime_type is None:
-        return Command(
+        return ToolStateUpdate(
             update={"messages": [ToolMessage("Error: File contents do not match a supported image format", tool_call_id=tool_call_id)]},
         )
     if detected_mime_type != expected_mime_type:
-        return Command(
+        return ToolStateUpdate(
             update={"messages": [ToolMessage(f"Error: Image contents are {detected_mime_type}, but file extension indicates {expected_mime_type}", tool_call_id=tool_call_id)]},
         )
     mime_type = detected_mime_type
@@ -298,7 +294,7 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
             image_metadata["blob_ref"] = blob_ref.model_dump(mode="json", exclude_none=True)
     except Exception:
         logger.warning("Failed to persist viewed image in shared blob storage", exc_info=True)
-        return Command(
+        return ToolStateUpdate(
             update={
                 "messages": [
                     ToolMessage(
@@ -319,16 +315,15 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
         image_metadata["viewed_turn_id"] = turn_id
     new_viewed_images = {image_path: image_metadata}
 
-    return Command(
+    return ToolStateUpdate(
         update={"viewed_images": new_viewed_images, "messages": [ToolMessage(VIEW_IMAGE_SUCCESS_TEXT, tool_call_id=tool_call_id)]},
     )
 
 
 async def _aview_image(
-    runtime: Runtime,
+    runtime: ToolExecutionContext,
     image_path: str,
-    tool_call_id: Annotated[str, InjectedToolCallId],
-) -> Command:
+) -> ToolStateUpdate:
     """Run the blocking image read without letting cancellation outlive it."""
     from deerflow.sandbox.lease import run_sync_lifecycle_operation
     from deerflow.sandbox.tools import sandbox_authorization_scope_async
@@ -338,11 +333,11 @@ async def _aview_image(
             _view_image_authorized,
             runtime,
             image_path,
-            tool_call_id,
+            runtime.tool_call_id,
         )
 
 
-view_image_tool = StructuredTool.from_function(
+view_image_tool = context_tool_from_function(
     func=_view_image,
     coroutine=_aview_image,
     name="view_image",

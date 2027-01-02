@@ -3,7 +3,7 @@
 Contains:
 - DeferredToolCatalog: immutable, searchable catalog of deferred tools.
 - build_tool_search_tool: builds the `tool_search` tool as a closure over a
-  catalog; it records promotions into graph state via ``Command``.
+  catalog; it records promotions into graph state via ``ToolStateUpdate``.
 - build_deferred_tool_setup: assembles the catalog + tool from the tools
   configured for this agent build.
 - build_mcp_routing_middleware: builds the compatibility middleware from
@@ -25,15 +25,15 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import cached_property
 from time import monotonic
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Any
 
 import regex
 from langchain.tools import BaseTool
 from langchain_core.messages import ToolMessage
-from langchain_core.tools import InjectedToolCallId, tool
 from langchain_core.utils.function_calling import convert_to_openai_function
-from langgraph.types import Command
 
+from deerflow.tools.context import ToolExecutionContext, ToolStateUpdate
+from deerflow.tools.langgraph_adapter import context_tool
 from deerflow.tools.mcp_metadata import get_mcp_routing, get_mcp_source, is_mcp_tool
 
 if TYPE_CHECKING:
@@ -235,8 +235,8 @@ class DeferredToolSetup:
 def build_tool_search_tool(catalog: DeferredToolCatalog) -> BaseTool:
     catalog_hash = catalog.hash
 
-    @tool
-    def tool_search(query: str, tool_call_id: Annotated[str, InjectedToolCallId]) -> Command:
+    @context_tool(standalone=True)
+    def tool_search(query: str, runtime: ToolExecutionContext) -> ToolStateUpdate:
         """Fetches full schema definitions for deferred tools so they can be called.
 
         Deferred tools appear by name in <available-deferred-tools> in the system
@@ -267,10 +267,10 @@ def build_tool_search_tool(catalog: DeferredToolCatalog) -> BaseTool:
                 names = [t.name for t in matched]
             else:
                 content, names = f"No tools found matching: {query}", []
-        return Command(
+        return ToolStateUpdate(
             update={
                 "promoted": {"catalog_hash": catalog_hash, "names": names},
-                "messages": [ToolMessage(content=content, tool_call_id=tool_call_id, name="tool_search")],
+                "messages": [ToolMessage(content=content, tool_call_id=runtime.tool_call_id, name="tool_search")],
             }
         )
 

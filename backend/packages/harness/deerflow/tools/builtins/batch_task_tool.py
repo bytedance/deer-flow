@@ -9,13 +9,12 @@ import re
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import asdict, replace
+from functools import wraps
 from typing import Annotated, Any, cast
 
 from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
-from langchain.tools import InjectedToolCallId, tool
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
-from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, create_model
 
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
@@ -42,8 +41,9 @@ from deerflow.subagents.batch_runtime import (
 from deerflow.subagents.config import resolve_subagent_skills
 from deerflow.subagents.registry import get_available_subagent_names, get_subagent_config
 from deerflow.subagents.report_contract import MAX_ACCEPTANCE_CRITERIA, MAX_CRITERION_CHARS
+from deerflow.tools.context import ToolExecutionContext, ToolStateUpdate
+from deerflow.tools.langgraph_adapter import context_tool
 from deerflow.tools.sync import make_sync_tool_wrapper
-from deerflow.tools.types import Runtime
 from deerflow.utils.assembly_io import run_assembly
 
 
@@ -186,7 +186,7 @@ def _batch_submitter() -> SubagentBatchSubmitter | None:
     return get_subagent_batch_submitter()
 
 
-def _batch_app_config(runtime: Runtime) -> Any | None:
+def _batch_app_config(runtime: ToolExecutionContext) -> Any | None:
     explicit = _explicit_batch_app_config.get()
     if explicit is not None:
         return explicit
@@ -203,6 +203,7 @@ def _bind_batch_tool(
     if original_coroutine is None:  # pragma: no cover - all batch tools are async
         raise RuntimeError(f"{tool.name} has no async implementation")
 
+    @wraps(original_coroutine)
     async def bound_coroutine(**kwargs):
         submitter_token = _explicit_batch_submitter.set(submitter_provider())
         config_token = _explicit_batch_app_config.set(app_config)
@@ -250,7 +251,7 @@ def restrict_batch_continuation(tools: list[BaseTool], *, available: bool) -> li
     return [_BatchTaskWithoutAdvertisedContinuation(**dict(tool)) if tool.name == batch_task.name and tool.args_schema is batch_task.args_schema else tool for tool in tools]
 
 
-def _result(tool_call_id: str, *, content: str, batch: dict[str, Any] | None = None, error: bool = False) -> Command:
+def _result(tool_call_id: str, *, content: str, batch: dict[str, Any] | None = None, error: bool = False) -> ToolStateUpdate:
     metadata: dict[str, Any] = {"subagent_batch_error": error}
     if batch is not None:
         metadata.update(
@@ -260,7 +261,7 @@ def _result(tool_call_id: str, *, content: str, batch: dict[str, Any] | None = N
                 "subagent_batch_total_items": batch["total_items"],
             }
         )
-    return Command(
+    return ToolStateUpdate(
         update={
             "messages": [
                 ToolMessage(
@@ -290,18 +291,17 @@ async def _submission_exists(submitter: SubagentBatchSubmitter, *, user_id: str,
     return bool(await has_submission(user_id=user_id, thread_id=thread_id, submission_key=submission_key))
 
 
-@tool("batch_task", parse_docstring=True)
+@context_tool("batch_task", parse_docstring=True)
 async def batch_task(
-    runtime: Runtime,
+    runtime: ToolExecutionContext,
     title: str,
     subagent_type: str,
-    tool_call_id: Annotated[str, InjectedToolCallId],
     items: list[BatchTaskItem] | None = None,
     item_template: BatchTaskItemTemplate | None = None,
     max_live_items: int | None = None,
     max_running_items: int | None = None,
     continuation: str | None = None,
-) -> Command:
+) -> ToolStateUpdate:
     """Submit durable native-subagent items with optional explicit prerequisites.
 
     Use this for idempotent or read-only items. Declare depends_on when an item
@@ -340,6 +340,7 @@ async def batch_task(
             Use only for follow-up already requested by the user. Omit for progress monitoring.
             An active Goal resumes only from external waiting and within its existing limits.
     """
+    tool_call_id = runtime.tool_call_id
     submitter = _batch_submitter()
     if submitter is None:
         return _result(
@@ -515,8 +516,8 @@ class _BatchTaskWithoutAdvertisedContinuation(StructuredTool):
         return _BATCH_MODEL_SCHEMA_WITHOUT_CONTINUATION
 
 
-@tool("batch_status", parse_docstring=True)
-async def batch_status(runtime: Runtime, batch_id: str) -> str:
+@context_tool("batch_status", parse_docstring=True)
+async def batch_status(runtime: ToolExecutionContext, batch_id: str) -> str:
     """Return a compact durable batch progress snapshot.
 
     Counts describe execution status, not acceptance. Inspect item queries or
@@ -542,8 +543,8 @@ async def batch_status(runtime: Runtime, batch_id: str) -> str:
     )
 
 
-@tool("cancel_batch", parse_docstring=True)
-async def cancel_batch(runtime: Runtime, batch_id: str) -> str:
+@context_tool("cancel_batch", parse_docstring=True)
+async def cancel_batch(runtime: ToolExecutionContext, batch_id: str) -> str:
     """Cancel pending and running work in one durable subagent batch.
 
     Args:
@@ -604,7 +605,7 @@ def _batch_result_window(item: dict[str, Any], offset: int, max_chars: int, expe
     return response
 
 
-def _batch_result_response_limit(runtime: Runtime) -> int:
+def _batch_result_response_limit(runtime: ToolExecutionContext) -> int:
     # Keep this inline cap aligned with tool_output_budget_middleware's
     # _effective_trigger / _budget_content, consumed by _patch_tool_message.
     # Changes there must also update this cap and the reader budget regressions.
@@ -617,8 +618,8 @@ def _batch_result_response_limit(runtime: Runtime) -> int:
     return min(10_000, *limits) if limits else 10_000
 
 
-@tool("read_batch_result", parse_docstring=True)
-async def read_batch_result(runtime: Runtime, batch_id: str, position: StrictInt = 0, offset: StrictInt = 0, max_chars: StrictInt = 4000, expected_revision: str | None = None) -> str:
+@context_tool("read_batch_result", parse_docstring=True)
+async def read_batch_result(runtime: ToolExecutionContext, batch_id: str, position: StrictInt = 0, offset: StrictInt = 0, max_chars: StrictInt = 4000, expected_revision: str | None = None) -> str:
     """Read one durable batch item as bounded, untrusted data in this thread.
 
     Use only for explicitly requested result inspection or synthesis. Never
