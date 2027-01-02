@@ -120,8 +120,16 @@ async def _get_firecrawl_client_async(
         raise
 
 
-@tool("web_search", parse_docstring=True)
-async def web_search_tool(query: str) -> str:
+def _http_status_artifact(exc: Exception) -> dict[str, dict[str, int]] | None:
+    # Firecrawl can also raise for an unsuccessful payload served with HTTP 200.
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int) and 400 <= status <= 599:
+        return {"deerflow_http_response": {"status_code": status}}
+    return None
+
+
+@tool("web_search", parse_docstring=True, response_format="content_and_artifact")
+async def web_search_tool(query: str) -> tuple[str, dict[str, dict[str, int]] | None]:
     """Search the web.
 
     Args:
@@ -147,17 +155,16 @@ async def web_search_tool(query: str) -> str:
             }
             for item in web_results
         ]
-        json_results = json.dumps(normalized_results, indent=2, ensure_ascii=False)
-        return json_results
+        return json.dumps(normalized_results, indent=2, ensure_ascii=False), None
     except Exception as e:
-        return f"Error: {str(e)}"
+        return f"Error: {e}", _http_status_artifact(e)
     finally:
         if client is not None:
             await _aclose_firecrawl_client(client)
 
 
-@tool("web_fetch", parse_docstring=True)
-async def web_fetch_tool(url: str) -> str:
+@tool("web_fetch", parse_docstring=True, response_format="content_and_artifact")
+async def web_fetch_tool(url: str) -> tuple[str, dict[str, dict[str, int]] | None]:
     """Fetch the contents of a web page at a given URL.
     Only fetch EXACT URLs that have been provided directly by the user or have been returned in results from the web_search and web_fetch tools.
     This tool can NOT access content that requires authentication, such as private Google Docs or pages behind login walls.
@@ -174,12 +181,12 @@ async def web_fetch_tool(url: str) -> str:
         allow_private_addresses = _coerce_bool(cfg.get("allow_private_addresses"), False)
         url_error = await asyncio.to_thread(validate_public_http_url, url, allow_private_addresses=allow_private_addresses)
         if url_error:
-            return url_error
+            return url_error, None
         api_url = cfg.get("base_url")
         if api_url is not None:
             backend_error = await asyncio.to_thread(_validate_backend_base_url, cfg, api_url)
             if backend_error:
-                return backend_error
+                return backend_error, None
         client = await _get_firecrawl_client_async("web_fetch", cfg=cfg, api_url=api_url)
         result = await client.scrape(url, formats=["markdown"])
 
@@ -188,11 +195,11 @@ async def web_fetch_tool(url: str) -> str:
         title = metadata.title if metadata and metadata.title else "Untitled"
 
         if not markdown_content:
-            return "Error: No content found"
+            return "Error: No content found", None
     except Exception as e:
-        return f"Error: {str(e)}"
+        return f"Error: {e}", _http_status_artifact(e)
     finally:
         if client is not None:
             await _aclose_firecrawl_client(client)
 
-    return f"# {title}\n\n{markdown_content[:4096]}"
+    return f"# {title}\n\n{markdown_content[:4096]}", None
