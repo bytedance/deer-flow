@@ -31,6 +31,8 @@ export type ScheduleType = "once" | "cron" | "interval";
 
 export type IntervalUnit = "seconds" | "minutes" | "hours";
 
+export const DEFAULT_HOUR = 9;
+export const DEFAULT_CRON = `0 ${DEFAULT_HOUR} * * *`;
 export const MAX_INTERVAL_SECONDS = 30 * 24 * 60 * 60;
 export const DEFAULT_INTERVAL_MIN_SECONDS = 60;
 
@@ -240,7 +242,7 @@ function orderedWeekdays(days: Weekday[] | undefined): Weekday[] {
 
 export function serializeCron(preset: CronPreset, parts: CronParts): string {
   const m = clamp(parts.minute, 0, 59, 0);
-  const h = clamp(parts.hour, 0, 23, 9);
+  const h = clamp(parts.hour, 0, 23, DEFAULT_HOUR);
   switch (preset) {
     case "hourly":
       return `${m} * * * *`;
@@ -259,10 +261,10 @@ export function serializeCron(preset: CronPreset, parts: CronParts): string {
       return `${m} ${h} ${dom} * *`;
     }
     case "custom":
-      return (parts.raw ?? "").trim() || "0 9 * * *";
+      return (parts.raw ?? "").trim() || DEFAULT_CRON;
   }
   // Unreachable — the switch above is exhaustive over CronPreset.
-  return (parts.raw ?? "").trim() || "0 9 * * *";
+  return (parts.raw ?? "").trim() || DEFAULT_CRON;
 }
 
 function isStar(field: string): boolean {
@@ -379,7 +381,7 @@ export function describeSchedule(
   }
 
   const parts = state.parts ?? {};
-  const hhmm = `${pad2(parts.hour ?? 0)}:${pad2(parts.minute ?? 0)}`;
+  const hhmm = `${pad2(parts.hour ?? DEFAULT_HOUR)}:${pad2(parts.minute ?? 0)}`;
 
   switch (state.preset) {
     case "hourly": {
