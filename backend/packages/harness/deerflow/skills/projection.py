@@ -362,7 +362,13 @@ def _update_tree_digest(
     *,
     follow_package_directory_symlinks: bool = False,
 ) -> None:
-    """Hash directory metadata (inode/mode/size/mtime), not file contents.
+    """Hash entry metadata, not file contents.
+
+    Directory mtimes are excluded: adding, removing, or renaming an
+    entry already changes the hashed entry list, and a directory
+    timestamp settling on shared storage (source or generated view)
+    must not invalidate the whole scope. File entries keep their
+    mtime so tampered files still repair.
 
     Trade-off: fast enough to run on every sandbox acquire (O(files), no
     reads), but an external edit that preserves inode+size+mtime — unlikely,
@@ -401,7 +407,8 @@ def _update_tree_digest(
                 child_dirs.append((Path(entry.path), relative))
             else:
                 kind = "file"
-            digest.update((f"{label}:{relative.as_posix()}:{kind}:{metadata.st_ino}:{metadata.st_mode}:{metadata.st_size}:{metadata.st_mtime_ns}\0").encode(errors="surrogatepass"))
+            mtime_ns = 0 if kind == "dir" else metadata.st_mtime_ns
+            digest.update((f"{label}:{relative.as_posix()}:{kind}:{metadata.st_ino}:{metadata.st_mode}:{metadata.st_size}:{mtime_ns}\0").encode(errors="surrogatepass"))
         stack.extend(reversed(child_dirs))
 
 

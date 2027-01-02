@@ -308,6 +308,40 @@ def test_view_tampering_triggers_automatic_repair_on_ensure(projection_env) -> N
     assert user_target.read_text(encoding="utf-8") == _skill_content("demo-user", "original")
 
 
+@pytest.mark.parametrize("category", ["public", "custom"])
+def test_directory_mtime_drift_does_not_recopy_projection(projection_env, category) -> None:
+    env = projection_env
+    root = env.skills_root / "public" if category == "public" else env.storage.get_user_custom_root()
+    for name in ("demo-a", "demo-b"):
+        _write_skill(root, name)
+    projected = ensure_skill_projections(env.storage)
+    directory = getattr(projected, category) / "demo-a"
+    stat = directory.stat()
+    os.utime(directory, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+
+    with patch.object(projection, "_copy_into_view", wraps=projection._copy_into_view) as copy:
+        ensure_skill_projections(env.storage)
+
+    assert copy.call_count == 0
+
+
+@pytest.mark.parametrize("category", ["public", "custom"])
+def test_source_directory_mtime_drift_does_not_recopy_projection(projection_env, category) -> None:
+    env = projection_env
+    root = env.skills_root / "public" if category == "public" else env.storage.get_user_custom_root()
+    for name in ("demo-a", "demo-b"):
+        _write_skill(root, name)
+    ensure_skill_projections(env.storage)
+    directory = root / "demo-b"
+    stat = directory.stat()
+    os.utime(directory, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+
+    with patch.object(projection, "_copy_into_view", wraps=projection._copy_into_view) as copy:
+        ensure_skill_projections(env.storage)
+
+    assert copy.call_count == 0
+
+
 def test_atomic_custom_skill_rewrite_refreshes_projection(projection_env) -> None:
     env = projection_env
     env.storage.write_custom_skill("demo-skill", "SKILL.md", _skill_content("demo-skill", "before"))
