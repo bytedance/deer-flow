@@ -1,7 +1,7 @@
 """Exercise artifact hooks under conftest's detect_blocking_io_strict gate."""
 
 import asyncio
-import re
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +15,7 @@ from deerflow.agents.middlewares.artifact_capture_middleware import ArtifactCapt
 from deerflow.agents.middlewares.artifact_resolution_middleware import ArtifactResolutionMiddleware
 from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
 from deerflow.agents.thread_state import ThreadState
+from deerflow.tools.builtins.list_tool_artifacts_tool import make_list_tool_artifacts_tool
 
 pytestmark = pytest.mark.asyncio
 
@@ -22,8 +23,11 @@ pytestmark = pytest.mark.asyncio
 class HandleFollowingModel(FakeToolCallingModel):
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
         if self.i == 1:
-            block = next(m.content for m in messages if m.additional_kwargs.get("durable_context_data"))
-            self.responses[1].tool_calls[0]["args"]["path"] = re.search(r"art_[0-9a-f]{8}", block).group()
+            assert any(m.additional_kwargs.get("durable_context_data") for m in messages)
+        if self.i == 2:
+            result = next(m for m in messages if isinstance(m, ToolMessage) and m.name == "list_tool_artifacts")
+            [row] = json.loads(result.content)["artifacts"]
+            self.responses[2].tool_calls[0]["args"]["path"] = row["handle"]
         return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
 
@@ -44,11 +48,14 @@ async def test_async_capture_project_and_resolve_cycle_does_not_block():
     model = HandleFollowingModel(
         responses=[
             AIMessage(content="", tool_calls=[{"name": "make_file", "args": {}, "id": "make", "type": "tool_call"}]),
+            AIMessage(content="", tool_calls=[{"name": "list_tool_artifacts", "args": {}, "id": "list", "type": "tool_call"}]),
             AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"path": "pending"}, "id": "read", "type": "tool_call"}]),
             AIMessage(content="done"),
         ]
     )
-    graph = await asyncio.to_thread(lambda: create_agent(model=model, tools=[make_file, read_file], middleware=[ArtifactResolutionMiddleware(), ArtifactCaptureMiddleware(), DurableContextMiddleware()], state_schema=ThreadState))
+    graph = await asyncio.to_thread(
+        lambda: create_agent(model=model, tools=[make_file, make_list_tool_artifacts_tool(), read_file], middleware=[ArtifactResolutionMiddleware(), ArtifactCaptureMiddleware(), DurableContextMiddleware()], state_schema=ThreadState)
+    )
     state = await graph.ainvoke({"messages": [HumanMessage(content="make then read")]}, context={"thread_id": "strict-artifact-thread"})
     assert seen == ["/mnt/user-data/outputs/report.md"]
     assert state["tool_artifacts"][0]["consumed_by"] == ["read"]

@@ -28,6 +28,100 @@ def _entry(handle: str, i: int) -> dict:
     }
 
 
+@pytest.mark.parametrize("long_labels", [False, True])
+@pytest.mark.parametrize("max_chars", [3000, 2000, 160])
+def test_list_pages_walk_all_retained_rows_within_budgets(long_labels, max_chars):
+    entries = [_entry(f"art_{i:08x}", i) for i in range(80)]
+    if long_labels:
+        for entry in entries:
+            entry.update(display_name="🙂" * 800, tool_name="🙂" * 800)
+
+    cursor = None
+    seen = []
+    for _ in entries:
+        content = artifact_registry.list_artifact_page(entries, cursor=cursor, max_chars=max_chars)
+        assert len(content) <= max_chars
+        page = json.loads(content)
+        assert 1 <= len(page["artifacts"]) <= 20
+        seen.extend(row["handle"] for row in page["artifacts"])
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+        assert cursor == f"a.{seen[-1][4:]}"
+
+    assert cursor is None
+    assert seen == [entry["handle"] for entry in reversed(entries)]
+
+
+def test_list_pages_filter_types_and_keep_duplicate_names_and_consumed_rows():
+    entries = [{**_entry(f"art_{i:08x}", i), "artifact_type": kind, "display_name": "same.txt", "consumed_by": ["reader"] if i == 2 else []} for i, kind in enumerate(("file", "image", "file", "task", "data"))]
+
+    def list_rows(registry, kind=None):
+        page = json.loads(artifact_registry.list_artifact_page(registry, artifact_type=kind))
+        assert page["next_cursor"] is None
+        return [(row["handle"], row["display_name"], row["status"]) for row in page["artifacts"]]
+
+    files = [("art_00000002", "same.txt", "consumed"), ("art_00000000", "same.txt", "available")]
+    image = [("art_00000001", "same.txt", "available")]
+    assert list_rows(entries) == [files[0], *image, files[1]]
+    assert list_rows(entries, "file") == files
+    assert list_rows(entries, "image") == image
+    assert list_rows(None) == list_rows([]) == list_rows(entries[3:]) == list_rows(entries[:1], "image") == []
+
+
+@pytest.mark.parametrize("suffix", ["?sig=secret/query-part\\private", "#section=secret/fragment-part\\private"])
+def test_list_page_projects_url_path_for_both_legacy_label_formats(suffix):
+    url = f"https://files.example/report.pdf{suffix}"
+    entries = [
+        {**_entry("art_00000001", 1), "real_ref": url, "display_name": url.rsplit("/", 1)[-1]},
+        {**_entry("art_00000002", 2), "real_ref": url, "display_name": url.replace("\\", "/").rsplit("/", 1)[-1]},
+    ]
+    content = artifact_registry.list_artifact_page(entries)
+    assert [row["display_name"] for row in json.loads(content)["artifacts"]] == ["report.pdf", "report.pdf"]
+    assert all(secret not in content for secret in ("files.example", "secret", "query-part", "fragment-part", "private"))
+
+
+def test_list_pages_preserve_distinct_chinese_name_prefixes_with_a_small_budget():
+    names = [prefix + "报告资料" * 100 + ".pdf" for prefix in ("甲组", "乙组")]
+    entries = [{**_entry(f"art_{index:08x}", index), "display_name": name} for index, name in enumerate(names)]
+    cursor = None
+    for name, entry in zip(reversed(names), reversed(entries), strict=True):
+        content = artifact_registry.list_artifact_page(entries, cursor=cursor, max_chars=512)
+        page = json.loads(content)
+        [row] = page["artifacts"]
+        assert row["handle"] == entry["handle"]
+        assert row["display_name"].startswith(name[:2])
+        assert name.startswith(row["display_name"])
+        assert 500 <= len(content) <= 512
+        cursor = page["next_cursor"]
+        assert cursor == ("a.00000001" if entry is entries[1] else None)
+
+
+def test_list_page_reports_when_budget_cannot_fit_a_handle():
+    content = artifact_registry.list_artifact_page([_entry("art_00000001", 1)], max_chars=50)
+    assert len(content) <= 50
+    assert json.loads(content) == {"error": "budget_too_small"}
+
+
+@pytest.mark.parametrize(
+    ("cursor", "artifact_type", "error"),
+    [("art_00000001", None, "invalid_cursor"), ("f.00000001\n", "file", "invalid_cursor"), ("f.00000001", "image", "invalid_cursor"), ("f.00000001", None, "invalid_cursor"), ("f.00000002", "file", "stale_cursor")],
+)
+def test_list_pages_reject_invalid_or_evicted_cursors(cursor, artifact_type, error):
+    page = json.loads(artifact_registry.list_artifact_page([_entry("art_00000001", 1)], artifact_type=artifact_type, cursor=cursor))
+    assert page["error"] == error
+    assert cursor.strip() not in page["message"]
+
+
+def test_list_pages_resume_before_anchor_after_new_captures():
+    entries = [_entry(f"art_{i:08x}", i) for i in range(22)]
+    first = json.loads(artifact_registry.list_artifact_page(entries, artifact_type="file"))
+    assert first["next_cursor"] == "f.00000002"
+    next_page = json.loads(artifact_registry.list_artifact_page([*entries, _entry("art_00000016", 22)], artifact_type="file", cursor=first["next_cursor"]))
+    assert [row["handle"] for row in next_page["artifacts"]] == ["art_00000001", "art_00000000"]
+    assert next_page["next_cursor"] is None
+
+
 def test_generate_handle_deterministic():
     assert generate_handle("thread-1", "call-1", 0) == generate_handle("thread-1", "call-1", 0)
 

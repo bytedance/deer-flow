@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
@@ -516,7 +517,7 @@ def _convert_call_tool_result(
     ``ResourceLink`` items never become URL-sourced ``file`` blocks: Chat
     Completions message serialization rejects those, and once the result is
     checkpointed every later turn of the thread fails. An ``http(s)`` image
-    link stays an image block; every other link (``ui://`` cards, local files
+    link stays an image block with its name recorded in the artifact; every other link (``ui://`` cards, local files
     at virtual paths, remote non-image links, unknown schemes) becomes a short
     text placeholder, and the link is preserved as structured data in the
     artifact under ``resource_links``. Placeholders never embed host
@@ -581,6 +582,7 @@ def _convert_call_tool_result(
     lc_content = []
     empty_resource_notice_count = 0
     resource_links: list[dict[str, Any]] = []
+    image_resource_names: dict[str, str] = {}
     is_error = bool(call_tool_result.isError)
     # Empty binary payloads cannot become LangChain blocks (``create_file_block``
     # rejects an empty base64 string). On an error result that would hide the
@@ -600,7 +602,10 @@ def _convert_call_tool_result(
             mime = item.mimeType or None
             url = _resolve_link_url(str(item.uri))
             if mime and mime.startswith("image/") and url.lower().startswith(("http://", "https://")):
-                lc_content.append(create_image_block(url=url, mime_type=mime))
+                block = create_image_block(url=url, mime_type=mime)
+                lc_content.append(block)
+                if item.name:
+                    image_resource_names.setdefault(block["url"], item.name)
             elif url.lower().startswith(("data:", "blob:")):
                 # ``data:``/``blob:`` URIs never enter state: a ``data:`` URI
                 # embeds the whole payload, so inlining it would put megabytes
@@ -696,6 +701,10 @@ def _convert_call_tool_result(
         if artifact is None:
             artifact = {}
         artifact["resource_links"] = resource_links
+    if image_resource_names:
+        if artifact is None:
+            artifact = {}
+        artifact["image_resource_names"] = image_resource_names
 
     return lc_content, artifact
 
@@ -715,6 +724,38 @@ def _resolve_session_init_timeout(server_cfg: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return DEFAULT_MCP_SESSION_INIT_TIMEOUT
     return float(value)
+
+
+def mcp_runtime_parameter(input_schema: dict[str, Any] | type | None) -> str:
+    """Choose a private injection parameter outside the server's declared inputs."""
+    raw_properties = input_schema.get("properties") if isinstance(input_schema, Mapping) else getattr(input_schema, "model_fields", None)
+    properties = raw_properties if isinstance(raw_properties, Mapping) else ()
+    name = "deerflow_runtime"
+    suffix = 0
+    while name in properties:
+        suffix += 1
+        name = f"deerflow_runtime_{suffix}"
+    return name
+
+
+def _bind_tool_runtime(
+    input_schema: dict[str, Any] | type | None,
+    call: Callable[[Runtime | None, dict[str, Any]], Awaitable[Any]],
+) -> Callable[..., Awaitable[Any]]:
+    """Separate LangGraph's runtime from the MCP arguments before dispatch."""
+    name = mcp_runtime_parameter(input_schema)
+
+    async def invoke(**arguments: Any) -> Any:
+        runtime = arguments.pop(name, None)
+        return await call(runtime, arguments)
+
+    # ToolNode reads type hints from the sync wrapper. Expose the same keyword
+    # through inspect.signature, and leave the model-facing schema untouched.
+    parameter = inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=None, annotation=Runtime | None)
+    signature = inspect.signature(invoke)
+    invoke.__signature__ = signature.replace(parameters=[parameter, *signature.parameters.values()])
+    invoke.__annotations__[name] = parameter.annotation
+    return invoke
 
 
 def _make_session_pool_tool(
@@ -764,10 +805,7 @@ def _make_session_pool_tool(
         )
     effective_domain = binding.domain if binding is not None else ownership_domain
 
-    async def call_with_persistent_session(
-        deerflow_runtime: Runtime | None = None,
-        **arguments: Any,
-    ) -> Any:
+    async def call_with_persistent_session(deerflow_runtime: Runtime | None, arguments: dict[str, Any]) -> Any:
         from langchain_core.tools import ToolException
 
         thread_id = _extract_thread_id(deerflow_runtime)
@@ -937,7 +975,7 @@ def _make_session_pool_tool(
         name=tool.name,
         description=tool.description,
         args_schema=tool.args_schema,
-        coroutine=call_with_persistent_session,
+        coroutine=_bind_tool_runtime(tool.args_schema, call_with_persistent_session),
         response_format="content_and_artifact",
         metadata=tool.metadata,
     )
@@ -969,10 +1007,7 @@ def _make_background_submit_tool(
 ) -> BaseTool:
     background_contract = f"Submitted as durable background task {task_name!r}; returns a DeerFlow task ID immediately and status polling is handled automatically."
 
-    async def submit_in_background(
-        deerflow_runtime: Runtime | None = None,
-        **arguments: Any,
-    ) -> dict[str, Any]:
+    async def submit_in_background(deerflow_runtime: Runtime | None, arguments: dict[str, Any]) -> dict[str, Any]:
         from langchain_core.tools import ToolException
 
         owner = resolve_runtime_owner(deerflow_runtime)
@@ -1022,7 +1057,7 @@ def _make_background_submit_tool(
         name=tool.name,
         description=(f"{tool.description}\n\n{background_contract}" if tool.description else background_contract),
         args_schema=tool.args_schema,
-        coroutine=submit_in_background,
+        coroutine=_bind_tool_runtime(tool.args_schema, submit_in_background),
         metadata=tool.metadata,
     )
 
@@ -1260,18 +1295,18 @@ async def _discover_server_tools(prepared_client: _PreparedServerClient) -> list
         return None
 
 
-def _remote_coroutine(client: _PreparedServerClient, tool_name: str):
+def _remote_coroutine(client: _PreparedServerClient, definition: MCPTool):
     async def execute(request: MCPToolCallRequest):
         return await call_remote_tool(client.connection, request, session_init_timeout=client.session_init_timeout)
 
     handler = compose_tool_interceptors(client.tool_interceptors, execute)
 
-    async def invoke(deerflow_runtime: Runtime | None = None, **arguments: Any):
-        request = MCPToolCallRequest(name=tool_name, args=arguments, server_name=client.server_name, runtime=deerflow_runtime)
+    async def invoke(runtime: Runtime | None, arguments: dict[str, Any]):
+        request = MCPToolCallRequest(name=definition.name, args=arguments, server_name=client.server_name, runtime=runtime)
         # Convert after the outermost interceptor, including short-circuit responses.
         return _convert_call_tool_result(await handler(request))
 
-    return invoke
+    return _bind_tool_runtime(definition.inputSchema, invoke)
 
 
 def _wrap_discovered_server_tools(
@@ -1312,7 +1347,7 @@ def _wrap_discovered_server_tools(
             args_schema=definition.inputSchema,
             metadata=metadata or None,
             response_format="content_and_artifact",
-            coroutine=None if transport == "stdio" else _remote_coroutine(client, definition.name),
+            coroutine=None if transport == "stdio" else _remote_coroutine(client, definition),
         )
         tag_mcp_tool(tool, server_name=server_name, transport=transport)
         routing = resolve_effective_mcp_routing(server_cfg, definition.name)

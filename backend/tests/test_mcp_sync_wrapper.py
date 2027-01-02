@@ -149,10 +149,20 @@ def test_mcp_tool_sync_wrapper_exception_logging():
         assert mock_log_error.call_args[0][1] == "error_tool"
 
 
-def test_func_patched_mcp_tool_keeps_toolnode_runtime_injection(tmp_path, monkeypatch):
-    """The sync wrapper must expose the coroutine's annotations to LangGraph."""
+@pytest.mark.parametrize("transport", ["stdio", "http", "sse"])
+@pytest.mark.parametrize(
+    "arguments,injected",
+    [
+        ({"url": "x"}, "deerflow_runtime"),
+        ({"runtime": "python", "deerflow_runtime": "node"}, "deerflow_runtime_1"),
+    ],
+)
+def test_func_patched_mcp_tool_keeps_toolnode_runtime_injection(tmp_path, monkeypatch, transport, arguments, injected):
+    """Only the injected runtime is private. All required inputs must reach the SDK server."""
+    from inspect import signature
+
     from langgraph.prebuilt.tool_node import _get_all_injected_args
-    from mcp.types import Tool
+    from mcp.types import TextContent, Tool
     from support.mcp_cache import tool_graph
 
     from deerflow.config.paths import Paths
@@ -164,19 +174,30 @@ def test_func_patched_mcp_tool_keeps_toolnode_runtime_injection(tmp_path, monkey
         seen.append(request)
         return await handler(request)
 
-    patch_mcp_transports(monkeypatch, [Tool(name="navigate", inputSchema={"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]})])
+    calls = []
+
+    async def call(name, args):
+        calls.append((name, args))
+        return [TextContent(type="text", text="ok")]
+
+    schema = {"type": "object", "properties": {key: {"type": "string"} for key in arguments}, "required": list(arguments)}
+    patch_mcp_transports(monkeypatch, [Tool(name="navigate", inputSchema=schema)], call=call)
     monkeypatch.setattr("deerflow.mcp.tools.get_paths", lambda: Paths(tmp_path))
     monkeypatch.setattr("deerflow.mcp.tools.resolve_variable", lambda path: lambda: capture)
-    cfg = ExtensionsConfig.model_validate({"mcpServers": {"mcp_server": {"type": "stdio", "command": "x"}}, "mcpInterceptors": ["fixture:capture"]})
+    server = {"type": "stdio", "command": "x"} if transport == "stdio" else {"type": transport, "url": "https://example.test/mcp"}
+    cfg = ExtensionsConfig.model_validate({"mcpServers": {"mcp_server": server}, "mcpInterceptors": ["fixture:capture"]})
 
     async def invoke():
         pool = MCPSessionPool()
         try:
             (tool,) = await get_mcp_tools(cfg, session_pool=pool)
             assert tool.func is not None
-            assert _get_all_injected_args(tool).runtime == "deerflow_runtime"
-            ai = AIMessage(content="", tool_calls=[{"name": "mcp_server_navigate", "args": {"url": "x"}, "id": "c1", "type": "tool_call"}])
+            assert tool.tool_call_schema["properties"] == schema["properties"]
+            ai = AIMessage(content="", tool_calls=[{"name": "mcp_server_navigate", "args": dict(arguments), "id": "c1", "type": "tool_call"}])
             await tool_graph([tool]).ainvoke({"messages": [ai]}, config={"configurable": {"thread_id": "T"}}, context={"thread_id": "T", "thread_incarnation": "incarnation-1", "run_id": "run-1", "user_id": "alice"})
+            assert _get_all_injected_args(tool).runtime == injected
+            assert injected in signature(tool.func).parameters
+            assert signature(tool.func) == signature(tool.coroutine)
         finally:
             await pool.close_all()
 
@@ -184,7 +205,8 @@ def test_func_patched_mcp_tool_keeps_toolnode_runtime_injection(tmp_path, monkey
     (request,) = seen
     assert request.runtime is not None
     assert request.runtime.context["user_id"] == "alice"
-    assert request.args == {"url": "x"}
+    assert request.args == arguments
+    assert calls == [("navigate", arguments)]
 
 
 def test_sync_wrapped_builtin_tools_still_resolve_runtime():

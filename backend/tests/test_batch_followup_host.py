@@ -515,7 +515,8 @@ async def test_source_rollback_cancels_running_and_pending_batch_items(batch_hos
         assert await state.run_manager.cancel(source.run_id, action="rollback") == CancelOutcome.cancelled
         await asyncio.wait_for(asyncio.shield(record.task), 5)
 
-        assert (await state.run_store.get(source.run_id, user_id=owner))["status"] == "error"
+        stored = await state.run_store.get(source.run_id, user_id=owner)
+        assert (stored["status"], stored["cancel_action"]) == ("error", "rollback")
         current = await repo.get_batch(batch["id"], user_id=owner)
         assert (current["status"], current["continuation_status"]) == ("cancelled", "cancelled")
         assert current["counts"]["cancelled"] == 2
@@ -803,12 +804,12 @@ async def test_batch_cancellation_failure_does_not_skip_remaining_batches(batch_
     cancel_batch = repo.cancel_batch
     failed_id = None
 
-    async def fail_first_cancel(batch_id, *, user_id):
+    async def fail_first_cancel(batch_id, *, user_id, linked_only):
         nonlocal failed_id
         if failed_id is None:
             failed_id = batch_id
             raise OSError("batch store unavailable")
-        return await cancel_batch(batch_id, user_id=user_id)
+        return await cancel_batch(batch_id, user_id=user_id, linked_only=linked_only)
 
     monkeypatch.setattr(repo, "cancel_batch", fail_first_cancel)
     with caplog.at_level(logging.WARNING, logger="app.subagent_batches.continuation"):

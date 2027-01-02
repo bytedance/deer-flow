@@ -155,14 +155,42 @@ async def test_worker_novel_operation_beyond_64_resets_count(mode):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["full", "delta"])
-async def test_worker_text_only_turns_preserve_original_counter(mode):
+@pytest.mark.parametrize("prefix", ["", "1. Example:\n    ~~~xml\n    <think>\n    ~~~\n\n", "> ~~~xml\n> <think>\n> ~~~\n\n"], ids=["plain", "list", "quote"])
+async def test_worker_text_only_turns_preserve_original_counter(mode, prefix):
     saver = InMemorySaver()
-    accessor = await _seed(saver, mode, "text", [AIMessage(content="First explanation", id="text-1")])
+    accessor = await _seed(saver, mode, "text", [AIMessage(content=prefix + "First explanation", id="text-1")])
     outcomes = [await _decide(saver, accessor, "text")]
-    await _append_turn(accessor, "text", [AIMessage(content="Different explanation", id="text-2")], turn=2)
+    await _append_turn(accessor, "text", [AIMessage(content=prefix + "Different explanation", id="text-2")], turn=2)
     outcomes.extend([await _decide(saver, accessor, "text") for _ in range(3)])
     assert [r is not None for r, _ in outcomes] == [True, True, True, False]
     assert [g["no_progress_count"] for _, g in outcomes] == [0, 0, 1, 2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["full", "delta"])
+@pytest.mark.parametrize(
+    "contents",
+    [
+        [f"<think>attempt {i}</think>Still working" for i in range(3)],
+        [f"Still working<think>one</think>    <think>attempt {i}</think>" for i in range(3)],
+        [f"Still working<think>one</think>\t<think>attempt {i}</think>" for i in range(3)],
+        [f"# Heading `\n<think>attempt {i}</think>Still working" for i in range(3)],
+        [[{"type": "reasoning", "text": thought}, {"type": "text", "text": "Still working"}] for thought in ("<think>", "plan", "retry")],
+    ],
+    ids=["inline", "spaces", "tab", "heading", "structured"],
+)
+async def test_worker_ignores_changing_thoughts_for_text_only_progress(mode, contents):
+    saver = InMemorySaver()
+    replies = [AIMessage(content=content, id=f"reply-{i}") for i, content in enumerate(contents)]
+    accessor = await _seed(saver, mode, "text", [replies[0]])
+    outcomes = [await _decide(saver, accessor, "text")]
+    for turn, reply in enumerate(replies[1:], start=2):
+        await _append_turn(accessor, "text", [reply], turn=turn)
+        outcomes.append(await _decide(saver, accessor, "text"))
+
+    assert [g["no_progress_count"] for _, g in outcomes] == [0, 1, 2]
+    assert [r is not None for r, _ in outcomes] == [True, True, False]
+    assert outcomes[-1][1]["last_evaluation"]["stand_down_reason"] == "no_progress_detected"
 
 
 @pytest.mark.asyncio

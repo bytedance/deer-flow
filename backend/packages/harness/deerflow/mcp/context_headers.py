@@ -76,7 +76,7 @@ def _current_runtime() -> Any | None:
 def _request_secrets(request: Any) -> dict[str, str]:
     """Return the run request's ``config.context.secrets``, or ``{}``.
 
-    LangGraph injects the typed ``deerflow_runtime`` argument on every transport.
+    All transports put the injected tool runtime on ``request.runtime``.
     Use the ambient runtime only outside a tool node.
 
     Deliberately not read from ``langgraph.config.get_config()``: the run context

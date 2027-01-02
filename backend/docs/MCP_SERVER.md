@@ -1121,9 +1121,12 @@ def build_auth_interceptor():
 Read the run context from `request.runtime`, not from
 `langgraph.config.get_config()`. The context is carried on the LangGraph
 runtime, not on the `RunnableConfig` propagated to child runnables, so
-`get_config().get("context")` is `None` inside a tool call. LangGraph injects the typed
-`deerflow_runtime` parameter for stdio, HTTP and SSE. A server-defined
-`runtime` argument stays in `request.args`. When the call originates outside a tool node, fall back to
+`get_config().get("context")` is `None` inside a tool call. For stdio, HTTP,
+SSE and background task submission, LangGraph injects the runtime under a
+name absent from the tool's input properties (`deerflow_runtime` by default,
+then `deerflow_runtime_1`, `deerflow_runtime_2`, and so on). Server-defined
+inputs such as `runtime` and `deerflow_runtime` stay in `request.args`.
+When the call originates outside a tool node, fall back to
 `langgraph.runtime.get_runtime()` (see
 `deerflow/mcp/context_headers.py::_current_runtime`). Durable status and cancel
 calls run outside the polling graph. Both runtime sources are absent there,

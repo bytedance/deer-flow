@@ -537,6 +537,33 @@ async def test_personal_tool_guard_reads_the_injected_runtime_for_either_transpo
         await graph.ainvoke({"messages": [message]}, context={"user_id": "bob"})
 
 
+def test_personal_tool_guard_uses_the_same_free_runtime_parameter_as_discovery(personal_client, monkeypatch):
+    from langchain_core.messages import AIMessage
+    from mcp.types import TextContent, Tool
+    from support.mcp_cache import patch_mcp_transports, tool_graph
+
+    from deerflow.mcp.user_tools import _load
+
+    assert create(personal_client, "alice").status_code == 200
+    arguments = {"runtime": "python", "deerflow_runtime": "node", "deerflow_runtime_1": "ruby"}
+    calls = []
+
+    async def call(name, args):
+        calls.append((name, args))
+        return [TextContent(type="text", text="ok")]
+
+    schema = {"type": "object", "properties": {key: {"type": "string"} for key in arguments}, "required": list(arguments)}
+    patch_mcp_transports(monkeypatch, [Tool(name="run", inputSchema=schema)], call=call)
+    (tool,) = asyncio.run(_load("alice", load_user_mcp_config("alice")))
+    graph = tool_graph([tool])
+    message = AIMessage(content="", tool_calls=[{"name": tool.name, "args": dict(arguments), "id": "call-1"}])
+
+    graph.invoke({"messages": [message]}, context={"user_id": "alice"})
+    with pytest.raises(ToolException, match="belongs to another user"):
+        graph.invoke({"messages": [message]}, context={"user_id": "bob"})
+    assert calls == [("run", arguments)]
+
+
 @pytest.mark.asyncio
 async def test_background_calls_resolve_only_persisted_task_owner(personal_client, monkeypatch):
     import deerflow.mcp.user_config as user_config
