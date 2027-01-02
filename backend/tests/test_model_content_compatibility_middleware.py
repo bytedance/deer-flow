@@ -810,7 +810,7 @@ def _chat_model(kind: str):
     if kind == "deepseek-family":
         return PatchedChatDeepSeek(model="doubao-seed-1-8", api_key="synthetic-test-key")
     settings = {"chat-completions": {}, "responses": {"use_responses_api": True}, "responses-output-version": {"output_version": "responses/v1"}}[kind]
-    return ChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", **settings)
+    return ChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", base_url="https://api.openai.com/v1", **settings)
 
 
 def test_chat_completions_wraps_string_parts_in_tool_results():
@@ -1088,7 +1088,7 @@ def test_sdk_middleware_that_adds_a_built_in_tool_keeps_a_file_id_image():
         return httpx.Response(200, json={"id": "resp_answer", "object": "response", "model": "gpt-4.1", "created_at": 0, "status": "completed", "output": output})
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        model = ChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", http_client=client, max_retries=0)
+        model = ChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", base_url="https://api.openai.com/v1", http_client=client, max_retries=0)
         graph = create_deerflow_agent(model, features=RuntimeFeatures(sandbox=False, vision=True), extra_middleware=[WebSearchMiddleware()], checkpointer=InMemorySaver())
         graph.invoke({"messages": [HumanMessage(content="Capture the page"), call, result, HumanMessage(content="Describe it")]}, config={"configurable": {"thread_id": "built-in-tool"}})
 
@@ -1113,7 +1113,7 @@ def test_tool_image_stored_as_a_file_id_is_kept_for_a_later_responses_turn(opena
     config = {"configurable": {"thread_id": "file-id-image"}}
     with httpx.Client(transport=transport) as client:
         for use_responses_api, question in [(False, "Describe the screenshot"), (True, "And now?")]:
-            model = ChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", http_client=client, max_retries=0, use_responses_api=use_responses_api)
+            model = ChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", base_url="https://api.openai.com/v1", http_client=client, max_retries=0, use_responses_api=use_responses_api)
             graph = create_agent(model, middleware=[ModelContentCompatibilityMiddleware(supports_vision=True)], checkpointer=checkpointer)
             if not use_responses_api:
                 graph.update_state(config, {"messages": [HumanMessage(content="Capture the page"), call, result, AIMessage(content="The page was captured")]}, as_node="model")
@@ -1630,7 +1630,7 @@ def test_captioned_image_neutralizes_injection_tags_on_direct_messages():
         pytest.param(
             {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0xLjc=", "filename": "   "},
             {"type": "text", "text": "[Resource (unknown type)]"},
-            {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0xLjc=", "filename": "   "},
+            {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0xLjc="},
             id="whitespace-filename-with-file-data",
         ),
         pytest.param(
@@ -1841,7 +1841,7 @@ def test_parent_snapshot_with_native_input_blocks_works_for_child_model(use_resp
     transport, payloads = openai_transport
 
     with httpx.Client(transport=transport) as client:
-        model = ChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", http_client=client, max_retries=0, use_responses_api=use_responses_api)
+        model = ChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", base_url="https://api.openai.com/v1", http_client=client, max_retries=0, use_responses_api=use_responses_api)
         graph = create_agent(model, middleware=[ModelContentCompatibilityMiddleware(supports_vision=True)])
         result = graph.invoke({"messages": [snapshot_message, HumanMessage(content="Summarize what you see")]})
 
@@ -1874,22 +1874,23 @@ def test_parent_snapshot_with_native_input_blocks_works_for_child_model(use_resp
 
 
 @pytest.mark.parametrize(
-    ("provider", "reuses_openai_file_parts"),
+    ("provider", "use_responses_api", "reuses_openai_file_store"),
     [
-        pytest.param("openai", True, id="same-provider-openai"),
-        pytest.param("guarded-openai", True, id="same-provider-guarded-openai"),
-        pytest.param("deepseek", False, id="provider-switch-deepseek"),
-        pytest.param("mimo", False, id="provider-switch-mimo"),
-        pytest.param("vllm", False, id="provider-switch-vllm"),
-        pytest.param("custom-base-url", False, id="provider-switch-custom-endpoint"),
+        pytest.param("openai", False, True, id="cc-same-provider-openai"),
+        pytest.param("guarded-openai", False, True, id="cc-same-provider-guarded-openai"),
+        pytest.param("deepseek", False, False, id="cc-provider-switch-deepseek"),
+        pytest.param("mimo", False, False, id="cc-provider-switch-mimo"),
+        pytest.param("vllm", False, False, id="cc-provider-switch-vllm"),
+        pytest.param("custom-base-url", False, False, id="cc-provider-switch-custom-endpoint"),
+        pytest.param("guarded-openai", True, True, id="responses-same-provider-guarded-openai"),
+        pytest.param("guarded-custom-base-url", True, False, id="responses-provider-switch-custom-endpoint"),
     ],
 )
-def test_parent_snapshot_input_file_id_reused_only_for_compatible_openai_file_store(provider, reuses_openai_file_parts, openai_transport):
-    """OpenAI ``file_id`` and inline PDF ``file_data`` attachments convert to
-    Chat Completions ``file`` parts only on an official OpenAI endpoint;
-    switching to another provider (such as ``PatchedChatDeepSeek``,
-    ``PatchedChatMiMo``, ``VllmChatModel``, or a custom endpoint) falls back to
-    the filename placeholder."""
+def test_parent_snapshot_input_file_id_reused_only_for_compatible_openai_file_store(provider, use_responses_api, reuses_openai_file_store, openai_transport):
+    """OpenAI ``file_id`` values (on both ``input_file`` and ``input_image``)
+    and Chat Completions inline PDF ``file_data`` parts are reused only on an
+    official OpenAI endpoint; switching to another provider or custom endpoint
+    falls back to placeholders while preserving usable inline/URL sources."""
     import httpx
     from langchain.agents import create_agent
     from langchain_openai import ChatOpenAI
@@ -1902,39 +1903,60 @@ def test_parent_snapshot_input_file_id_reused_only_for_compatible_openai_file_st
 
     id_file = {"type": "input_file", "file_id": "file-abc123", "filename": "report.pdf"}
     data_file = {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0xLjc=", "filename": "brief.pdf"}
-    parent_state = {"messages": [HumanMessage(content=[{"type": "input_text", "text": "Summarize the report"}, id_file, data_file])]}
+    id_image = {"type": "input_image", "file_id": "file-img-999", "detail": "low"}
+    hybrid_image = {"type": "input_image", "file_id": "file-img-888", "image_url": "https://example.com/fallback.png", "detail": "high"}
+    parent_state = {"messages": [HumanMessage(content=[{"type": "input_text", "text": "Summarize the report"}, id_file, data_file, id_image, hybrid_image])]}
     snapshot_message = ParentContextSnapshot.from_state(parent_state).to_message()
     original_content = list(snapshot_message.content)
     transport, payloads = openai_transport
 
     with httpx.Client(transport=transport) as client:
         if provider == "openai":
-            model = ChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", http_client=client, max_retries=0, use_responses_api=False)
+            model = ChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", base_url="https://api.openai.com/v1", http_client=client, max_retries=0, use_responses_api=use_responses_api)
         elif provider == "guarded-openai":
-            model = GuardedChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", http_client=client, max_retries=0, use_responses_api=False)
+            model = GuardedChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", base_url="https://api.openai.com/v1", http_client=client, max_retries=0, use_responses_api=use_responses_api)
         elif provider == "deepseek":
             model = PatchedChatDeepSeek(model="deepseek-chat", api_key="synthetic-test-key", http_client=client, max_retries=0)
         elif provider == "mimo":
             model = PatchedChatMiMo(model="mimo-1", api_key="synthetic-test-key", http_client=client, max_retries=0, use_responses_api=False)
         elif provider == "vllm":
             model = VllmChatModel(model="qwen", api_key="synthetic-test-key", base_url="http://localhost:8000/v1", http_client=client, max_retries=0, use_responses_api=False)
+        elif provider == "guarded-custom-base-url":
+            model = GuardedChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", base_url="https://other-store.example/v1", http_client=client, max_retries=0, use_responses_api=use_responses_api)
         else:
-            model = ChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", base_url="https://custom-provider.example/v1", http_client=client, max_retries=0, use_responses_api=False)
+            model = ChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", base_url="https://custom-provider.example/v1", http_client=client, max_retries=0, use_responses_api=use_responses_api)
         graph = create_agent(model, middleware=[ModelContentCompatibilityMiddleware(supports_vision=True)])
         result = graph.invoke({"messages": [snapshot_message, HumanMessage(content="Summarize")]})
 
-    assert result["messages"][-1].text == "Chat Completions answer"
-    path = next(key for key in payloads if key.endswith("/chat/completions"))
-    content = payloads[path]["messages"][0]["content"]
-    assert any(part.get("type") == "text" and "Summarize the report" in part.get("text", "") for part in content)
-    if reuses_openai_file_parts:
-        assert {"type": "file", "file": {"file_id": "file-abc123"}} in content
-        assert {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBERi0xLjc=", "filename": "brief.pdf"}} in content
+    if use_responses_api:
+        assert result["messages"][-1].text == "Responses answer"
+        content = payloads["/v1/responses"]["input"][0]["content"]
+        assert any(part.get("type") == "input_text" and "Summarize the report" in part.get("text", "") for part in content)
+        assert data_file in content
+        if reuses_openai_file_store:
+            assert id_file in content
+            assert id_image in content
+            assert hybrid_image in content
+        else:
+            assert {"type": "input_text", "text": "[Resource: report.pdf (unknown type)]"} in content
+            assert {"type": "input_text", "text": _UNSENDABLE_IMAGE_NOTE["text"]} in content
+            assert {"type": "input_image", "image_url": "https://example.com/fallback.png", "detail": "high"} in content
+            assert "file-abc123" not in str(content)
+            assert "file-img-999" not in str(content)
+            assert "file-img-888" not in str(content)
     else:
-        assert {"type": "text", "text": "[Resource: report.pdf (unknown type)]"} in content
-        assert {"type": "text", "text": "[Resource: brief.pdf (unknown type)]"} in content
-        assert "file-abc123" not in str(content)
-        assert "JVBERi0xLjc=" not in str(content)
+        assert result["messages"][-1].text == "Chat Completions answer"
+        path = next(key for key in payloads if key.endswith("/chat/completions"))
+        content = payloads[path]["messages"][0]["content"]
+        assert any(part.get("type") == "text" and "Summarize the report" in part.get("text", "") for part in content)
+        if reuses_openai_file_store:
+            assert {"type": "file", "file": {"file_id": "file-abc123"}} in content
+            assert {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBERi0xLjc=", "filename": "brief.pdf"}} in content
+        else:
+            assert {"type": "text", "text": "[Resource: report.pdf (unknown type)]"} in content
+            assert {"type": "text", "text": "[Resource: brief.pdf (unknown type)]"} in content
+            assert "file-abc123" not in str(content)
+            assert "JVBERi0xLjc=" not in str(content)
     assert snapshot_message.content == original_content
 
 
@@ -1966,7 +1988,7 @@ def test_responses_child_downgrades_incomplete_and_truncated_snapshot_input_file
     transport, payloads = openai_transport
 
     with httpx.Client(transport=transport) as client:
-        model = ChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", http_client=client, max_retries=0, use_responses_api=True)
+        model = ChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", base_url="https://api.openai.com/v1", http_client=client, max_retries=0, use_responses_api=True)
         graph = create_agent(model, middleware=[ModelContentCompatibilityMiddleware(supports_vision=True)])
         result = graph.invoke({"messages": [snapshot_message, HumanMessage(content="Review")]})
 
@@ -2014,7 +2036,7 @@ def test_responses_child_downgrades_incomplete_and_malformed_snapshot_input_imag
     transport, payloads = openai_transport
 
     with httpx.Client(transport=transport) as client:
-        model = ChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", http_client=client, max_retries=0, use_responses_api=True)
+        model = ChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", base_url="https://api.openai.com/v1", http_client=client, max_retries=0, use_responses_api=True)
         graph = create_agent(model, middleware=[ModelContentCompatibilityMiddleware(supports_vision=True)])
         result = graph.invoke({"messages": [snapshot_message, HumanMessage(content="Review")]})
 
@@ -2028,6 +2050,57 @@ def test_responses_child_downgrades_incomplete_and_malformed_snapshot_input_imag
     assert "Before images" in texts
     assert "After images" in texts
     assert texts.count("[Resource (unknown type)]") == 3
+    assert snapshot_message.content == original_content
+
+
+def test_responses_child_normalizes_invalid_optional_metadata_on_valid_sources(openai_transport):
+    """Valid Responses ``input_image`` and ``input_file`` sources with invalid
+    optional metadata survive on ``/v1/responses`` with invalid image ``detail``
+    normalized to ``"auto"`` and invalid optional file fields omitted, while
+    leaving the original snapshot message intact."""
+    import httpx
+    from langchain.agents import create_agent
+    from langchain_openai import ChatOpenAI
+    from openai.types.responses import ResponseInputFileParam, ResponseInputImageParam
+    from pydantic import TypeAdapter
+
+    from deerflow.subagents.context_snapshot import ParentContextSnapshot
+
+    parent_state = {
+        "messages": [
+            HumanMessage(
+                content=[
+                    {"type": "input_text", "text": "Inspect attachments"},
+                    {"type": "input_image", "image_url": "https://example.com/chart.png", "detail": 123},
+                    {"type": "input_image", "file_id": "file-img-1", "detail": "invalid"},
+                    {"type": "input_file", "file_id": "file-pdf-1", "filename": 123, "detail": "invalid"},
+                    {"type": "input_file", "file_id": "file-pdf-2", "filename": "report.pdf", "detail": "high"},
+                ]
+            )
+        ]
+    }
+    snapshot_message = ParentContextSnapshot.from_state(parent_state).to_message()
+    original_content = list(snapshot_message.content)
+    transport, payloads = openai_transport
+
+    with httpx.Client(transport=transport) as client:
+        model = ChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", base_url="https://api.openai.com/v1", http_client=client, max_retries=0, use_responses_api=True)
+        graph = create_agent(model, middleware=[ModelContentCompatibilityMiddleware(supports_vision=True)])
+        result = graph.invoke({"messages": [snapshot_message, HumanMessage(content="Review")]})
+
+    assert result["messages"][-1].text == "Responses answer"
+    content = payloads["/v1/responses"]["input"][0]["content"]
+    assert {"type": "input_image", "image_url": "https://example.com/chart.png", "detail": "auto"} in content
+    assert {"type": "input_image", "file_id": "file-img-1", "detail": "auto"} in content
+    assert {"type": "input_file", "file_id": "file-pdf-1"} in content
+    assert {"type": "input_file", "file_id": "file-pdf-2", "filename": "report.pdf", "detail": "high"} in content
+    image_validator = TypeAdapter(ResponseInputImageParam)
+    file_validator = TypeAdapter(ResponseInputFileParam)
+    for part in content:
+        if part.get("type") == "input_image":
+            image_validator.validate_python(part)
+        elif part.get("type") == "input_file":
+            file_validator.validate_python(part)
     assert snapshot_message.content == original_content
 
 

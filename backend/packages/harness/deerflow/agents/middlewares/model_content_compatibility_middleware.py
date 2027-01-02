@@ -49,25 +49,29 @@ rewriting the *request view* at the model boundary:
   gets the move: with an unknown capability the images stay in the tool
   message, because a text-only model rejects an image in a user message.
 - for OpenAI Responses requests, ``input_image`` blocks require a valid
-  fetchable ``image_url`` or non-blank ``file_id`` (stripping unusable
-  null/blank/invalid sibling source fields and downgrading sourceless blocks to
-  the resource placeholder). For non-Responses API models, ``input_image``
-  blocks carry the same image URL scheme, hostname, and base64 payload
-  validation as standard ``image`` blocks and are rewritten to ``image_url``
-  blocks on user messages (and tool messages for non-Chat-Completions
-  providers), or to a text note when stored only as a provider file ID or
-  placed on an assistant message (which Chat Completions and Anthropic reject
-  for image inputs). For native Gemini (``ChatGoogleGenerativeAI``), remote
-  http(s) ``input_image`` URLs also downgrade to the resource placeholder so
-  the adapter never runs a synchronous ``requests.get`` on the event loop.
+  fetchable ``image_url`` or a non-blank ``file_id`` on a compatible official
+  OpenAI endpoint (stripping unusable null/blank/invalid sibling source fields,
+  normalizing invalid ``detail`` values to ``"auto"``, and downgrading
+  sourceless or incompatible-store blocks to a placeholder/note). For
+  non-Responses API models, ``input_image`` blocks carry the same image URL
+  scheme, hostname, and base64 payload validation as standard ``image`` blocks
+  and are rewritten to ``image_url`` blocks on user messages (and tool messages
+  for non-Chat-Completions providers), or to a text note when stored only as a
+  provider file ID or placed on an assistant message (which Chat Completions
+  and Anthropic reject for image inputs). For native Gemini
+  (``ChatGoogleGenerativeAI``), remote http(s) ``input_image`` URLs also
+  downgrade to the resource placeholder so the adapter never runs a synchronous
+  ``requests.get`` on the event loop.
 - OpenAI Responses ``input_file`` blocks keep valid http(s) ``file_url``,
-  non-empty ``file_id``, and valid base64 ``file_data`` payloads on Responses
-  API requests (dropping explicit ``None`` source keys and downgrading
-  sourceless or malformed ``file_data`` blocks to placeholders). On OpenAI Chat
-  Completions user messages, only PDFs convert to
-  ``{"type": "file", "file": ...}`` blocks: ``file_id`` is reused only on a
-  compatible official OpenAI endpoint (``ChatOpenAI`` / ``GuardedChatOpenAI``
-  targeting ``https://api.openai.com/v1``) when not a known non-PDF, and inline
+  non-blank ``file_id`` (only on a compatible official OpenAI endpoint), and
+  valid base64 ``file_data`` payloads on Responses API requests (dropping
+  unusable sibling source keys and invalid optional ``filename``/``detail``
+  fields, and downgrading sourceless, incompatible-store, or malformed
+  ``file_data`` blocks to placeholders). On OpenAI Chat Completions user
+  messages, only PDFs convert to ``{"type": "file", "file": ...}`` blocks:
+  ``file_id`` is reused only on a compatible official OpenAI endpoint
+  (``ChatOpenAI`` / ``GuardedChatOpenAI`` targeting
+  ``https://api.openai.com/v1``) when not a known non-PDF, and inline
   ``file_data`` requires ``data:application/pdf;base64,...`` with a non-empty
   PDF filename. ``file_url``, known non-PDFs, incompatible file stores (such as
   ``PatchedChatDeepSeek`` or custom endpoints), incomplete payloads, non-user
@@ -141,7 +145,7 @@ import binascii
 import logging
 import re
 from collections.abc import Awaitable, Callable, Sequence
-from typing import Any, override
+from typing import Any, Literal, override
 from urllib.parse import urlparse
 
 from deerflow_extension_api import ContentKind, provenance_kwargs
@@ -162,23 +166,19 @@ from deerflow.tools.resource_placeholder import model_visible_location, resource
 
 logger = logging.getLogger(__name__)
 
-# URL schemes a chat model provider can resolve for image blocks. Everything
-# else (``ui://``, scheme-less virtual paths, unknown schemes) is downgraded to
-# a text reference. ``data:`` embeds the payload inline, so it is fetchable.
-_FETCHABLE_IMAGE_SCHEMES = frozenset({"http", "https", "data"})
 # Image block types: standard, Chat Completions and Responses API.
 _IMAGE_BLOCK_TYPES = frozenset({"image", "image_url", "input_image"})
-# ``detail`` values accepted by Chat Completions ``image_url`` parts
-# (Responses API also allows ``"original"``, which Chat Completions rejects).
+# ``detail`` values accepted by Chat Completions ``image_url`` parts and
+# Responses API ``input_image`` / ``input_file`` items.
 _CHAT_COMPLETIONS_IMAGE_DETAILS = frozenset({"auto", "low", "high"})
-# Base64 data URIs accepted by provider file/image adapters. Requiring a real
-# ``image/*`` MIME type and non-empty, whitespace/newline-free valid base64
-# payload prevents adapters like Anthropic's ``_format_image`` and Gemini's
-# ``_bytes_from_b64`` from raising on malformed, truncated, or line-wrapped
-# ``data:`` URIs.
-_IMAGE_DATA_URI_RE = re.compile(r"^data:image/[^;,\s]+;base64,(?P<data>\S+)\Z")
-_BASE64_DATA_URI_RE = re.compile(r"^data:[^/;\s]+/[^;,\s]+(?:;[^;,\s]+)*;base64,(?P<data>\S+)\Z")
-_PDF_BASE64_DATA_URI_RE = re.compile(r"^data:(?i:application/pdf)(?:;[^;,\s]+)*;base64,(?P<data>\S+)\Z")
+_RESPONSES_IMAGE_DETAILS = frozenset({"auto", "low", "high", "original"})
+_RESPONSES_FILE_DETAILS = frozenset({"low", "high"})
+# Header patterns for base64 ``data:`` URIs (the payload after ``;base64,`` is
+# validated in C via ``base64.b64decode(..., validate=True)`` so multi-megabyte
+# inline images never run a Python regex over the base64 body).
+_IMAGE_DATA_URI_HEADER_RE = re.compile(r"^data:image/[^;,\s]+\Z")
+_BASE64_DATA_URI_HEADER_RE = re.compile(r"^data:[^/;\s]+/[^;,\s]+(?:;[^;,\s]+)*\Z")
+_PDF_BASE64_DATA_URI_HEADER_RE = re.compile(r"^data:(?i:application/pdf)(?:;[^;,\s]+)*\Z")
 
 
 def _str_or_none(value: Any) -> str | None:
@@ -198,6 +198,10 @@ def _neutralize(value: str | None) -> str | None:
 
 
 def _is_http_url(url: str) -> bool:
+    # Short-circuit non-http(s) strings (including multi-megabyte ``data:``
+    # URIs) in O(1) before scanning characters or calling ``urlparse``.
+    if not url[:8].lower().startswith(("http://", "https://")):
+        return False
     if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
         return False
     try:
@@ -208,11 +212,15 @@ def _is_http_url(url: str) -> bool:
     return parsed.scheme.lower() in ("http", "https") and bool(parsed.hostname)
 
 
-def _extract_valid_base64_data(value: str, pattern: re.Pattern[str]) -> str | None:
-    match = pattern.match(value)
-    if match is None:
+def _extract_valid_base64_data(value: str, header_pattern: re.Pattern[str]) -> str | None:
+    if not value.startswith("data:"):
         return None
-    data = match.group("data")
+    marker = value.find(";base64,")
+    if marker < 0 or header_pattern.match(value[:marker]) is None:
+        return None
+    data = value[marker + 8 :]
+    if not data:
+        return None
     try:
         decoded = base64.b64decode(data, validate=True)
     except (binascii.Error, ValueError):
@@ -220,8 +228,8 @@ def _extract_valid_base64_data(value: str, pattern: re.Pattern[str]) -> str | No
     return data if decoded else None
 
 
-def _has_valid_base64_data_uri(value: str, pattern: re.Pattern[str]) -> bool:
-    return _extract_valid_base64_data(value, pattern) is not None
+def _has_valid_base64_data_uri(value: str, header_pattern: re.Pattern[str]) -> bool:
+    return _extract_valid_base64_data(value, header_pattern) is not None
 
 
 def _accepts_http_file_urls(model: Any) -> bool:
@@ -250,21 +258,19 @@ def _accepts_plaintext_document(model: Any) -> bool:
     return isinstance(model, ChatAnthropic)
 
 
+def _classify_fetchable_image_url(url: str) -> Literal["http", "data"] | None:
+    """Return ``"data"`` or ``"http"`` for a valid fetchable image URL, else ``None``.
+
+    Checking ``data:`` before ``urlparse`` avoids scanning multi-megabyte
+    inline base64 payloads on every model call.
+    """
+    if url.startswith("data:"):
+        return "data" if _has_valid_base64_data_uri(url, _IMAGE_DATA_URI_HEADER_RE) else None
+    return "http" if _is_http_url(url) else None
+
+
 def _is_fetchable_image_url(url: str) -> bool:
-    try:
-        scheme = urlparse(url).scheme.lower()
-    except ValueError:
-        # Structurally invalid URL (bad IPv6 literal, invalid netloc
-        # characters): urlparse raises instead of returning a scheme.
-        # Downgrade like any other non-fetchable location — one malformed
-        # persisted URL must not raise on every model call and re-brick
-        # the thread this middleware exists to heal.
-        return False
-    if scheme not in _FETCHABLE_IMAGE_SCHEMES:
-        return False
-    if scheme == "data":
-        return _has_valid_base64_data_uri(url, _IMAGE_DATA_URI_RE)
-    return _is_http_url(url)
+    return _classify_fetchable_image_url(url) is not None
 
 
 def _uses_openai_responses_api(model: Any, *, text_only_tools: bool) -> bool:
@@ -377,16 +383,24 @@ def _sanitize_block(
             non_blank_image_url = raw_image_url if raw_image_url and raw_image_url.strip() else None
             raw_file_id = _str_or_none(block.get("file_id"))
             file_id = raw_file_id.strip() if raw_file_id and raw_file_id.strip() else None
-            valid_image_url = bool(non_blank_image_url and _is_fetchable_image_url(non_blank_image_url))
+            image_url_kind = _classify_fetchable_image_url(non_blank_image_url) if non_blank_image_url is not None else None
+            valid_image_url = image_url_kind is not None
             if not valid_image_url and not file_id:
                 return {"type": "text", "text": resource_placeholder_text(mime_type=_neutralize(mime_type), url=_neutralize(model_visible_location(non_blank_image_url)))}
             if responses_api:
+                usable_file_id = file_id if file_id and _uses_official_openai_endpoint(model) else None
+                if not valid_image_url and not usable_file_id:
+                    return {"type": "text", "text": _UNSENDABLE_IMAGE_TEXT}
                 drop_keys: set[str] = set()
                 if "image_url" in block and not valid_image_url:
                     drop_keys.add("image_url")
-                if "file_id" in block and not file_id:
+                if "file_id" in block and not usable_file_id:
                     drop_keys.add("file_id")
-                updates = {"file_id": file_id} if file_id and raw_file_id != file_id else {}
+                updates: dict[str, Any] = {}
+                if usable_file_id and raw_file_id != usable_file_id:
+                    updates["file_id"] = usable_file_id
+                if "detail" in block and not (isinstance(block["detail"], str) and block["detail"] in _RESPONSES_IMAGE_DETAILS):
+                    updates["detail"] = "auto"
                 if drop_keys or updates:
                     return {**{key: value for key, value in block.items() if key not in drop_keys}, **updates}
                 return block
@@ -397,7 +411,7 @@ def _sanitize_block(
                 return block
             if message_role == "assistant":
                 return {"type": "text", "text": _UNSENDABLE_ASSISTANT_IMAGE_TEXT}
-            if isinstance(model, ChatGoogleGenerativeAI) and valid_image_url and non_blank_image_url is not None and _is_http_url(non_blank_image_url):
+            if isinstance(model, ChatGoogleGenerativeAI) and image_url_kind == "http":
                 # ``langchain_google_genai`` resolves remote ``image_url``
                 # values with synchronous ``requests.get`` (no timeout) on
                 # the calling thread, including inside ``_agenerate``.
@@ -406,7 +420,7 @@ def _sanitize_block(
                 return {"type": "text", "text": resource_placeholder_text(mime_type=_neutralize(mime_type), url=_neutralize(model_visible_location(non_blank_image_url)))}
             if not valid_image_url:
                 return {"type": "text", "text": _UNSENDABLE_IMAGE_TEXT}
-            image = _chat_completions_image(block)
+            image = _chat_completions_image(block, url_validated=True)
             if image is None:
                 return {"type": "text", "text": _UNSENDABLE_IMAGE_TEXT}
             return image
@@ -421,17 +435,22 @@ def _sanitize_block(
         file_id = raw_file_id.strip() if raw_file_id and raw_file_id.strip() else None
         file_data = _str_or_none(block.get("file_data"))
         valid_file_url = bool(non_blank_file_url and _is_http_url(non_blank_file_url))
-        valid_file_data = bool(file_data and _has_valid_base64_data_uri(file_data, _BASE64_DATA_URI_RE))
+        valid_file_data = bool(file_data and _has_valid_base64_data_uri(file_data, _BASE64_DATA_URI_HEADER_RE))
         if responses_api:
-            if valid_file_url or file_id or valid_file_data:
-                drop_keys: set[str] = set()
+            usable_file_id = file_id if file_id and _uses_official_openai_endpoint(model) else None
+            if valid_file_url or usable_file_id or valid_file_data:
+                drop_keys = set()
                 if "file_url" in block and not valid_file_url:
                     drop_keys.add("file_url")
-                if "file_id" in block and not file_id:
+                if "file_id" in block and not usable_file_id:
                     drop_keys.add("file_id")
                 if "file_data" in block and not valid_file_data:
                     drop_keys.add("file_data")
-                updates = {"file_id": file_id} if file_id and raw_file_id != file_id else {}
+                if "filename" in block and not filename:
+                    drop_keys.add("filename")
+                if "detail" in block and not (isinstance(block["detail"], str) and block["detail"] in _RESPONSES_FILE_DETAILS):
+                    drop_keys.add("detail")
+                updates = {"file_id": usable_file_id} if usable_file_id and raw_file_id != usable_file_id else {}
                 if drop_keys or updates:
                     return {**{key: value for key, value in block.items() if key not in drop_keys}, **updates}
                 return block
@@ -442,7 +461,7 @@ def _sanitize_block(
             if file_id:
                 return {"type": "file", "file": {"file_id": file_id}}
             safe_filename = _neutralize(filename)
-            pdf_b64 = _extract_valid_base64_data(file_data, _PDF_BASE64_DATA_URI_RE) if file_data else None
+            pdf_b64 = _extract_valid_base64_data(file_data, _PDF_BASE64_DATA_URI_HEADER_RE) if file_data else None
             if safe_filename and pdf_b64:
                 return {"type": "file", "file": {"file_data": f"data:application/pdf;base64,{pdf_b64}", "filename": safe_filename}}
         return {"type": "text", "text": resource_placeholder_text(name=_neutralize(filename), mime_type=_neutralize(mime_type), url=_neutralize(model_visible_location(non_blank_file_url)))}
@@ -594,7 +613,7 @@ def _has_inline_anthropic_source(block: dict) -> bool:
     return source.get("type") == "url" and bool(source.get("url"))
 
 
-def _chat_completions_image(block: dict) -> dict | None:
+def _chat_completions_image(block: dict, *, url_validated: bool = False) -> dict | None:
     """Return *block* in a form that a Chat Completions user message accepts.
 
     ``input_image`` is the Responses API's image block. langchain-openai sends
@@ -608,9 +627,9 @@ def _chat_completions_image(block: dict) -> dict | None:
     block_type = block.get("type")
     if block_type == "input_image":
         image_url = block.get("image_url")
-        if not (isinstance(image_url, str) and image_url and _is_fetchable_image_url(image_url)):
+        if not (isinstance(image_url, str) and image_url and (url_validated or _is_fetchable_image_url(image_url))):
             return None
-        if image_url.lower().startswith(("http://", "https://")):
+        if image_url[:8].lower().startswith(("http://", "https://")):
             scheme, rest = image_url.split("://", 1)
             image_url = f"{scheme.lower()}://{rest}"
         detail = block.get("detail")
