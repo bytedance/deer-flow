@@ -210,6 +210,34 @@ def _render_skill_metadata(skills: list, container_base_path: str) -> str:
 # ── Prompt rendering ─────────────────────────────────────────────────────────
 
 
+def build_skill_evolution_section(skill_evolution_enabled: bool) -> str:
+    if not skill_evolution_enabled:
+        return ""
+    return """
+## Skill Self-Evolution
+After completing a task, consider creating or updating a skill when:
+- The task required 5+ tool calls to resolve
+- You overcame non-obvious errors or pitfalls
+- The user corrected your approach and the corrected version worked
+- You discovered a non-trivial, recurring workflow
+If you used a skill and encountered issues not covered by it, patch it immediately.
+
+**CRITICAL: You MUST use the `skill_manage` tool for ALL skill operations.**
+- `skill_manage(action="create", name="my-skill", content="...")` — Create a new skill
+- `skill_manage(action="patch", name="my-skill", find="...", replace="...")` — Patch an existing skill
+- `skill_manage(action="edit", name="my-skill", content="...")` — Full edit of an existing skill
+- `skill_manage(action="write_file", name="my-skill", path="scripts/run.py", content="...")` — Add supporting files
+- `skill_manage(action="delete", name="my-skill")` — Delete a skill
+
+**⛔ NEVER write SKILL.md files to `/mnt/user-data/workspace` or `/mnt/user-data/outputs`.**
+Skills are NOT deliverables — they are persistent capabilities managed through `skill_manage`.
+The tool stores skills in the per-user skills directory automatically; you do NOT need to specify a path.
+
+Prefer patch over edit. Before creating a new skill or deleting a skill, confirm with the user first.
+Skip simple one-off tasks.
+"""
+
+
 def format_skills_readonly_guidance(container_base_path: str) -> str:
     """Return runtime read-only instructions for mounted skills."""
     return (
@@ -231,10 +259,16 @@ def get_skill_index_prompt_section(
     Mirrors ``get_deferred_tools_prompt_section`` from ``tool_search.py``.
     The agent knows what exists and can use ``describe_skill`` to load metadata.
 
-    Returns empty string when there are no skills.
+    Returns empty string when there are no skills and no skill-evolution section.
     """
     if not skill_names:
-        return ""
+        if not skill_evolution_section:
+            return ""
+        return f"""<skill_system>
+{skill_evolution_section}
+Skills are located at: {container_base_path}
+{format_skills_readonly_guidance(container_base_path)}
+</skill_system>"""
 
     names = ", ".join(html.escape(name, quote=False) for name in sorted(skill_names))
     evolution = f"\n{skill_evolution_section}" if skill_evolution_section else ""

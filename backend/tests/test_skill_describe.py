@@ -194,6 +194,15 @@ def test_skill_index_with_evolution_section():
     assert "Skill Self-Evolution" in section
 
 
+def test_skill_index_with_evolution_section_and_no_skills():
+    section = get_skill_index_prompt_section(
+        skill_names=frozenset(),
+        skill_evolution_section="## Skill Self-Evolution\nconfirm first",
+    )
+    assert "Skill Self-Evolution" in section
+    assert "confirm first" in section
+
+
 def test_skill_index_without_evolution_section():
     section = get_skill_index_prompt_section(
         skill_names=frozenset({"a"}),
