@@ -340,6 +340,48 @@ def test_redact_egress_text_scrubs_a_pem_block_behind_a_header_name():
     assert "after the key" in redacted
 
 
+@pytest.mark.parametrize(
+    "secret",
+    ["sk-" + "a" * 24, "AKIA" + "A" * 16, "ASIA" + "B" * 16, "ghp_" + "a" * 36, "github_pat_11ABCDEFG0123456789012_" + "A" * 59, "xoxb-" + "1" * 24, "AIzaSyA1234567890abcdefghijklmnopqrstuv"],
+)
+def test_redact_egress_text_scrubs_cjk_adjacent_tokens(secret: str):
+    for text in (f"密钥是{secret}，已写入", f"{secret}是密钥", f"キーは{secret}です"):
+        redacted = redact_egress_text(text)
+        assert secret not in redacted and "[redacted]" in redacted
+
+
+@pytest.mark.parametrize("secret", ["ghp_" + "a" * 36, "AKIA" + "A" * 16, "github_pat_" + "a" * 22])
+def test_redact_egress_text_scrubs_hyphenated_suffix_tokens(secret: str):
+    assert redact_egress_text(f"prefix {secret}-suffix") == "prefix [redacted]-suffix"
+
+
+@pytest.mark.parametrize(
+    ("text", "leaked"),
+    [
+        ("请求头Authorization: Bearer secret12345 已发送", "secret12345"),
+        ('认证头Authorization: Digest username="a", nonce="n123", response="r456"', "r456"),
+        ("请求头Cookie: session=abc12345", "abc12345"),
+        ("Proxy-Authorization: Bearer proxy999", "proxy999"),
+        ("Set-Cookie: sid=xyz789; HttpOnly", "xyz789"),
+    ],
+)
+def test_redact_egress_text_scrubs_cjk_and_hyphen_adjacent_headers(text: str, leaked: str):
+    redacted = redact_egress_text(text)
+    assert leaked not in redacted and "[redacted]" in redacted
+
+
+@pytest.mark.parametrize("text", ["xsk-" + "a" * 24, "AKIA" + "A" * 20, "myauthorization: Bearer tok123", "authorization_mode: strict", "mycookie: sid=123", "cookie_jar: default"])
+def test_redact_egress_text_preserves_ascii_word_embedded_tokens_and_headers(text: str):
+    assert redact_egress_text(text) == text
+
+
+def test_zh_cn_notification_redacts_cjk_adjacent_secret_and_header():
+    secret = "sk-" + "a" * 24
+    text = render_notification_text(notice("run_completed", locale="zh-CN", run_status="success", result_summary=f"密钥是{secret}，请求头Authorization: Bearer tok98765"))
+    assert secret not in text and "tok98765" not in text
+    assert "结果：密钥是[redacted]，请求头Authorization: Bearer [redacted]" in text
+
+
 def test_result_summary_never_forwards_url_credentials():
     text = render_notification_text(notice("run_completed", run_status="success", result_summary="Connected to postgres://admin:hunter2@db.internal:5432/deerflow"))
 
