@@ -714,6 +714,22 @@ class LocalSandbox(Sandbox):
     def _resolve_path(self, path: str) -> str:
         return self._resolve_path_with_mapping(path).path
 
+    def file_operation_lock_key(self, path: str) -> tuple[str, str]:
+        """Key local file locks by canonical host path.
+
+        Distinct ``LocalSandbox`` instances (such as lead and subagent
+        sandboxes with different ``SkillSandboxScope`` IDs, or threads sharing
+        a custom mount) mutate the same host filesystem, so keying by the
+        canonical resolved path serializes concurrent edits across sandbox IDs
+        and equivalent virtual/host path spellings.
+        """
+        try:
+            resolved = self._resolve_path(path)
+            canonical = os.path.normcase(os.path.realpath(resolved))
+        except (OSError, ValueError):
+            return super().file_operation_lock_key(path)
+        return ("local-path", canonical)
+
     def _resolve_path_textually(self, path: str) -> str:
         """Resolve ``path``'s mapped root while keeping its original tail spelling.
 

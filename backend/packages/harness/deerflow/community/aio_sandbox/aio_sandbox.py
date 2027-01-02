@@ -218,6 +218,23 @@ class AioSandbox(Sandbox):
         self._session_creation_state_lock = threading.Lock()
         self._shell_session_creation_state = _SessionCreationState()
         self._bash_session_creation_state = _SessionCreationState()
+        self._shared_data_scope: str | None = None
+
+    def set_shared_data_scope(self, scope: str | None) -> None:
+        """Bind this client to a shared thread-data scope when thread mounts are shared."""
+        self._shared_data_scope = scope
+
+    def file_operation_lock_key(self, path: str) -> tuple[str, str]:
+        """Share locks on ``/mnt/user-data`` across skill-scoped sandboxes of one thread.
+
+        Container-private paths remain scoped to ``self.id`` so distinct
+        containers never contend on unrelated files.
+        """
+        norm_path = normalize_sandbox_path(path) if path else path
+        if self._shared_data_scope and norm_path and is_user_data_path(norm_path):
+            return (self._shared_data_scope, norm_path)
+        sandbox_id = self.id or f"instance:{id(self)}"
+        return (sandbox_id, norm_path)
 
     @contextmanager
     def _admit_operation(self):

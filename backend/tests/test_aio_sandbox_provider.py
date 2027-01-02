@@ -790,6 +790,93 @@ def test_subagent_skill_scope_keeps_aio_data_mounts_on_the_parent_thread(tmp_pat
     assert set(provider._get_skills_mounts(scope, user_id=user_id)) == {(str(root / category), f"/mnt/skills/{category}", True) for category in categories}
 
 
+def test_subagent_skill_scope_shares_aio_file_operation_lock_for_thread_data(tmp_path, monkeypatch):
+    import threading
+
+    from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
+    from deerflow.sandbox.file_operation_lock import get_file_operation_lock
+
+    def _build_provider(*, thread_data_mounts: bool):
+        p = _make_provider(tmp_path)
+        p._config["thread_data_mounts"] = thread_data_mounts
+        p._lock = threading.Lock()
+        p._sandbox_infos = {}
+        p._warm_pool = {}
+        p._thread_sandboxes = {}
+        p._last_activity = {}
+        p._acquire_inflight = {}
+        monkeypatch.setattr(p, "_check_sandbox_reuse_policy", lambda info, user_id: None)
+        monkeypatch.setattr(p, "_publish_ownership", lambda sandbox_id: 1)
+        return p
+
+    provider = _build_provider(thread_data_mounts=True)
+
+    thread_id = "thread-shared"
+    scope_b = SkillSandboxScope(thread_id, {"specialist"})
+
+    id_a = provider._register_created_sandbox(
+        thread_id,
+        "aio-lead-1",
+        SandboxInfo(sandbox_id="aio-lead-1", sandbox_url="http://127.0.0.1:8081"),
+        user_id="alice",
+    )
+    id_b = provider._register_created_sandbox(
+        scope_b,
+        "aio-sub-1",
+        SandboxInfo(sandbox_id="aio-sub-1", sandbox_url="http://127.0.0.1:8082"),
+        user_id="alice",
+    )
+    id_other_thread = provider._register_created_sandbox(
+        "thread-other",
+        "aio-other-thread",
+        SandboxInfo(sandbox_id="aio-other-thread", sandbox_url="http://127.0.0.1:8083"),
+        user_id="alice",
+    )
+    id_other_user = provider._register_created_sandbox(
+        thread_id,
+        "aio-other-user",
+        SandboxInfo(sandbox_id="aio-other-user", sandbox_url="http://127.0.0.1:8084"),
+        user_id="bob",
+    )
+
+    sandbox_a = provider.get(id_a)
+    sandbox_b = provider.get(id_b)
+    sandbox_other_thread = provider.get(id_other_thread)
+    sandbox_other_user = provider.get(id_other_user)
+    assert sandbox_a is not None
+    assert sandbox_b is not None
+    assert sandbox_other_thread is not None
+    assert sandbox_other_user is not None
+
+    lock_a = get_file_operation_lock(sandbox_a, "/mnt/user-data/workspace/shared.txt")
+    lock_b = get_file_operation_lock(sandbox_b, "//mnt/user-data/workspace/./shared.txt")
+    assert lock_a is lock_b
+    assert lock_a is not get_file_operation_lock(sandbox_other_thread, "/mnt/user-data/workspace/shared.txt")
+    assert lock_a is not get_file_operation_lock(sandbox_other_user, "/mnt/user-data/workspace/shared.txt")
+    # Container-private files stay isolated per sandbox container.
+    assert get_file_operation_lock(sandbox_a, "/tmp/scratch.txt") is not get_file_operation_lock(sandbox_b, "/tmp/scratch.txt")
+
+    # Without shared thread data mounts, distinct containers must not contend.
+    remote_provider = _build_provider(thread_data_mounts=False)
+    rid_a = remote_provider._register_created_sandbox(
+        thread_id,
+        "aio-remote-1",
+        SandboxInfo(sandbox_id="aio-remote-1", sandbox_url="http://127.0.0.1:8091"),
+        user_id="alice",
+    )
+    rid_b = remote_provider._register_created_sandbox(
+        scope_b,
+        "aio-remote-2",
+        SandboxInfo(sandbox_id="aio-remote-2", sandbox_url="http://127.0.0.1:8092"),
+        user_id="alice",
+    )
+    remote_a = remote_provider.get(rid_a)
+    remote_b = remote_provider.get(rid_b)
+    assert remote_a is not None
+    assert remote_b is not None
+    assert get_file_operation_lock(remote_a, "/mnt/user-data/workspace/shared.txt") is not get_file_operation_lock(remote_b, "/mnt/user-data/workspace/shared.txt")
+
+
 def test_policy_scoped_sandbox_identity_changes_with_skills_container_root(
     tmp_path,
     monkeypatch,

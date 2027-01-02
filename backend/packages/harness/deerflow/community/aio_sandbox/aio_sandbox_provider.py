@@ -2160,6 +2160,14 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             on_failure=self._on_client_failure,
         )
 
+    def _attach_shared_data_scope(self, sandbox: AioSandbox, thread_id: str | None, user_id: str) -> None:
+        if not (isinstance(AioSandbox, type) and isinstance(sandbox, AioSandbox)):
+            return
+        if thread_id and self.uses_thread_data_mounts:
+            sandbox.set_shared_data_scope(f"thread:{len(user_id)}:{user_id}:{sandbox_data_thread_id(thread_id)}")
+        else:
+            sandbox.set_shared_data_scope(None)
+
     def _reclaim_warm_pool_sandbox(
         self,
         thread_id: str | None,
@@ -2218,6 +2226,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             raise SandboxPolicyReplacementDeferredError(sandbox_id)
         with contextlib.ExitStack() as rollback:
             sandbox = self._new_client(info)
+            self._attach_shared_data_scope(sandbox, thread_id, effective_user_id)
             rollback.callback(sandbox.close_transport)
             with self._lock:
                 if self._being_torn_down_locally(sandbox_id):
@@ -2306,6 +2315,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         if remote is not None:
             remote.probe_discovered(info)
         sandbox = self._new_client(info)
+        self._attach_shared_data_scope(sandbox, thread_id, user_id)
         epoch = None
         try:
             # A previous owner's idle reaper can finish and release its
@@ -2367,11 +2377,13 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         # Creation can return an existing Pod, so cleanup must still respect
         # peer ownership and this provider's active/warm reservations.
         try:
-            self._check_sandbox_reuse_policy(info, self._effective_acquire_user_id(user_id))
+            effective_user_id = self._effective_acquire_user_id(user_id)
+            self._check_sandbox_reuse_policy(info, effective_user_id)
             if info.requires_replacement:
                 raise SandboxPolicyReplacementDeferredError(sandbox_id)
             sandbox = self._new_client(info)
-            key = self._thread_key(thread_id, self._effective_acquire_user_id(user_id)) if thread_id else None
+            self._attach_shared_data_scope(sandbox, thread_id, effective_user_id)
+            key = self._thread_key(thread_id, effective_user_id) if thread_id else None
             if key is not None:
                 with self._lock:
                     self._assert_active_identity_available_locked(sandbox_id, key)

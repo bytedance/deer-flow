@@ -11,6 +11,8 @@ _FILE_OPERATION_LOCKS_GUARD = threading.Lock()
 
 
 def get_file_operation_lock_key(sandbox: Sandbox, path: str) -> tuple[str, str]:
+    if isinstance(sandbox, Sandbox):
+        return sandbox.file_operation_lock_key(path)
     sandbox_id = getattr(sandbox, "id", None)
     if not sandbox_id:
         sandbox_id = f"instance:{id(sandbox)}"
