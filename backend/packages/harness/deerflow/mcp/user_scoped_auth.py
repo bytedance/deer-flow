@@ -168,9 +168,7 @@ def build_user_scoped_auth_interceptor(extensions_config: ExtensionsConfig) -> A
     ``build_oauth_tool_interceptor``).
     """
     user_auth_by_server: dict[str, McpUserScopedAuthConfig] = {}
-    # The server's static header spellings, so a configured ``header`` that
-    # differs from the static one only in case still *replaces* it at the
-    # adapter's case-sensitive connection merge (see ``mcp/headers.py``).
+    # Keep the configured spelling across all credential overrides.
     spellings_by_server: dict[str, dict[str, str]] = {}
     for server_name, server_config in extensions_config.get_enabled_mcp_servers().items():
         user_auth = get_http_user_auth(server_config)

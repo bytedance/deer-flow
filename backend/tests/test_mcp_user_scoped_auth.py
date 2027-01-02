@@ -7,7 +7,6 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from langchain_core.messages import AIMessage
 from langchain_core.tools import StructuredTool, ToolException
-from langchain_mcp_adapters.interceptors import MCPToolCallRequest
 from mcp.types import CallToolResult
 from pydantic import BaseModel, ValidationError
 from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
@@ -23,6 +22,7 @@ from deerflow.config.extensions_config import (
 )
 from deerflow.mcp.interceptors import build_mcp_tool_interceptors
 from deerflow.mcp.lifecycle import _stdio_fingerprints
+from deerflow.mcp.session import MCPToolCallRequest
 from deerflow.mcp.session_pool import MCPSessionPool, normalized_connection_fingerprint
 from deerflow.mcp.tools import _make_session_pool_tool, _prepare_server_discovery
 from deerflow.mcp.user_scoped_auth import build_user_scoped_auth_interceptor
@@ -168,8 +168,7 @@ async def test_graph_mapping_requires_runtime_caller_even_with_legacy_storage_us
 
 @pytest.mark.asyncio
 async def test_empty_stdio_owner_skips_user_discovery(discovery_session, reconciler):
-    from langchain_mcp_adapters import sessions
-
+    from deerflow.mcp import session as sessions
     from deerflow.mcp.tools import get_user_scoped_stdio_mcp_tools
 
     status = {}

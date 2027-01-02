@@ -7,13 +7,12 @@ from unittest.mock import patch
 import pytest
 from langchain_core.messages import AIMessage
 from langchain_core.tools import StructuredTool, ToolException
-from langgraph.graph import END, START, MessagesState, StateGraph
-from langgraph.prebuilt import ToolNode
+from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel
 from sqlalchemy import select
 from support.mcp_agent_auth import agent_auth_env as agent_auth_env
 from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
-from support.mcp_cache import memory_transport, patch_stdio_transport, tool_graph
+from support.mcp_cache import memory_transport, patch_mcp_transports, patch_stdio_transport, tool_graph
 from support.mcp_cache import reconciler as reconciler
 
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
@@ -660,48 +659,28 @@ async def test_durable_stdio_keeps_the_callers_session_on_one_thread(tmp_path, m
 
 
 @pytest.mark.asyncio
-async def test_submit_wrapper_keeps_a_business_argument_named_runtime() -> None:
-    """A tool whose own schema has a ``runtime`` property must receive its value."""
+async def test_submit_wrapper_keeps_runtime_business_arguments() -> None:
+    arguments = {"runtime": "python", "deerflow_runtime": "node", "code": "print(1)"}
+    schema = {"type": "object", "properties": {key: {"type": "string"} for key in arguments}, "required": list(arguments)}
     submitter = FakeSubmitter()
     set_mcp_task_submitter(submitter)
     try:
-
-        async def call(**arguments):
-            return arguments
-
-        def tool(name: str) -> StructuredTool:
-            return StructuredTool(
-                name=name,
-                description=name,
-                args_schema={
-                    "type": "object",
-                    "properties": {"runtime": {"type": "string"}, "code": {"type": "string"}},
-                    "required": ["runtime", "code"],
-                },
-                coroutine=call,
-            )
-
+        tools = [StructuredTool(name=name, description=name, args_schema=schema) for name in ("submit_report", "get_report_status", "cancel_report")]
         configured = _configure_task_tools_for_server(
-            [tool("submit_report"), tool("get_report_status"), tool("cancel_report")],
+            tools,
             server_name="reports",
             server_config=_server_config(),
             tool_name_prefix=False,
         )
-        builder = StateGraph(MessagesState, context_schema=dict)
-        builder.add_node("tools", ToolNode([configured[0]]))
-        builder.add_edge(START, "tools")
-        builder.add_edge("tools", END)
-        graph = builder.compile()
-
-        await graph.ainvoke(
-            {"messages": [AIMessage(content="", tool_calls=[{"name": "submit_report", "args": {"runtime": "python", "code": "print(1)"}, "id": "call-1", "type": "tool_call"}])]},
+        await tool_graph(configured).ainvoke(
+            {"messages": [AIMessage(content="", tool_calls=[{"name": "submit_report", "args": dict(arguments), "id": "call-1", "type": "tool_call"}])]},
             context={"thread_id": "thread-1", "thread_incarnation": "incarnation-1", "run_id": "run-1"},
         )
 
         request = submitter.calls[0]["request"]
-        assert request.arguments == {"runtime": "python", "code": "print(1)"}
+        assert request.arguments == arguments
         assert request.thread_id == "thread-1"
-        assert request.tool_call_id == "call-1"
+        assert request.tool_call_id == request.submit_runtime.tool_call_id == "call-1"
     finally:
         set_mcp_task_submitter(None)
 
@@ -753,26 +732,12 @@ def _discovery_config(*, reports_init_timeout: float | None = None) -> Extension
     )
 
 
-def _discovery_client(reports_discovery):
-    class FakeClient:
-        def __init__(self, connections, *, callbacks=None, tool_interceptors=None, tool_name_prefix=False) -> None:
-            self.callbacks = callbacks
-            self.tool_interceptors = tool_interceptors or []
-
-        async def get_tools(self, *, server_name=None):
-            if server_name == "reports":
-                return await reports_discovery()
-            return [_tool("healthy_search")]
-
-    return FakeClient
-
-
 async def _reports_unreachable():
     raise ConnectionError("reports is down")
 
 
 async def _reports_hangs():
-    await asyncio.sleep(60)
+    await asyncio.Future()
 
 
 @pytest.mark.asyncio
@@ -781,24 +746,24 @@ async def _reports_hangs():
     [(_reports_unreachable, None), (_reports_hangs, 0.05)],
     ids=["discovery-error", "discovery-timeout"],
 )
-async def test_failed_task_server_discovery_keeps_healthy_server_tools(reports_discovery, reports_init_timeout) -> None:
+async def test_failed_task_server_discovery_keeps_healthy_server_tools(monkeypatch, reports_discovery, reports_init_timeout) -> None:
     # A task server that never answered has not shown its task_toolsets to be
     # wrong; it is skipped like any other failed server instead of raising.
-    with patch("langchain_mcp_adapters.client.MultiServerMCPClient", _discovery_client(reports_discovery)):
-        tools = await asyncio.wait_for(get_mcp_tools(_discovery_config(reports_init_timeout=reports_init_timeout)), timeout=5)
+    async def catalog(url):
+        if url == "http://reports.invalid/mcp":
+            return await reports_discovery()
+        return ["search"]
 
+    opened = patch_mcp_transports(monkeypatch, catalog)
+    tools = await asyncio.wait_for(get_mcp_tools(_discovery_config(reports_init_timeout=reports_init_timeout)), timeout=5)
+    assert "http://reports.invalid/mcp" in opened
     assert [tool.name for tool in tools] == ["healthy_search"]
 
 
 @pytest.mark.asyncio
-async def test_task_server_answering_with_no_tools_still_fails() -> None:
+async def test_task_server_answering_with_no_tools_still_fails(monkeypatch) -> None:
     # An empty answer is a successful discovery, so the missing raw tools are a
     # configuration error rather than an outage.
-    async def reports_without_tools():
-        return []
-
-    with (
-        patch("langchain_mcp_adapters.client.MultiServerMCPClient", _discovery_client(reports_without_tools)),
-        pytest.raises(McpTaskConfigurationError, match="cancel_report, get_report_status, submit_report"),
-    ):
+    patch_mcp_transports(monkeypatch, lambda url: [] if url == "http://reports.invalid/mcp" else ["search"])
+    with pytest.raises(McpTaskConfigurationError, match="cancel_report, get_report_status, submit_report"):
         await get_mcp_tools(_discovery_config())

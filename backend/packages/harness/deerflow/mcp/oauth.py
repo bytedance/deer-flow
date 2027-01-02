@@ -585,9 +585,7 @@ def build_oauth_tool_interceptor(
     if not token_manager.has_oauth_servers():
         return None
 
-    # The servers' static header spellings, so the injected token replaces a
-    # static header spelled 'authorization' at the adapter's case-sensitive
-    # connection merge instead of riding alongside it (see ``mcp/headers.py``).
+    # Keep the configured spelling across all credential overrides.
     spellings_by_server = {server_name: header_spellings(server_config.headers) for server_name, server_config in extensions_config.get_enabled_mcp_servers().items()}
 
     async def oauth_interceptor(request: Any, handler: Any) -> Any:

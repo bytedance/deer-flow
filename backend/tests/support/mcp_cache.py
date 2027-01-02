@@ -1,5 +1,6 @@
 """Isolate deployment MCP discovery for offline cache and client tests."""
 
+import inspect
 import json
 import threading
 from contextlib import asynccontextmanager
@@ -68,8 +69,46 @@ async def memory_transport(server):
 
 def patch_stdio_transport(monkeypatch, connect):
     """Use the same offline peer for tool discovery and pooled execution."""
-    monkeypatch.setattr("langchain_mcp_adapters.sessions.stdio_client", connect)
     monkeypatch.setattr("deerflow.mcp.session.stdio_client", connect)
+
+
+def patch_mcp_transports(monkeypatch, tools, *, call=None):
+    """Serve SDK tools over memory streams. A callable selects tools by URL or stdio parameters."""
+    from mcp.server import Server
+    from mcp.types import TextContent, Tool
+
+    opened = []
+
+    @asynccontextmanager
+    async def connect(endpoint):
+        opened.append(endpoint)
+        definitions = tools(endpoint) if callable(tools) else tools
+        if inspect.isawaitable(definitions):
+            definitions = await definitions
+        server = Server("offline")
+
+        @server.list_tools()
+        async def list_tools():
+            return [Tool(name=item, inputSchema={"type": "object", "properties": {}}) if isinstance(item, str) else item for item in definitions]
+
+        @server.call_tool()
+        async def call_tool(name, arguments):
+            if call is not None:
+                return await call(name, arguments)
+            return [TextContent(type="text", text="ok")]
+
+        async with memory_transport(server) as streams:
+            yield streams
+
+    @asynccontextmanager
+    async def http(url, **kwargs):
+        async with connect(url) as streams:
+            yield *streams, None
+
+    patch_stdio_transport(monkeypatch, connect)
+    monkeypatch.setattr("deerflow.mcp.session.sse_client", lambda url, **kwargs: connect(url))
+    monkeypatch.setattr("deerflow.mcp.session.streamable_http_client", http)
+    return opened
 
 
 @pytest.fixture
@@ -113,7 +152,6 @@ def discovery_session(monkeypatch):
         return transport((headers or {}).get("Authorization"), url=url)
 
     patch_stdio_transport(monkeypatch, stdio)
-    monkeypatch.setattr("langchain_mcp_adapters.sessions.sse_client", sse)
     monkeypatch.setattr("deerflow.mcp.session.sse_client", sse)
     return session
 

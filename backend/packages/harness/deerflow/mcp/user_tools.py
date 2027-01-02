@@ -11,29 +11,26 @@ from langchain_core.tools import ToolException
 
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.mcp.personal_access import require_personal_mcp_access
+from deerflow.mcp.tools import mcp_runtime_parameter
 from deerflow.mcp.user_config import McpDiscoveryStatus, McpSelection, PersonalMcpConfigSnapshot, load_user_mcp_config, load_user_mcp_config_if_changed
 from deerflow.runtime.user_context import AUTO, _AutoSentinel, resolve_runtime_owner
 from deerflow.tools.mcp_metadata import get_mcp_source
 from deerflow.tools.sync import make_sync_tool_wrapper
 
 
-def _runtime_parameter(coroutine) -> str:
-    """Name of the parameter LangGraph injects the ``ToolRuntime`` into.
-
-    Pooled stdio wrappers expose ``deerflow_runtime`` so a business argument
-    named ``runtime`` survives; HTTP/SSE tools keep ``langchain-mcp-adapters``'
-    own ``runtime`` parameter.
-    """
+def _runtime_parameter(tool) -> str:
+    """Use the native binding when present, or the conventional ToolRuntime parameter."""
+    name = mcp_runtime_parameter(tool.args_schema)
     try:
-        parameters = inspect.signature(coroutine).parameters
+        parameters = inspect.signature(tool.coroutine).parameters
     except (TypeError, ValueError):
         return "runtime"
-    return "deerflow_runtime" if "deerflow_runtime" in parameters else "runtime"
+    return name if name in parameters else "runtime"
 
 
 def _guard(tool, owner: str, server_name: str):
     original = tool.coroutine
-    runtime_parameter = _runtime_parameter(original)
+    runtime_parameter = _runtime_parameter(tool)
     snapshot: PersonalMcpConfigSnapshot | None = None
     snapshot_lock = threading.Lock()
 

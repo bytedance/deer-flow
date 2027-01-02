@@ -5,7 +5,6 @@ import logging
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
 
 import pytest
 from langchain.agents import create_agent
@@ -410,10 +409,12 @@ def test_get_mcp_routing_returns_none_for_off_mode():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", ["http", "stdio"])
-async def test_get_mcp_tools_tags_effective_routing_metadata(transport: str):
+async def test_get_mcp_tools_tags_effective_routing_metadata(transport: str, monkeypatch):
+    from support.mcp_cache import patch_mcp_transports
+
     from deerflow.mcp.tools import get_mcp_tools
 
-    tool = _tool("postgres_query")
+    patch_mcp_transports(monkeypatch, ["query"])
     extensions_config = ExtensionsConfig.model_validate(
         {
             "mcpServers": {
@@ -439,18 +440,7 @@ async def test_get_mcp_tools_tags_effective_routing_metadata(transport: str):
         }
     )
 
-    with (
-        patch("deerflow.mcp.tools.ExtensionsConfig.from_file", return_value=extensions_config),
-        patch(
-            "deerflow.mcp.tools.build_servers_config",
-            return_value={"postgres": {"transport": transport, "url": "http://localhost:8000/mcp", "command": "npx"}},
-        ),
-        patch("deerflow.mcp.tools.get_initial_oauth_headers", return_value={}),
-        patch("deerflow.mcp.tools.build_oauth_tool_interceptor", return_value=None),
-        patch("langchain_mcp_adapters.client.MultiServerMCPClient") as MockClient,
-    ):
-        MockClient.return_value.get_tools = AsyncMock(return_value=[tool])
-        tools = await get_mcp_tools()
+    tools = await get_mcp_tools(extensions_config)
 
     routing = get_mcp_routing(tools[0])
     assert routing is not None

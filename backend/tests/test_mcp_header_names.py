@@ -11,7 +11,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from langchain_mcp_adapters.interceptors import MCPToolCallRequest
 from pydantic import ValidationError
 
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig, McpUserScopedAuthConfig
@@ -21,6 +20,7 @@ from deerflow.mcp.headers import (
     illegal_header_value_reason,
 )
 from deerflow.mcp.oauth import build_oauth_tool_interceptor
+from deerflow.mcp.session import MCPToolCallRequest
 from deerflow.mcp.user_scoped_auth import build_user_scoped_auth_interceptor
 
 DISCOVERY = "Bearer discovery-token"
@@ -44,7 +44,7 @@ def test_override_replaces_a_differently_cased_key():
 
 
 def test_override_prefers_the_connection_spelling():
-    """The emitted name must match the connection's, since the adapter merges by key."""
+    """Preserve the configured spelling throughout the interceptor chain."""
     merged = apply_header_overrides(
         {"Authorization": "Bearer from-an-earlier-interceptor"},
         {"AUTHORIZATION": "Bearer new"},

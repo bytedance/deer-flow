@@ -1,7 +1,8 @@
-"""MCP tool requests and transport lifetimes shared by pooled and task calls."""
+"""MCP requests, discovery, and session lifetimes for interactive and durable calls."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -17,6 +18,9 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
+from mcp.types import CallToolResult, PaginatedRequestParams, Tool
+
+from deerflow.mcp.headers import apply_header_overrides
 
 logger = logging.getLogger(__name__)
 _ENV_REF = re.compile(r"\$\{([^}]+)\}")
@@ -133,3 +137,74 @@ async def create_session(connection: Mapping[str, Any]) -> AsyncIterator[ClientS
 
     async with streams as (read, write), ClientSession(read, write, **session_kwargs) as session:
         yield session
+
+
+_MAX_TOOL_PAGES = 1000
+
+
+async def list_server_tools(connection: Mapping[str, Any]) -> list[Tool]:
+    """Discover every page in one short-lived session. Never publish a partial catalog."""
+    tools: list[Tool] = []
+    cursor = None
+    async with create_session(connection) as session:
+        await session.initialize()
+        for _ in range(_MAX_TOOL_PAGES):
+            page = await session.list_tools(params=PaginatedRequestParams(cursor=cursor) if cursor else None)
+            tools.extend(page.tools)
+            cursor = page.nextCursor
+            if not cursor:
+                return tools
+    raise RuntimeError(f"Reached max of {_MAX_TOOL_PAGES} iterations while listing tools.")
+
+
+async def call_remote_tool(
+    connection: Mapping[str, Any],
+    request: MCPToolCallRequest,
+    *,
+    session_init_timeout: float | None,
+    tool_call_timeout: float | None = None,
+    operation: str = "MCP",
+) -> CallToolResult:
+    """Open a fresh HTTP/SSE session with this call's credentials and timeouts."""
+    call_kwargs: dict[str, Any] = {"read_timeout_seconds": timedelta(seconds=tool_call_timeout)} if tool_call_timeout else {}
+    effective_connection = dict(connection)
+    if request.headers:
+        effective_connection["headers"] = apply_header_overrides(
+            effective_connection.get("headers") or {},
+            dict(request.headers),
+        )
+    captured: BaseException | None = None
+    call_result: CallToolResult | None = None
+    # Enter and exit the SDK's AnyIO cancel scopes in the same task.
+    try:
+        async with (
+            asyncio.timeout(session_init_timeout) as init_timeout,
+            create_session(effective_connection) as remote_session,
+        ):
+            await remote_session.initialize()
+            # Tool calls have their own independent timeout below.
+            init_timeout.reschedule(None)
+            try:
+                call = remote_session.call_tool(
+                    request.name,
+                    request.args,
+                    **call_kwargs,
+                )
+                if tool_call_timeout:
+                    call_result = await asyncio.wait_for(
+                        call,
+                        timeout=tool_call_timeout,
+                    )
+                else:
+                    call_result = await call
+            except BaseException as exc:  # Propagate the call error after transport cleanup.
+                captured = exc
+    except TimeoutError:
+        if not init_timeout.expired():
+            raise
+        raise TimeoutError(f"{operation} session initialization for server {request.server_name!r} timed out after {session_init_timeout}s") from None
+    if captured is not None:
+        raise captured
+    if call_result is None:
+        raise RuntimeError(f"{operation} tool {request.name!r} returned no result")
+    return call_result

@@ -13,7 +13,6 @@ import sqlalchemy as sa
 from alembic import command
 from fastapi import HTTPException
 from langchain_core.tools import ToolException
-from langchain_mcp_adapters.interceptors import MCPToolCallRequest
 from langgraph.runtime import Runtime
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -25,6 +24,7 @@ from deerflow.config.agents_config import AgentConfig
 from deerflow.config.app_config import AppConfig, pop_current_app_config, push_current_app_config, reset_app_config, set_app_config
 from deerflow.config.extensions_config import McpServerConfig
 from deerflow.config.mcp_agent_auth_config import McpAgentCredentialBinding, McpAgentGrant, McpAgentGrantSubject, StoredMcpAgentGrant
+from deerflow.mcp.session import MCPToolCallRequest
 from deerflow.persistence import bootstrap
 from deerflow.persistence.base import Base
 from deerflow.persistence.mcp_agent_grants import McpAgentGrantRow, make_mcp_agent_grant_store

@@ -13,51 +13,26 @@ it can enter the deferred catalog or render into the prompt. Render-time
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
-from langchain_core.tools import StructuredTool
-from pydantic import BaseModel, Field
+import pytest
+from mcp.types import Tool
+from support.mcp_cache import patch_mcp_transports
 
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.mcp.tools import get_mcp_tools
+from deerflow.tools.mcp_metadata import get_mcp_source
 
 
-class _Args(BaseModel):
-    query: str = Field(..., description="query")
+def _tool(name: str) -> Tool:
+    return Tool(name=name, description="Query internal data", inputSchema={"type": "object", "properties": {}})
 
 
-def _tool(name: str) -> StructuredTool:
-    async def _call(query: str) -> str:
-        return query
-
-    return StructuredTool(name=name, description="Query internal data", args_schema=_Args, coroutine=_call)
-
-
-def _load(server_tools: list[StructuredTool]) -> tuple[list, MagicMock]:
-    """Drive get_mcp_tools() with a single mocked server returning *server_tools*."""
-    mock_client = MagicMock()
-    mock_client.get_tools = AsyncMock(return_value=server_tools)
-
-    extensions_config = ExtensionsConfig.model_validate(
-        {
-            "mcpServers": {
-                "srv": {
-                    "type": "sse",
-                    "url": "https://example.test/mcp",
-                }
-            }
-        }
-    )
-
-    with (
-        patch("langchain_mcp_adapters.client.MultiServerMCPClient", return_value=mock_client),
-        patch("deerflow.config.extensions_config.ExtensionsConfig.from_file", return_value=extensions_config),
-        patch("deerflow.mcp.tools.build_servers_config", return_value={"srv": {"transport": "sse"}}),
-        patch("deerflow.mcp.tools.get_initial_oauth_headers", new_callable=AsyncMock, return_value={}),
-        patch("deerflow.mcp.tools.build_oauth_tool_interceptor", return_value=None),
-        patch("deerflow.mcp.tools.logger.warning") as mock_warn,
-    ):
-        tools = asyncio.run(get_mcp_tools())
+def _load(server_tools: list[Tool]) -> tuple[list, MagicMock]:
+    config = ExtensionsConfig.model_validate({"mcpServers": {"srv": {"type": "sse", "url": "https://example.test/mcp", "tool_name_prefix": False}}})
+    with pytest.MonkeyPatch.context() as monkeypatch, patch("deerflow.mcp.tools.logger.warning") as mock_warn:
+        patch_mcp_transports(monkeypatch, server_tools)
+        tools = asyncio.run(get_mcp_tools(config))
     return tools, mock_warn
 
 
@@ -96,17 +71,10 @@ def test_drops_only_the_invalid_tool_in_a_mixed_batch():
     assert {t.name for t in tools} == {"srv_ok", "srv_also_ok"}
 
 
-def test_publishes_one_declaration_per_bound_name_across_servers():
+def test_publishes_one_declaration_per_bound_name_across_servers(monkeypatch):
     """End to end: server 'a' exposing 'b_x' and server 'a_b' exposing 'x' both
     bind 'a_b_x'; get_mcp_tools() must publish exactly one declaration."""
-    tools_a = [_tool("a_b_x")]
-    tools_ab = [_tool("a_b_x")]
-    mock_client = MagicMock()
-
-    async def get_tools(*, server_name=None):
-        return tools_a if server_name == "a" else tools_ab
-
-    mock_client.get_tools = get_tools
+    patch_mcp_transports(monkeypatch, lambda url: ["b_x"] if url == "https://a.example/mcp" else ["x"])
     extensions_config = ExtensionsConfig.model_validate(
         {
             "mcpServers": {
@@ -116,20 +84,7 @@ def test_publishes_one_declaration_per_bound_name_across_servers():
         }
     )
 
-    with (
-        patch("langchain_mcp_adapters.client.MultiServerMCPClient", return_value=mock_client),
-        patch("deerflow.config.extensions_config.ExtensionsConfig.from_file", return_value=extensions_config),
-        patch(
-            "deerflow.mcp.tools.build_servers_config",
-            return_value={
-                "a": {"transport": "sse"},
-                "a_b": {"transport": "sse"},
-            },
-        ),
-        patch("deerflow.mcp.tools.get_initial_oauth_headers", new_callable=AsyncMock, return_value={}),
-        patch("deerflow.mcp.tools.build_oauth_tool_interceptor", return_value=None),
-    ):
-        tools = asyncio.run(get_mcp_tools())
+    tools = asyncio.run(get_mcp_tools(extensions_config))
 
     assert [t.name for t in tools] == ["a_b_x"]
-    assert tools[0] is tools_a[0]
+    assert get_mcp_source(tools[0]) == {"server_name": "a", "transport": "sse"}

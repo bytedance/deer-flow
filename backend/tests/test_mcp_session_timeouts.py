@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
+from support.mcp_cache import patch_mcp_transports
 
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
 from deerflow.constants import DEFAULT_MCP_SESSION_INIT_TIMEOUT
@@ -44,7 +45,7 @@ def test_session_init_timeout_defaults_to_shared_constant() -> None:
 
 
 @pytest.mark.asyncio
-async def test_discovery_timeout_skips_hung_server_without_blocking_healthy_server() -> None:
+async def test_discovery_timeout_skips_hung_server_without_blocking_healthy_server(monkeypatch) -> None:
     """A server whose discovery hangs must time out and be skipped, while a
     healthy server still contributes its tools."""
     extensions_config = ExtensionsConfig.model_validate(
@@ -65,45 +66,19 @@ async def test_discovery_timeout_skips_hung_server_without_blocking_healthy_serv
             }
         }
     )
-    servers_config = {
-        "slow_server": {"transport": "stdio", "command": "uvx", "args": ["slow-mcp"]},
-        "fast_server": {"transport": "stdio", "command": "uvx", "args": ["fast-mcp"]},
-    }
+    cancelled = asyncio.Event()
 
-    class FakeClient:
-        def __init__(
-            self,
-            connections,
-            *,
-            callbacks=None,
-            tool_interceptors=None,
-            tool_name_prefix=False,
-        ) -> None:
-            self.connections = connections
-            self.callbacks = callbacks
-            self.tool_interceptors = tool_interceptors or []
-            self.tool_name_prefix = tool_name_prefix
+    async def catalog(params):
+        if params.args == ["slow-mcp"]:
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+        return ["fast_search"]
 
-        async def get_tools(self, *, server_name=None):
-            if server_name == "slow_server":
-                await asyncio.sleep(60)  # hung discovery
-            # The real adapter returns server-prefixed tool names when
-            # tool_name_prefix=True.
-            return [_tool("fast_server_fast_search")]
-
-    with (
-        patch("deerflow.mcp.tools.ExtensionsConfig.from_file", return_value=extensions_config),
-        patch("deerflow.mcp.tools.build_servers_config", return_value=servers_config),
-        patch("deerflow.mcp.tools.get_initial_oauth_headers", new_callable=AsyncMock, return_value={}),
-        patch("deerflow.mcp.tools.build_oauth_tool_interceptor", return_value=None),
-        patch("langchain_mcp_adapters.client.MultiServerMCPClient", FakeClient),
-        patch("langchain_mcp_adapters.tools.load_mcp_tools", new_callable=AsyncMock),
-        patch("deerflow.mcp.tools._make_session_pool_tool", side_effect=lambda tool, *_args, **_kwargs: tool),
-    ):
-        # Without the discovery timeout the slow server would hang the call past
-        # the 5s bound and this test would fail with TimeoutError.
-        tools = await asyncio.wait_for(get_mcp_tools(), timeout=5)
-
+    patch_mcp_transports(monkeypatch, catalog)
+    tools = await asyncio.wait_for(get_mcp_tools(extensions_config), timeout=5)
+    assert cancelled.is_set()
     assert [tool.name for tool in tools] == ["fast_server_fast_search"]
 
 
@@ -149,7 +124,7 @@ async def test_session_init_timeout_raises_when_session_creation_hangs(tmp_path,
 
 
 @pytest.mark.asyncio
-async def test_discovery_timeout_from_sdk_with_opt_out_is_reported_without_logging_error(caplog) -> None:
+async def test_discovery_timeout_from_sdk_with_opt_out_is_reported_without_logging_error(caplog, monkeypatch) -> None:
     """With session_init_timeout opted out (None), a TimeoutError raised by
     discovery itself (e.g. an internal timeout inside the MCP SDK) must still
     be reported gracefully. The skip must go through the generic failure path —
@@ -167,37 +142,15 @@ async def test_discovery_timeout_from_sdk_with_opt_out_is_reported_without_loggi
             }
         }
     )
-    servers_config = {
-        "flaky_server": {"transport": "stdio", "command": "uvx", "args": ["flaky-mcp"]},
-    }
 
-    class FakeClient:
-        def __init__(
-            self,
-            connections,
-            *,
-            callbacks=None,
-            tool_interceptors=None,
-            tool_name_prefix=False,
-        ) -> None:
-            self.callbacks = callbacks
-            self.tool_interceptors = tool_interceptors or []
-            self.tool_name_prefix = tool_name_prefix
+    def unavailable(params):
+        raise TimeoutError("internal SDK timeout")
 
-        async def get_tools(self, *, server_name=None):
-            raise TimeoutError("internal SDK timeout")
+    opened = patch_mcp_transports(monkeypatch, unavailable)
+    with caplog.at_level(logging.WARNING, logger="deerflow.mcp.tools"):
+        tools = await get_mcp_tools(extensions_config)
 
-    with (
-        patch("deerflow.mcp.tools.ExtensionsConfig.from_file", return_value=extensions_config),
-        patch("deerflow.mcp.tools.build_servers_config", return_value=servers_config),
-        patch("deerflow.mcp.tools.get_initial_oauth_headers", new_callable=AsyncMock, return_value={}),
-        patch("deerflow.mcp.tools.build_oauth_tool_interceptor", return_value=None),
-        patch("langchain_mcp_adapters.client.MultiServerMCPClient", FakeClient),
-        patch("langchain_mcp_adapters.tools.load_mcp_tools", new_callable=AsyncMock),
-        caplog.at_level(logging.WARNING, logger="deerflow.mcp.tools"),
-    ):
-        tools = await get_mcp_tools()
-
+    assert [endpoint.args for endpoint in opened] == [["flaky-mcp"]]
     assert tools == []
     # getMessage() on every captured record must not raise: pre-fix, the only
     # record for this server was the broken "timed out (%.1fs)" % None format.

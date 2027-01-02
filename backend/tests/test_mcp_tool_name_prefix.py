@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
+from support.mcp_cache import patch_mcp_transports
 
 from app.gateway.routers.mcp import McpServerConfigResponse
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
@@ -40,7 +41,7 @@ def test_gateway_mcp_config_preserves_tool_name_prefix() -> None:
 
 
 @pytest.mark.asyncio
-async def test_mcp_tool_name_prefix_can_be_disabled_per_server_without_disabling_stdio_pooling() -> None:
+async def test_mcp_tool_name_prefix_can_be_disabled_per_server_without_disabling_stdio_pooling(monkeypatch) -> None:
     extensions_config = ExtensionsConfig.model_validate(
         {
             "mcpServers": {
@@ -63,66 +64,13 @@ async def test_mcp_tool_name_prefix_can_be_disabled_per_server_without_disabling
             }
         }
     )
-    servers_config = {
-        "semantic_scholar": {
-            "transport": "stdio",
-            "command": "uvx",
-            "args": ["s2-mcp-server"],
-        },
-        "github": {
-            "transport": "http",
-            "url": "https://example.test/mcp",
-        },
-    }
-    raw_tools = {
-        "semantic_scholar": _tool("semantic_scholar_search_papers"),
-        "github": _tool("search_repositories"),
-    }
-
-    class FakeClient:
-        def __init__(
-            self,
-            connections,
-            *,
-            callbacks=None,
-            tool_interceptors=None,
-            tool_name_prefix=False,
-        ) -> None:
-            self.connections = connections
-            self.callbacks = callbacks
-            self.tool_interceptors = tool_interceptors or []
-            self.tool_name_prefix = tool_name_prefix
-
-        async def get_tools(self, *, server_name=None):
-            tool = raw_tools[server_name]
-            name = f"{server_name}_{tool.name}" if self.tool_name_prefix else tool.name
-            return [_tool(name)]
-
-    async def fake_load_mcp_tools(
-        session,
-        *,
-        connection,
-        callbacks=None,
-        tool_interceptors=None,
-        server_name=None,
-        tool_name_prefix=False,
-    ):
-        assert session is None
-        assert connection is servers_config[server_name]
-        tool = raw_tools[server_name]
-        name = f"{server_name}_{tool.name}" if tool_name_prefix else tool.name
-        return [_tool(name)]
-
-    with (
-        patch("deerflow.mcp.tools.ExtensionsConfig.from_file", return_value=extensions_config),
-        patch("deerflow.mcp.tools.build_servers_config", return_value=servers_config),
-        patch("deerflow.mcp.tools.get_initial_oauth_headers", new_callable=AsyncMock, return_value={}),
-        patch("deerflow.mcp.tools.build_mcp_tool_interceptors", return_value=[]),
-        patch("langchain_mcp_adapters.client.MultiServerMCPClient", FakeClient),
-        patch("langchain_mcp_adapters.tools.load_mcp_tools", side_effect=fake_load_mcp_tools),
-        patch("deerflow.mcp.tools._make_session_pool_tool", side_effect=lambda tool, *_args, **_kwargs: tool) as wrap_tool,
-    ):
-        tools = await get_mcp_tools()
+    opened = patch_mcp_transports(monkeypatch, lambda endpoint: ["search_repositories"] if isinstance(endpoint, str) else ["semantic_scholar_search_papers"])
+    with patch("deerflow.mcp.tools._make_session_pool_tool", wraps=_make_session_pool_tool) as wrap_tool:
+        tools = await get_mcp_tools(extensions_config)
+    assert len(opened) == 2
+    assert "https://example.test/mcp" in opened
+    assert next(item for item in opened if not isinstance(item, str)).args == ["s2-mcp-server"]
+    assert wrap_tool.call_args.args[2] == {"transport": "stdio", "command": "uvx", "args": ["s2-mcp-server"]}
 
     assert {tool.name for tool in tools} == {
         "semantic_scholar_search_papers",
@@ -138,7 +86,7 @@ async def test_mcp_tool_name_prefix_can_be_disabled_per_server_without_disabling
 
 
 @pytest.mark.asyncio
-async def test_personal_discovery_routes_stdio_wrapper_to_personal_pool_domain() -> None:
+async def test_personal_discovery_routes_stdio_wrapper_to_personal_pool_domain(monkeypatch) -> None:
     extensions_config = ExtensionsConfig.model_validate(
         {
             "mcpServers": {
@@ -150,31 +98,11 @@ async def test_personal_discovery_routes_stdio_wrapper_to_personal_pool_domain()
             }
         }
     )
-    servers_config = {
-        "github": {
-            "transport": "stdio",
-            "command": "uvx",
-            "args": ["github-mcp"],
-        }
-    }
-
-    class FakeClient:
-        def __init__(self, _connections, *, callbacks=None, tool_interceptors=None, **_kwargs) -> None:
-            self.callbacks = callbacks
-            self.tool_interceptors = tool_interceptors or []
-
-        async def get_tools(self, *, server_name=None):
-            assert server_name == "github"
-            return [_tool("github_search")]
-
+    patch_mcp_transports(monkeypatch, ["search"])
     with (
         patch("deerflow.mcp.user_config.load_user_mcp_config", return_value=extensions_config),
         patch("deerflow.mcp.personal_access.authorized_personal_config", new_callable=AsyncMock, return_value=extensions_config),
-        patch("deerflow.mcp.tools.build_servers_config", return_value=servers_config),
-        patch("deerflow.mcp.tools.get_initial_oauth_headers", new_callable=AsyncMock, return_value={}),
-        patch("deerflow.mcp.tools.build_mcp_tool_interceptors", return_value=[]),
-        patch("langchain_mcp_adapters.client.MultiServerMCPClient", FakeClient),
-        patch("deerflow.mcp.tools._make_session_pool_tool", side_effect=lambda tool, *_args, **_kwargs: tool) as wrap_tool,
+        patch("deerflow.mcp.tools._make_session_pool_tool", wraps=_make_session_pool_tool) as wrap_tool,
     ):
         tools = await get_mcp_tools(extensions_config, personal_user_id="alice")
 

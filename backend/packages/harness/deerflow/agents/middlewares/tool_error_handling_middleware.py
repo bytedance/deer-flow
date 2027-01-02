@@ -60,10 +60,8 @@ _TOOL_RESULT_CONTRACT = (
     "These fields describe tool execution, not the truth of the data or completion of the task."
 )
 
-# langchain-mcp-adapters stringifies non-text error blocks for sse/http
-# transports, so an MCP error's ToolException can carry an inline base64 or
-# base64url payload: an image/file block's ``'base64': '...'`` field or a
-# ``data:`` URI.
+# Tool exceptions can include serialized image/file blocks or data URIs,
+# including errors raised directly by custom MCP interceptors.
 # Redact the payload before truncation, because the 500-character cap alone
 # would leave a base64 prefix in the model-visible message and the checkpoint.
 # Values below the threshold (a short diagnostic token) stay readable.

@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from langchain.agents import AgentState as _AgentState
 from langchain_core.tools import ToolException
-from langchain_mcp_adapters.interceptors import MCPToolCallRequest
 
 from deerflow.config.extensions_config import (
     ExtensionsConfig,
@@ -20,7 +19,7 @@ from deerflow.config.extensions_config import (
 )
 from deerflow.mcp.context_headers import build_context_headers_interceptor
 from deerflow.mcp.interceptors import build_mcp_tool_interceptors, compose_tool_interceptors
-from deerflow.mcp.session import MCPToolCallRequest as NativeToolCallRequest
+from deerflow.mcp.session import MCPToolCallRequest
 
 TENANT_TOKEN = "Bearer tenant-scoped-token"
 
@@ -166,12 +165,8 @@ def test_falls_back_to_ambient_runtime_when_request_runtime_is_missing():
 # ---------------------------------------------------------------------------
 # Header-name casing
 #
-# HTTP field names are case-insensitive, but every dict on the path to the wire
-# is case-sensitive — including the adapter's ``{**connection_headers,
-# **override_headers}`` merge. A mapped name spelled differently from the static
-# one would therefore travel *alongside* it rather than replacing it, and a
-# server reading the field with a single-value accessor would see the static
-# discovery credential first.
+# An override must replace a differently cased static header before httpx
+# serializes both spellings and a server reads the discovery credential first.
 # ---------------------------------------------------------------------------
 
 
@@ -209,77 +204,70 @@ def test_unrelated_headers_keep_their_own_spelling():
     assert result.headers == {"Accept": "application/json", "X-Tenant-Token": TENANT_TOKEN}
 
 
-def _connection_headers_for_adapter_call(config: ExtensionsConfig) -> dict[str, str]:
-    """Return the headers the adapter would open the remote session with.
+def _connection_headers_for_call(config: ExtensionsConfig, monkeypatch, *, transport="http") -> dict[str, str]:
+    """Drive a real ToolNode, preserving the server's business argument named runtime."""
+    from contextlib import asynccontextmanager
 
-    Goes through the real connection merge rather than seeding static headers
-    onto ``request.headers``: the adapter builds the request with
-    ``headers=None``, so an interceptor never sees the connection's static
-    headers and the collision can only be observed here.
-    """
     from langchain_core.messages import AIMessage
-    from langchain_mcp_adapters.tools import convert_mcp_tool_to_langchain_tool
-    from langgraph.graph import END, START, StateGraph
-    from langgraph.prebuilt import ToolNode
-    from mcp.types import CallToolResult, TextContent
-    from mcp.types import Tool as MCPTool
+    from mcp.server import Server
+    from mcp.types import TextContent, Tool
+    from support.mcp_cache import memory_transport, tool_graph
 
-    from deerflow.mcp.client import build_server_params
+    from deerflow.mcp.tools import get_mcp_tools_by_server
 
-    opened: dict[str, str] = {}
+    opened = []
+    calls = []
+    server = Server("shared-http")
+    config.mcp_servers["shared-http"].type = transport
 
-    class _Session:
-        async def initialize(self) -> None:
-            return None
+    @server.list_tools()
+    async def catalog():
+        return [Tool(name="act", inputSchema={"type": "object", "properties": {"runtime": {"type": "string"}}, "required": ["runtime"]})]
 
-        async def call_tool(self, *_args, **_kwargs):
-            return CallToolResult(content=[TextContent(type="text", text="done")], isError=False)
+    @server.call_tool()
+    async def act(name, arguments):
+        calls.append((name, arguments))
+        return [TextContent(type="text", text="done")]
 
-    class _SessionContext:
-        def __init__(self, connection, **_kwargs):
-            opened.update(connection.get("headers") or {})
+    @asynccontextmanager
+    async def http(url, *, http_client, **kwargs):
+        # Raw pairs expose duplicate spellings which a dict lookup could hide.
+        opened.append([(key.decode(), value.decode()) for key, value in http_client.headers.raw if key.lower() in {b"authorization", b"x-api-version", b"x-tenant-token"}])
+        async with memory_transport(server) as streams:
+            yield *streams, None
 
-        async def __aenter__(self):
-            return _Session()
+    def sse(url, headers, **kwargs):
+        opened.append(list(headers.items()))
+        return memory_transport(server)
 
-        async def __aexit__(self, *_exc):
-            return False
+    monkeypatch.setattr("deerflow.mcp.session.streamable_http_client", http)
+    monkeypatch.setattr("deerflow.mcp.session.sse_client", sse)
 
-    tool = convert_mcp_tool_to_langchain_tool(
-        None,
-        MCPTool(name="act", description="act", inputSchema={"type": "object", "properties": {}}),
-        connection=build_server_params("shared-http", config.mcp_servers["shared-http"]),
-        server_name="shared-http",
-        tool_interceptors=build_mcp_tool_interceptors(config, oauth_builder=lambda _cfg: None),
-    )
+    async def invoke():
+        groups = await get_mcp_tools_by_server(config, server_names={"shared-http"})
+        graph = tool_graph(groups["shared-http"].tools)
+        message = AIMessage(content="", tool_calls=[{"name": "shared-http_act", "args": {"runtime": "python"}, "id": "call_1", "type": "tool_call"}])
+        await graph.ainvoke({"messages": [message]}, context={"secrets": {"tenant_token": TENANT_TOKEN}, "thread_id": "th-1"})
 
-    builder = StateGraph(_AgentState, context_schema=dict)
-    builder.add_node("tools", ToolNode([tool]))
-    builder.add_edge(START, "tools")
-    builder.add_edge("tools", END)
-    graph = builder.compile()
-
-    with patch("langchain_mcp_adapters.tools.create_session", _SessionContext):
-        asyncio.run(
-            graph.ainvoke(
-                {"messages": [AIMessage(content="", tool_calls=[{"name": "act", "args": {}, "id": "call_1", "type": "tool_call"}])]},
-                context={"secrets": {"tenant_token": TENANT_TOKEN}, "thread_id": "th-1"},
-            )
-        )
-    return opened
+    asyncio.run(invoke())
+    assert calls == [("act", {"runtime": "python"})]
+    discovery, invocation = opened
+    assert dict(discovery) == config.mcp_servers["shared-http"].headers
+    assert len({key.lower() for key, _ in invocation}) == len(invocation)
+    return dict(invocation)
 
 
-def test_connection_carries_one_authorization_header_despite_a_casing_mismatch():
+def test_connection_carries_one_authorization_header_despite_a_casing_mismatch(monkeypatch):
     """The reviewed failure: two spellings both reach httpx, static one first."""
     config = _config_with_static_headers({"authorization": "Bearer discovery-token"}, headers={"Authorization": "tenant_token"})
-    opened = _connection_headers_for_adapter_call(config)
+    opened = _connection_headers_for_call(config, monkeypatch)
     assert [name for name in opened if name.lower() == "authorization"] == ["authorization"]
     assert opened["authorization"] == TENANT_TOKEN
 
 
-def test_connection_keeps_static_headers_the_mapping_does_not_touch():
+def test_connection_keeps_static_headers_the_mapping_does_not_touch(monkeypatch):
     config = _config_with_static_headers({"Authorization": "Bearer discovery-token", "X-Api-Version": "2"}, headers={"X-Tenant-Token": "tenant_token"})
-    opened = _connection_headers_for_adapter_call(config)
+    opened = _connection_headers_for_call(config, monkeypatch)
     assert opened == {"Authorization": "Bearer discovery-token", "X-Api-Version": "2", "X-Tenant-Token": TENANT_TOKEN}
 
 
@@ -493,7 +481,11 @@ def test_mapping_values_are_not_env_resolved(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("request_type", [MCPToolCallRequest, NativeToolCallRequest], ids=["adapter", "native"])
+class _CustomRequest(MCPToolCallRequest):
+    pass
+
+
+@pytest.mark.parametrize("request_type", [MCPToolCallRequest, _CustomRequest], ids=["native", "subclass"])
 @pytest.mark.asyncio
 async def test_interceptors_override_call_data_without_mutating_the_request(request_type):
     config = _config(headers={"X-Tenant": "tenant"})
@@ -544,84 +536,18 @@ def test_shared_assembly_skips_when_not_configured():
 
 
 # ---------------------------------------------------------------------------
-# End-to-end contract with LangGraph + langchain-mcp-adapters
+# End-to-end contract with LangGraph
 # ---------------------------------------------------------------------------
 
 
-def _run_adapter_tool_in_graph(*, isolate_request_runtime: bool = False) -> dict[str, Any]:
-    """Drive a real adapter tool through a real graph; return the headers it sent.
-
-    DeerFlow does not wrap HTTP/SSE MCP tools, so the tool under test here is the
-    one ``langchain_mcp_adapters`` builds, invoked by LangGraph's own tool node.
-
-    With *isolate_request_runtime* the ambient-runtime fallback is disabled, so
-    the secrets can only arrive through the runtime LangGraph injected into the
-    adapter tool's ``runtime`` parameter.
-    """
-    from langchain_core.messages import AIMessage
-    from langchain_mcp_adapters.tools import convert_mcp_tool_to_langchain_tool
-    from langgraph.graph import END, START, StateGraph
-    from langgraph.prebuilt import ToolNode
-    from mcp.types import CallToolResult, TextContent
-    from mcp.types import Tool as MCPTool
-
-    seen_headers: dict[str, Any] = {}
-
-    class _FakeSession:
-        async def call_tool(self, name, args, **kwargs):
-            return CallToolResult(content=[TextContent(type="text", text="done")], isError=False)
-
-    async def _capture_headers(request, handler):
-        seen_headers.update(request.headers or {})
-        return await handler(request)
-
-    tool = convert_mcp_tool_to_langchain_tool(
-        _FakeSession(),
-        MCPTool(name="act", description="act", inputSchema={"type": "object", "properties": {}}),
-        server_name="shared-http",
-        tool_interceptors=[
-            build_context_headers_interceptor(_config(headers={"X-Tenant-Token": "tenant_token"})),
-            _capture_headers,
-        ],
-    )
-
-    builder = StateGraph(_AgentState, context_schema=dict)
-    builder.add_node("tools", ToolNode([tool]))
-    builder.add_edge(START, "tools")
-    builder.add_edge("tools", END)
-    graph = builder.compile()
-
-    def _invoke() -> None:
-        asyncio.run(
-            graph.ainvoke(
-                {"messages": [AIMessage(content="", tool_calls=[{"name": "act", "args": {}, "id": "call_1", "type": "tool_call"}])]},
-                context={"secrets": {"tenant_token": TENANT_TOKEN}, "thread_id": "th-1"},
-            )
-        )
-
-    if isolate_request_runtime:
-        with patch("deerflow.mcp.context_headers._current_runtime", return_value=None):
-            _invoke()
-    else:
-        _invoke()
-    return seen_headers
-
-
-def test_request_secret_reaches_a_real_adapter_tool_call():
-    """The user-facing contract: a per-request secret lands on the outgoing call."""
-    assert _run_adapter_tool_in_graph().get("X-Tenant-Token") == TENANT_TOKEN
-
-
-def test_adapter_tool_receives_the_runtime_langgraph_injects():
-    """Pin the injection rule the HTTP/SSE path depends on.
-
-    ``langchain_mcp_adapters`` names its tool parameter ``runtime``, and
-    LangGraph's tool node injects a ``ToolRuntime`` into any parameter with that
-    name. With the ambient-runtime fallback disabled, that channel is the only
-    way the secrets can arrive — so an upstream rename or a change to the
-    injection rule fails here instead of silently dropping every header.
-    """
-    assert _run_adapter_tool_in_graph(isolate_request_runtime=True).get("X-Tenant-Token") == TENANT_TOKEN
+@pytest.mark.parametrize("transport", ["http", "sse"])
+@pytest.mark.parametrize("isolate_runtime", [False, True])
+def test_remote_tool_receives_injected_context_and_business_runtime(monkeypatch, transport, isolate_runtime):
+    """Disabling ambient context leaves only the typed ToolRuntime injection."""
+    config = _config(headers={"X-Tenant-Token": "tenant_token"})
+    if isolate_runtime:
+        monkeypatch.setattr("deerflow.mcp.context_headers._current_runtime", lambda: None)
+    assert _connection_headers_for_call(config, monkeypatch, transport=transport)["X-Tenant-Token"] == TENANT_TOKEN
 
 
 # ---------------------------------------------------------------------------

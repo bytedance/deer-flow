@@ -1,8 +1,7 @@
 """Persistent MCP session pool for stateful tool calls.
 
-When MCP tools are loaded via langchain-mcp-adapters with ``session=None``,
-each tool call creates a new MCP session. For stateful servers like Playwright,
-this means browser state (opened pages, filled forms) is lost between calls.
+Stateful stdio servers retain browser pages and other process state only
+while the same session stays open.
 
 This module provides a session pool that maintains persistent MCP sessions,
 scoped by ``(server_name, scope_key, owning_loop, ownership_domain)``. Consecutive calls on

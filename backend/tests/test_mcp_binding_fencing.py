@@ -5,8 +5,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from langchain_core.tools import StructuredTool
-from pydantic import BaseModel
 
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.mcp import session_pool as session_pool_module
@@ -234,12 +232,8 @@ async def test_reset_fences_old_pool_and_old_binding():
     create_session.assert_not_called()
 
 
-class _EmptyArgs(BaseModel):
-    pass
-
-
 @pytest.mark.asyncio
-async def test_discovery_captures_pool_and_binding_before_first_await():
+async def test_discovery_captures_pool_and_binding_before_first_await(monkeypatch):
     from deerflow.mcp.tools import get_mcp_tools
 
     config = ExtensionsConfig.model_validate(
@@ -264,38 +258,28 @@ async def test_discovery_captures_pool_and_binding_before_first_await():
 
     pool.ensure_binding.side_effect = ensure_binding
 
-    async def raw_tool() -> str:
-        return "ok"
+    from support.mcp_cache import patch_mcp_transports
 
-    tool = StructuredTool(
-        name="A_echo",
-        description="echo",
-        args_schema=_EmptyArgs,
-        coroutine=raw_tool,
-    )
+    def catalog(params):
+        assert params.command == "x"
+        order.append("discover")
+        return ["echo"]
 
-    class FakeClient:
-        def __init__(self, *_args, **_kwargs):
-            self.callbacks = None
-            self.tool_interceptors = []
-
-        async def get_tools(self, *, server_name=None):
-            assert server_name == "A"
-            order.append("discover")
-            return [tool]
+    patch_mcp_transports(monkeypatch, catalog)
 
     with (
         patch("deerflow.mcp.tools.get_session_pool", return_value=pool),
         patch("deerflow.mcp.tools.build_servers_config", return_value=servers),
         patch("deerflow.mcp.tools.get_initial_oauth_headers", new_callable=AsyncMock, return_value={}),
         patch("deerflow.mcp.tools.build_mcp_tool_interceptors", return_value=[]),
-        patch("langchain_mcp_adapters.client.MultiServerMCPClient", FakeClient),
         patch("deerflow.mcp.tools._make_session_pool_tool", side_effect=lambda wrapped, *_args, **_kwargs: wrapped) as wrap,
     ):
         tools = await get_mcp_tools(config)
 
     assert order[:2] == ["bind", "discover"]
-    assert tools == [tool]
+    assert tools == [wrap.call_args.args[0]]
+    assert tools[0].name == "A_echo"
+    assert wrap.call_args.args[1] == "A"
     assert wrap.call_args.kwargs["pool"] is pool
     assert wrap.call_args.kwargs["binding"] is binding
 

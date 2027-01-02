@@ -1236,19 +1236,18 @@ def test_prepare_stdio_connection_refuses_symlinked_tmp_dir(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
-async def test_task_tool_caller_supports_pydantic_validated_adapter_interceptors(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_task_tool_caller_supports_pydantic_validated_interceptors(monkeypatch: pytest.MonkeyPatch) -> None:
     import json
     import sys
     import types
 
     import httpx
     import pydantic
-    from langchain_mcp_adapters.interceptors import MCPToolCallRequest as AdapterMCPToolCallRequest
 
     @pydantic.validate_call(config=pydantic.ConfigDict(strict=True))
-    async def cached_interceptor(request: AdapterMCPToolCallRequest, handler):
-        assert isinstance(request, AdapterMCPToolCallRequest)
-        assert isinstance(request, MCPToolCallRequest)
+    async def cached_interceptor(request: MCPToolCallRequest, handler):
+        assert type(request) is MCPToolCallRequest
+        assert request.server_name == "reports"
         if request.args.get("cached"):
             return {"status": "cached", "tool": request.name}
         return await handler(request.override(headers={"X-Validated": "ok"}))
@@ -1330,33 +1329,32 @@ async def test_task_tool_caller_supports_pydantic_validated_adapter_interceptors
 
 
 @pytest.mark.asyncio
-async def test_compose_tool_interceptors_accepts_both_validated_request_types_and_preserves_base_type() -> None:
+async def test_compose_tool_interceptors_preserves_request_type_across_validated_interceptors() -> None:
     import pydantic
-    from langchain_mcp_adapters.interceptors import MCPToolCallRequest as AdapterMCPToolCallRequest
 
     from deerflow.mcp.interceptors import compose_tool_interceptors
 
     @pydantic.validate_call(config=pydantic.ConfigDict(strict=True))
-    async def adapter_validated(request: AdapterMCPToolCallRequest, handler):
-        # Construct a fresh adapter request to confirm downstream native-validated interceptors still receive a compatible type.
+    async def outer_validated(request: MCPToolCallRequest, handler):
+        # Pass a fresh request through a second strictly validated interceptor.
         return await handler(
-            AdapterMCPToolCallRequest(
+            MCPToolCallRequest(
                 name=request.name,
                 args=request.args,
                 server_name=request.server_name,
-                headers={**(request.headers or {}), "X-Adapter": "1"},
+                headers={**(request.headers or {}), "X-Outer": "1"},
                 runtime=request.runtime,
             )
         )
 
     @pydantic.validate_call(config=pydantic.ConfigDict(strict=True))
-    async def native_validated(request: MCPToolCallRequest, handler):
-        return await handler(request.override(headers={**(request.headers or {}), "X-Native": "2"}))
+    async def inner_validated(request: MCPToolCallRequest, handler):
+        return await handler(request.override(headers={**(request.headers or {}), "X-Inner": "2"}))
 
     async def echo(request: MCPToolCallRequest):
         return request
 
-    handler = compose_tool_interceptors([adapter_validated, native_validated], echo)
+    handler = compose_tool_interceptors([outer_validated, inner_validated], echo)
     result = await handler(MCPToolCallRequest(name="lookup", args={"q": "x"}, server_name="srv"))
     assert type(result) is MCPToolCallRequest
-    assert result.headers == {"X-Adapter": "1", "X-Native": "2"}
+    assert result.headers == {"X-Outer": "1", "X-Inner": "2"}

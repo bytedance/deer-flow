@@ -331,14 +331,13 @@ class McpTaskToolCaller:
         interceptors: list[Any],
         connection_scope: MCPPoolDomain,
     ) -> Any:
-        from deerflow.mcp.session import MCPToolCallRequest, create_session
+        from deerflow.mcp.session import MCPToolCallRequest, call_remote_tool
 
         async def execute(request: MCPToolCallRequest) -> Any:
-            call_kwargs: dict[str, Any] = {}
-            if timeout_seconds:
-                call_kwargs["read_timeout_seconds"] = timedelta(seconds=timeout_seconds)
-
             if persistent_session:
+                call_kwargs: dict[str, Any] = {}
+                if timeout_seconds:
+                    call_kwargs["read_timeout_seconds"] = timedelta(seconds=timeout_seconds)
                 assert session is not None and pool is not None
                 if request.headers:
                     if isinstance(request.headers, Mapping):
@@ -360,47 +359,13 @@ class McpTaskToolCaller:
                     **domain_kwargs,
                 )
 
-            effective_connection = dict(connection)
-            if request.headers:
-                effective_connection["headers"] = apply_header_overrides(
-                    effective_connection.get("headers") or {},
-                    dict(request.headers),
-                )
-            captured: BaseException | None = None
-            call_result: Any | None = None
-            # Enter and exit the SDK's AnyIO cancel scopes in the same task.
-            try:
-                async with (
-                    asyncio.timeout(session_init_timeout_seconds) as init_timeout,
-                    create_session(effective_connection) as remote_session,
-                ):
-                    await remote_session.initialize()
-                    # Tool calls have their own independent timeout below.
-                    init_timeout.reschedule(None)
-                    try:
-                        call = remote_session.call_tool(
-                            request.name,
-                            request.args,
-                            **call_kwargs,
-                        )
-                        if timeout_seconds:
-                            call_result = await asyncio.wait_for(
-                                call,
-                                timeout=timeout_seconds,
-                            )
-                        else:
-                            call_result = await call
-                    except BaseException as exc:  # Propagate the call error after transport cleanup.
-                        captured = exc
-            except TimeoutError:
-                if not init_timeout.expired():
-                    raise
-                raise TimeoutError(f"MCP task session initialization for server {server_name!r} timed out after {session_init_timeout_seconds}s") from None
-            if captured is not None:
-                raise captured
-            if call_result is None:
-                raise RuntimeError(f"MCP task tool {request.name!r} returned no result")
-            return call_result
+            return await call_remote_tool(
+                connection,
+                request,
+                session_init_timeout=session_init_timeout_seconds,
+                tool_call_timeout=timeout_seconds,
+                operation="MCP task",
+            )
 
         handler = compose_tool_interceptors(interceptors, execute)
 
