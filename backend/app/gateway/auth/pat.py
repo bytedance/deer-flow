@@ -96,6 +96,7 @@ _PAT_ROUTE_RULES: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = (
     # Project document shelf (Phase 2 Slice B): enumerated per implemented
     # route — list/upload on the collection, content and trash on the item.
     (frozenset({"GET", "POST"}), re.compile(r"^/api/projects/[^/]+/documents$")),
+    (frozenset({"POST"}), re.compile(r"^/api/projects/[^/]+/documents/search$")),
     (frozenset({"GET"}), re.compile(r"^/api/projects/[^/]+/documents/[^/]+/content$")),
     (frozenset({"DELETE"}), re.compile(r"^/api/projects/[^/]+/documents/[^/]+$")),
     # Promotion and the conversation-files view (Phase 2 Slice C): save a
