@@ -865,6 +865,11 @@ _app_config_skip_commit: ContextVar[bool] = ContextVar(
 )
 
 
+def app_config_commit_pending() -> bool:
+    """Whether this context can see a candidate that is unsafe to cache globally."""
+    return _pending_commit_app_config.get() is not None or _app_config_skip_commit.get()
+
+
 @contextmanager
 def defer_app_config_commit() -> Iterator[None]:
     """Read ``AppConfig`` without publishing the cache or applying config singletons.

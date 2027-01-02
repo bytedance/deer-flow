@@ -37,7 +37,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SecretBytes, SecretStr, field_validator, model_validator
 
 from deerflow.config.memory_config import get_memory_config
 from deerflow.constants import BUILTIN_MEMORY_BACKENDS
@@ -1368,8 +1368,12 @@ def _effective_connection_signature(cfg: Any) -> dict[str, Any]:
     return signature
 
 
-def _opaque_option_identity(value: Any) -> str:
-    """Identify injected clients within this process without rendering their contents."""
+def _model_option_identity(value: Any) -> str:
+    """Compare secrets before JSON masking, and opaque clients without rendering them."""
+    if isinstance(value, (SecretStr, SecretBytes)):
+        secret = value.get_secret_value()
+        data = secret.encode("utf-8") if isinstance(secret, str) else secret
+        return f"{type(value).__name__}:{hashlib.sha256(data).hexdigest()}"
     cls = type(value)
     return f"{cls.__module__}.{cls.__qualname__}:{id(value)}"
 
@@ -1386,8 +1390,8 @@ def _model_set_signature(app_config: Any) -> tuple[str, ...]:
     """
     signature = []
     for model in app_config.models:
-        settings = model.model_dump(mode="json", exclude={"display_name", "description", "aliases"}, fallback=_opaque_option_identity)
-        signature.append(hashlib.sha256(json.dumps(settings, sort_keys=True).encode("utf-8")).hexdigest())
+        settings = model.model_dump(mode="python", exclude={"display_name", "description", "aliases"})
+        signature.append(hashlib.sha256(json.dumps(settings, sort_keys=True, default=_model_option_identity).encode("utf-8")).hexdigest())
     return tuple(signature)
 
 
@@ -1419,11 +1423,17 @@ def _eligible_host_models(backend: type[MemoryManager]) -> tuple[Any, tuple[str,
     Check the live policy on both reads. An opt-out acts like an empty catalog
     so it neither triggers a build nor starts a failure window.
     """
+    from deerflow.config.app_config import app_config_commit_pending
+
+    # Validation and extension installation can observe a candidate on both
+    # reads, even if it is later rejected. Skip it without starting cooldown.
+    if app_config_commit_pending():
+        return None, ()
     read = _read_model_set()
     if read is None:
         return None
     config, signature = read
-    if signature and not backend.accepts_host_model(get_memory_config().backend_config):
+    if signature and (not backend.accepts_host_model(config.memory.backend_config) or not backend.accepts_host_model(get_memory_config().backend_config)):
         return config, ()
     return read
 
@@ -1475,32 +1485,12 @@ def _record_model_failure_locked(manager: MemoryManager, key: object) -> None:
 
 
 def _refresh_llm_for_reloaded_models(manager: MemoryManager) -> None:
-    """Re-arm the host LLM while the backend has no usable extraction model.
+    """Retry missing or broken models until the first successful installation.
 
-    The gate is the backend's own state (``needs_host_model``), not "does the
-    merged config list models?". Both halves of the same bug live here: a fresh
-    install starts with no model at all, and a copied config starts with an entry
-    that does not build (a missing provider package, a typo in ``use``). In both
-    cases the backend holds no client and every extraction fails with "no LLM is
-    configured" until the process restarts. A backend that already has a model is
-    left alone: re-checking a key rotation on every memory call would put a
-    merged-config read on the hot path of every turn.
-
-    A failed rebuild is not recorded as armed -- that would gate off the only
-    self-heal path -- but it is rate-limited *per model set*, so a broken entry
-    cannot rebuild and log a traceback on every memory call while a repaired one
-    is retried on the next lookup. The window belongs to the set that failed, not
-    to the last failure, so a catalog switch that fails elsewhere does not hand
-    the earlier set a fresh attempt. The install itself mirrors the judge refresh:
-    publish under the lock, after revalidating, so a config edit during the build
-    cannot install a superseded client.
+    Construction runs outside the manager lock. Check the manager, catalog
+    and fallback policy again before sharing the client with queued updates.
     """
     if not manager.needs_host_model():
-        # Nothing to arm: the backend owns a model (an explicit
-        # `memory.backend_config.model`, or one it armed on an earlier lookup).
-        # Record the closed gate so later lookups stay free. Under the lock, and
-        # only while this manager is still the singleton, so a build that lost a
-        # reset race cannot close the gate for its replacement.
         with _model_update_lock():
             if not _manager_is_live_locked(manager):
                 return
@@ -1528,9 +1518,6 @@ def _refresh_llm_for_reloaded_models(manager: MemoryManager) -> None:
         return
     with _model_update_lock():
         if not _manager_is_live_locked(manager):
-            # The backend was retired (reset / runtime switch) while this client
-            # was being built; installing it would close the re-arm gate for the
-            # manager that replaced it.
             return
         if not manager.needs_host_model():
             # Another lookup armed this backend while we were building. An
@@ -1552,8 +1539,6 @@ def _refresh_llm_for_reloaded_models(manager: MemoryManager) -> None:
             return
         manager.refresh_llm(llm)
         manager._model_armed_signature = signature
-        # Installing a client closes the re-arm gate for the process lifetime,
-        # so the recorded failures cannot be consulted again before a reset.
         manager._model_failures = {}
     logger.info("Memory host model armed after a model-config change (%d model(s) available)", len(signature))
 
@@ -1693,7 +1678,7 @@ def _lookup_memory_manager(extensions: LoadedExtensions | None) -> tuple[MemoryM
     # reach here. Reading and publishing the cached manager + snapshot pair
     # under _manager_lock prevents torn reads across snapshot swaps and avoids
     # returning None if reset_memory_manager() races concurrently. Judge refresh
-    # always runs AFTER releasing _manager_lock.
+    # and model recovery run after releasing _manager_lock.
     cached: MemoryManager | None = None
     displaced_managers: list[MemoryManager] = []
     created: MemoryManager | None = None

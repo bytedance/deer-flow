@@ -87,7 +87,14 @@ back to the failed set preserves its deadline. An unreadable catalog also
 triggers a 60-second wait before memory retries the read. An empty catalog
 does not start a cooldown.
 
+During validation or deferred configuration loading, DeerMem skips host model
+installation. The next ordinary lookup can retry immediately. Each extension
+snapshot tracks its own client and retry deadlines.
+
 An explicit `memory.backend_config.host_llm: null` disables host injection.
+For Python hosts, either the application snapshot or a separate memory override
+can disable the fallback. A credential change during construction invalidates
+the unfinished client, including when the key is a Pydantic SecretStr.
 If you add a dedicated `memory.backend_config.model` while extraction has no
 client, extraction stays off until you restart the Gateway to load that model.
 Once installed, a client stays in use until restart, including after edits or

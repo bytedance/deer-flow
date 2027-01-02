@@ -18,6 +18,7 @@ from concurrent.futures import Future
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Event, Thread
+from types import SimpleNamespace
 from typing import Any, ClassVar
 from unittest.mock import MagicMock, patch
 
@@ -251,7 +252,7 @@ def _model_signature(*names: str) -> tuple[str, ...]:
     return tuple(f"digest-{name}" for name in names)
 
 
-_SNAPSHOT = object()
+_SNAPSHOT = SimpleNamespace(memory=MemoryConfig())
 """Stand-in for the merged ``AppConfig`` a patched read hands back."""
 
 
@@ -311,7 +312,6 @@ def test_manager_does_not_rearm_a_manager_that_started_with_a_model(monkeypatch,
 
 @pytest.fixture
 def model_clock(monkeypatch):
-    from types import SimpleNamespace
 
     clock = MagicMock(return_value=100.0)
     monkeypatch.setattr(manager_module, "time", SimpleNamespace(monotonic=clock))
@@ -377,7 +377,6 @@ def test_deermem_refresh_llm_ignores_none(memory_catalog) -> None:
 def test_deermem_refresh_llm_keeps_an_explicitly_configured_model(memory_catalog) -> None:
     """``memory.backend_config.model`` wins over the host default: the operator's
     choice must not be replaced by the zero-config fallback on a reload."""
-    from types import SimpleNamespace
 
     manager = get_memory_manager()
 
@@ -395,7 +394,6 @@ def test_deermem_refresh_llm_keeps_an_explicitly_configured_model(memory_catalog
 def test_model_set_signature_tracks_names_and_credentials(monkeypatch) -> None:
     """The signature must move when models are added or their connection details
     change, and stay put otherwise -- it is the only trigger for the refresh."""
-    from types import SimpleNamespace
 
     from deerflow.config.model_config import ModelConfig
 
@@ -429,7 +427,6 @@ def test_model_set_signature_tracks_an_endpoint_edit(monkeypatch) -> None:
     documented OpenAI-compatible providers, while ``api_base`` is canonical only
     for classes that declare it. An endpoint edit must invalidate the signature,
     or an in-flight build installs the retired endpoint and closes the gate."""
-    from types import SimpleNamespace
 
     from deerflow.config.model_config import ModelConfig
 
@@ -626,11 +623,10 @@ def test_the_client_is_built_from_the_snapshot_that_was_digested(monkeypatch, re
     A -> B -> A makes the revalidation compare A's digest against A's config and
     accept a client built from B -- both look current, so nothing notices.
     """
-    from types import SimpleNamespace
 
     from deerflow.config.model_config import ModelConfig
 
-    snapshot = SimpleNamespace(models=[ModelConfig(name="a", use="langchain_openai:ChatOpenAI", model="m", api_key="sk")])
+    snapshot = SimpleNamespace(memory=MemoryConfig(), models=[ModelConfig(name="a", use="langchain_openai:ChatOpenAI", model="m", api_key="sk")])
     monkeypatch.setattr("deerflow.config.get_app_config", lambda **kwargs: snapshot)
 
     handed: list = []
@@ -673,7 +669,6 @@ def test_a_retired_manager_cannot_publish_a_failure_deadline(monkeypatch, record
     replacement exists. Recording that deadline would make the replacement skip
     an already readable catalog for a full window, so failures are scoped to the
     manager that produced them -- the same identity check the install path has."""
-    from types import SimpleNamespace
 
     from deerflow.config.model_config import ModelConfig
 
@@ -682,7 +677,7 @@ def test_a_retired_manager_cannot_publish_a_failure_deadline(monkeypatch, record
     def _config(**kwargs):
         if not readable["value"]:
             raise ValueError("cannot decrypt the managed model catalog")
-        return SimpleNamespace(models=[ModelConfig(name="a", use="langchain_openai:ChatOpenAI", model="m", api_key="sk")])
+        return SimpleNamespace(memory=MemoryConfig(), models=[ModelConfig(name="a", use="langchain_openai:ChatOpenAI", model="m", api_key="sk")])
 
     monkeypatch.setattr("deerflow.config.get_app_config", _config)
     stale = get_memory_manager()
@@ -982,6 +977,142 @@ def test_injected_http_client_preserves_extraction(memory_catalog, extraction_re
         _queue_extraction(manager)
         assert extraction_requests == [("general.invalid", "gpt-4o-mini")]
         assert "User prefers dark mode" in [item["content"] for item in manager.get_memory()["facts"]]
+
+
+def _host_config(key="test", **backend_config):
+    from deerflow.config.app_config import AppConfig
+
+    model = dict(name="general", use="langchain_openai:ChatOpenAI", model="gpt-4o-mini", api_key=key, base_url="https://general.invalid/v1")
+    return AppConfig(sandbox={"use": "test"}, models=[model], memory={"backend_config": backend_config})
+
+
+@pytest.mark.parametrize("cold_start", [False, True])
+@pytest.mark.parametrize("stage", ["pending", "deferred"])
+def test_uncommitted_model_never_reaches_extraction(memory_catalog, extraction_requests, model_clock, stage, cold_start):
+    from deerflow.config.app_config import defer_app_config_commit, get_app_config, validate_app_config_before_commit
+
+    original = None if cold_start else get_memory_manager()
+    model = _host_config().models[0].model_dump(exclude_unset=True)
+    memory_catalog(models=[model])
+    if stage == "pending":
+
+        def reject(candidate):
+            nonlocal manager
+            assert candidate.models[0].name == "general"
+            manager = get_memory_manager()
+            raise ValueError("candidate rejected")
+
+        with pytest.raises(ValueError, match="candidate rejected"), validate_app_config_before_commit(reject):
+            get_app_config()
+    else:
+        with defer_app_config_commit():
+            assert get_app_config().models[0].name == "general"
+            manager = get_memory_manager()
+
+    memory_catalog()
+    assert not get_app_config().models
+    assert original is None or manager is original
+    assert get_memory_manager() is manager
+    _queue_extraction(manager)
+    assert extraction_requests == []
+    assert manager._llm is manager._updater._llm is None
+    assert not manager._model_failures
+    memory_catalog(models=[model])
+    assert get_memory_manager() is manager
+    assert manager._llm is not None
+    assert manager._llm is manager._updater._llm
+
+
+@pytest.mark.parametrize("stage", ["startup", "lookup", "during_build"])
+def test_python_snapshot_opt_out_blocks_extraction(memory_catalog, extraction_requests, stage):
+    from deerflow.config.app_config import set_app_config
+
+    if stage != "startup":
+        get_memory_manager()
+    disabled = _host_config(host_llm=None)
+    if stage == "during_build":
+        set_app_config(_host_config())
+        with _paused_lookup() as result:
+            set_app_config(disabled)
+        manager = result.result()
+    else:
+        set_app_config(disabled)
+        manager = get_memory_manager()
+    assert "host_llm" not in get_memory_config().backend_config
+    assert get_memory_manager() is manager
+    _queue_extraction(manager)
+    assert extraction_requests == []
+    assert manager._llm is manager._updater._llm is None
+
+
+def test_memory_override_can_veto_python_snapshot(memory_catalog, extraction_requests):
+    from deerflow.config.app_config import set_app_config
+
+    manager = get_memory_manager()
+    set_app_config(_host_config())
+    set_memory_config(MemoryConfig(backend_config={"host_llm": None}))
+    assert get_memory_manager() is manager
+    _queue_extraction(manager)
+    assert extraction_requests == []
+    assert manager._llm is manager._updater._llm is None
+
+
+def test_secret_rotation_before_first_install_discards_old_client(memory_catalog, extraction_requests):
+    from pydantic import SecretStr
+
+    from deerflow.config.app_config import set_app_config
+
+    manager = get_memory_manager()
+    first = _host_config(SecretStr("synthetic-first"))
+    second = _host_config(SecretStr("synthetic-second"))
+    set_app_config(first)
+    with _paused_lookup() as result:
+        set_app_config(second)
+    assert result.result() is manager
+    assert manager._llm is manager._updater._llm is None
+    old_signature = manager_module._model_set_signature(first)
+    assert old_signature == manager_module._model_set_signature(_host_config(SecretStr("synthetic-first")))
+    assert old_signature != manager_module._model_set_signature(second)
+    assert "synthetic-first" not in "".join(old_signature)
+    assert get_memory_manager() is manager
+    _queue_extraction(manager)
+    assert extraction_requests == [("general.invalid", "gpt-4o-mini")]
+    assert manager._updater._llm.openai_api_key == second.models[0].api_key
+
+
+def test_extension_snapshot_recovery_is_independent(memory_catalog):
+    from deerflow.extensions import ExtensionRegistry
+
+    snapshot = ExtensionRegistry().build()
+    process = get_memory_manager()
+    isolated = get_memory_manager(extensions=snapshot)
+    assert process is not isolated
+    _save_general_model()
+    assert get_memory_manager() is process
+    assert process._llm is not None
+    assert isolated._llm is None
+    assert get_memory_manager(extensions=snapshot) is isolated
+    assert isolated._llm is isolated._updater._llm is not None
+    assert isolated._llm is not process._llm
+
+
+def test_extension_snapshot_cooldown_is_independent(catalog, model_clock):
+    from deerflow.extensions import ExtensionRegistry
+
+    snapshot = ExtensionRegistry().build()
+    process = get_memory_manager()
+    isolated = get_memory_manager(extensions=snapshot)
+    catalog.select("shared")
+    catalog.build.side_effect = [None, "isolated", "process"]
+    assert get_memory_manager() is process
+    assert get_memory_manager(extensions=snapshot) is isolated
+    assert isolated._refreshed == ["isolated"]
+    assert get_memory_manager() is process
+    assert process._refreshed == []
+    assert catalog.build.call_count == 2
+    model_clock.return_value += 60
+    assert get_memory_manager() is process
+    assert process._refreshed == ["process"]
 
 
 def test_opaque_options_use_identity_without_rendering_contents():
@@ -1543,7 +1674,6 @@ def test_judge_hot_reload_refreshes_across_multiple_snapshots_and_updates_both_i
 def test_run_bound_snapshot_isolates_writes_reads_and_tools_after_leaving_assembly_context() -> None:
     import asyncio
     import json
-    from types import SimpleNamespace
 
     from deerflow_extension_api import MemoryBackendRegistry, require_capability
     from langchain_core.messages import AIMessage, HumanMessage
