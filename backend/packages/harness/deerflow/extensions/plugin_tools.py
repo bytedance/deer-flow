@@ -19,6 +19,7 @@ from langchain.tools import ToolRuntime
 from langchain_core.tools import StructuredTool, ToolException
 
 from deerflow.config.plugin_settings import defaults
+from deerflow.runtime.context_keys import FILE_INPUT_CONTEXT_KEY
 from deerflow.runtime.user_context import resolve_runtime_owner
 from deerflow.tools.tool_provenance import tag_plugin_tool
 
@@ -87,12 +88,14 @@ def _build_tool(source, plugin, declaration):
             owner = resolve_runtime_owner(runtime)
             if owner is None:
                 raise ToolException("Plugin tools require an execution user.")
+            file_input = context.get(FILE_INPUT_CONTEXT_KEY)
             tool_context = ToolContext(
                 ExtensionPrincipal(owner),
                 MappingProxyType(settings),
                 context.get("thread_id"),
                 run_id=context.get("run_id"),
                 agent_runs=runs.for_plugin(plugin.namespace) if runs is not None else None,
+                file_input=file_input.for_execution(owner, context.get("thread_id"), context.get("run_id")) if file_input is not None else None,
             )
             async with asyncio.timeout(30):
                 result = await declaration.handler(MappingProxyType(payload), tool_context)

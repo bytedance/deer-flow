@@ -8,9 +8,14 @@ import json
 import os
 import stat
 import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
+from deerflow_extension_api.file_input import AdmittedFile
+from deerflow_extension_api.host_capabilities import HostCapabilityError
 from fastapi import HTTPException, Request
 from langchain_core.messages import HumanMessage
 
@@ -26,6 +31,61 @@ if TYPE_CHECKING:
     from app.gateway.routers.uploads import UploadLimits
     from app.gateway.run_models import RunCreateRequest
     from deerflow.config.app_config import AppConfig
+
+
+@dataclass(frozen=True)
+class AdmittedFileReply:
+    """Host side of ``AdmittedFileInput``. The run start fills in the last two fields."""
+
+    user_id: str
+    thread_id: str
+    request_id: str
+    files: tuple[AdmittedFile, ...]
+    replay: bool
+    run_id: str = ""
+    message_id: str = ""
+
+    @property
+    def attachments(self) -> list[dict]:
+        return [{"filename": f.filename, "size": f.size, "path": f.path, "status": "uploaded"} for f in self.files]
+
+    def for_execution(self, user_id: str, thread_id: object, run_id: object) -> AdmittedFileReply | None:
+        """Expose the reply only to the execution it was admitted for."""
+        return self if (user_id, thread_id, run_id) == (self.user_id, self.thread_id, self.run_id) else None
+
+    async def read(self, field: str) -> bytes:
+        file = next((f for f in self.files if f.field == field), None)
+        if file is None:
+            raise HostCapabilityError("file_field_not_found", "No file was submitted for this field")
+        return await run_file_io(self._read, file)
+
+    def _read(self, file: AdmittedFile) -> bytes:
+        path = get_uploads_dir(self.thread_id, user_id=self.user_id) / file.filename
+        try:
+            with _open_upload(path) as (stream, _):
+                # One extra byte makes a file that grew fail the hash as well.
+                data = stream.read(file.size + 1)
+            if hashlib.sha256(data).hexdigest() != file.sha256:
+                raise ValueError
+        except (ValueError, OSError) as exc:
+            raise HostCapabilityError("file_input_changed", "The submitted file is unavailable or changed") from exc
+        return data
+
+
+@contextmanager
+def _open_upload(path: Path) -> Iterator[tuple[BinaryIO, int]]:
+    """Open a regular upload without following a link, and yield it with its size."""
+    entry = path.lstat()
+    if not stat.S_ISREG(entry.st_mode):
+        raise ValueError
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if not os.path.samestat(entry, opened):
+            raise ValueError
+        yield stream, opened.st_size
+        if not os.path.samestat(opened, path.lstat()):
+            raise ValueError
 
 
 async def pending_fields(request: Request, thread_id: str, request_id: str) -> dict[str, dict]:
@@ -101,13 +161,14 @@ def _fingerprint(receipt: str) -> str:
     return hashlib.sha256(receipt.encode()).hexdigest()
 
 
-def _verify_files(thread_id: str, request_id: str, fields: dict[str, dict] | None, refs: dict, limits: UploadLimits) -> list[dict]:
+def _verify_files(thread_id: str, request_id: str, fields: dict[str, dict] | None, refs: dict, limits: UploadLimits) -> AdmittedFileReply:
     """Check fresh receipts against the open card, or fingerprints from a verified replay."""
     if fields is not None and (refs.keys() - fields.keys() or any(f["required"] and name not in refs for name, f in fields.items())):
         raise HTTPException(422, "Missing or unknown file field")
     if len(refs) > limits.max_files:
         raise HTTPException(413, "Too many files")
-    directory = get_uploads_dir(thread_id, user_id=get_effective_user_id())
+    user_id = get_effective_user_id()
+    directory = get_uploads_dir(thread_id, user_id=user_id)
     files = []
     total = 0
     for name, ref in refs.items():
@@ -117,16 +178,7 @@ def _verify_files(thread_id: str, request_id: str, fields: dict[str, dict] | Non
             accepted = fields[name]["accept"] if fields is not None else CLARIFICATION_EXTENSIONS
             if not isinstance(filename, str) or not isinstance(proof, str) or normalize_filename(filename) != filename or Path(filename).suffix.lower() not in accepted:
                 raise ValueError
-            path = directory / filename
-            entry = path.lstat()
-            if not stat.S_ISREG(entry.st_mode):
-                raise ValueError
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-            with os.fdopen(os.open(path, flags), "rb") as stream:
-                opened = os.fstat(stream.fileno())
-                if not os.path.samestat(entry, opened):
-                    raise ValueError
-                size = opened.st_size
+            with _open_upload(directory / filename) as (stream, size):
                 total += size
                 if size > limits.max_file_size or total > limits.max_total_size:
                     raise HTTPException(413, "Upload exceeds size limit")
@@ -134,12 +186,12 @@ def _verify_files(thread_id: str, request_id: str, fields: dict[str, dict] | Non
                 expected = upload_receipt(thread_id, request_id, name, filename, digest)
                 if fields is None:
                     expected = _fingerprint(expected)
-                if not hmac.compare_digest(proof, expected) or not os.path.samestat(opened, path.lstat()):
+                if not hmac.compare_digest(proof, expected):
                     raise ValueError
         except (KeyError, TypeError, ValueError, OSError) as exc:
             raise HTTPException(409, "File unavailable or changed. Upload it again.") from exc
-        files.append({"filename": filename, "size": size, "path": upload_virtual_path(filename), "status": "uploaded"})
-    return files
+        files.append(AdmittedFile(field=name, filename=filename, path=upload_virtual_path(filename), size=size, sha256=digest))
+    return AdmittedFileReply(user_id, thread_id, request_id, tuple(files), replay=fields is None)
 
 
 def _file_response(kwargs: dict) -> dict | None:
@@ -151,7 +203,7 @@ def _file_response(kwargs: dict) -> dict | None:
     return None
 
 
-async def admit_file_reply(request: Request, thread_id: str, body: RunCreateRequest, graph_input: dict[str, Any], config: AppConfig) -> str | None:
+async def admit_file_reply(request: Request, thread_id: str, body: RunCreateRequest, graph_input: dict[str, Any], config: AppConfig) -> tuple[str, AdmittedFileReply] | None:
     """Canonicalize before recording the run. Use one durable key per owner/thread/card."""
     messages = graph_input.get("messages") or []
     for message in messages:
@@ -180,24 +232,24 @@ async def admit_file_reply(request: Request, thread_id: str, body: RunCreateRequ
 
         request_id = reply["request_id"]
         fields = await pending_fields(request, thread_id, request_id)
-        files = await run_file_io(_verify_files, thread_id, request_id, fields, refs, _get_upload_limits(config))
-        kwargs["files"] = files
+        admitted = await run_file_io(_verify_files, thread_id, request_id, fields, refs, _get_upload_limits(config))
+        kwargs["files"] = admitted.attachments
         kwargs["human_input_response"] = {
             **reply,
             "uploads": {name: ref["filename"] for name, ref in refs.items()},
             "upload_fingerprints": {name: _fingerprint(ref["receipt"]) for name, ref in refs.items()},
         }
         identity = json.dumps([get_effective_user_id(), thread_id, request_id]).encode()
-        return "clarification:" + hashlib.sha256(identity).hexdigest()
+        return "clarification:" + hashlib.sha256(identity).hexdigest(), admitted
     return None
 
 
-async def verify_file_replay(thread_id: str, body: RunCreateRequest, message: HumanMessage | None, prepared: RegeneratePrepareResponse, configurable: dict, config: AppConfig) -> None:
+async def verify_file_replay(thread_id: str, body: RunCreateRequest, message: HumanMessage | None, prepared: RegeneratePrepareResponse, configurable: dict, config: AppConfig) -> AdmittedFileReply | None:
     """Rebuild attachments only for the exact answer recovered under the replay lock."""
     source = prepared.input["messages"][0]["additional_kwargs"]
     raw = _file_response(source)
     if raw is None and (message is None or _file_response(message.additional_kwargs) is None):
-        return
+        return None
     from app.gateway.routers.uploads import _get_upload_limits
 
     if raw is None or message is None or body.input != prepared.input or configurable.get("checkpoint_map") != prepared.checkpoint.get("checkpoint_map"):
@@ -207,9 +259,10 @@ async def verify_file_replay(thread_id: str, body: RunCreateRequest, message: Hu
     if not isinstance(uploads, dict) or not isinstance(fingerprints, dict) or uploads.keys() != fingerprints.keys():
         raise HTTPException(409, "Cannot verify the original files. Upload them again.")
     refs = {name: {"filename": filename, "fingerprint": fingerprints[name]} for name, filename in uploads.items()}
-    files = await run_file_io(_verify_files, thread_id, raw["request_id"], None, refs, _get_upload_limits(config))
+    admitted = await run_file_io(_verify_files, thread_id, raw["request_id"], None, refs, _get_upload_limits(config))
     # The run record was normalized before the lock. Its attachment list must
     # match what we are about to hand to the worker.
-    if files != source.get("files"):
+    if admitted.attachments != source.get("files"):
         raise HTTPException(409, "Cannot verify the original files. Upload them again.")
-    message.additional_kwargs["files"] = files
+    message.additional_kwargs["files"] = admitted.attachments
+    return admitted

@@ -554,6 +554,44 @@ current installation, and viewer permissions before acting. The host does not
 interpret a reference as delegation or start another Agent. Those behaviors
 belong to the plugin's backend handlers or middleware.
 
+### Verified file replies
+
+`ToolContext.file_input` (extension API 0.2.17) tells a model tool which files the
+user submitted to start the current run. It is an `AdmittedFileInput` when a Web
+Human Input Card file reply started that exact run, and `None` otherwise: for an
+ordinary message or upload, a non-Web client, a delegated subagent, or a run that
+resumes after a tool approval. Hosts before 0.2.17 do not have the field, so read
+it with `getattr(context, "file_input", None)` to support them.
+
+Treat `None` as "no verified file". An ordinary upload does not set this field
+either, so a fallback needs its own input, such as file content passed as a tool
+argument, and that content is not verified. If a call to your tool pauses for human
+approval, do not ask for another card: the approved call runs in a new run without
+the reply. An operator can avoid the pause with `hitl_approval.allow_tools`.
+
+```python
+reply = context.file_input
+if reply is None or reply.replay:
+    return "No newly submitted file."
+data = await reply.read("orders")
+```
+
+- `files` lists the `field`, stored `filename`, virtual `path`, `size` and `sha256`
+  of each file. The stored name can differ from the uploaded name. It is empty
+  when the card has only optional fields and the user filled none.
+- `read(field)` returns exactly the admitted bytes. It raises `HostCapabilityError`
+  with code `file_input_changed` if the file was changed, replaced or deleted
+  since, and `file_field_not_found` for a field without a file. Opening `path`
+  yourself skips this check.
+- `replay` is true when the user regenerates an earlier answer. The files are still
+  verified, but the user did not submit them again, so do not repeat an external
+  operation because of them.
+- `request_id`, `run_id` and `message_id` identify the card, run and answer.
+
+The Gateway creates this value from the receipts it checks at admission, never from
+message metadata or tool arguments. A verified upload is not consent to send the
+data elsewhere. That decision stays with the extension.
+
 ### Immutable file review and run configuration evidence
 
 `AgentRuns.configuration_evidence(thread_id, run_id)` returns host-owned proof

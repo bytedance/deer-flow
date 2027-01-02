@@ -37,6 +37,8 @@ def test_every_contract_kind_added_for_the_0_2_series_is_exported():
 
     for name in (
         "ActionContext",
+        "AdmittedFile",
+        "AdmittedFileInput",
         "BackendAction",
         "BrowserModule",
         "ModelTool",

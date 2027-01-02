@@ -105,7 +105,7 @@ from deerflow.runtime.checkpoint_mode import (
 )
 from deerflow.runtime.checkpoint_state import CheckpointStateRead, graph_state_schema
 from deerflow.runtime.client_context import sanitize_client_context
-from deerflow.runtime.context_keys import AGENT_AUTH_CONTEXT_KEY, MCP_BROWSER_USER_CONTEXT_KEY, PROJECT_CONTEXT_KEY
+from deerflow.runtime.context_keys import AGENT_AUTH_CONTEXT_KEY, FILE_INPUT_CONTEXT_KEY, MCP_BROWSER_USER_CONTEXT_KEY, PROJECT_CONTEXT_KEY
 from deerflow.runtime.events.message_identity import MESSAGE_SEQ_KEY
 from deerflow.runtime.goal import goal_thread_lock
 from deerflow.runtime.journal import build_checkpoint_history_seed_events
@@ -1329,6 +1329,7 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: frozenset[str] = (
             PROJECT_CONTEXT_KEY,
             COORDINATION_WORKER_CONTEXT_KEY,
             AGENT_AUTH_CONTEXT_KEY,
+            FILE_INPUT_CONTEXT_KEY,
             # Obsolete run field. Discard it even on internal requests.
             "github_token",
             MCP_BROWSER_USER_CONTEXT_KEY,
@@ -2895,7 +2896,7 @@ async def start_run_reporting_reuse(
         # Validate even when resume takes precedence, so ignored input cannot
         # appear to have been admitted or persist as unchecked run audit data.
         normalized_input = normalize_input(body.input, trusted_internal=is_internal_caller)
-        file_reply_key = await admit_file_reply(request, thread_id, body, normalized_input, app_config)
+        file_reply_key, admitted_files = await admit_file_reply(request, thread_id, body, normalized_input, app_config) or (None, None)
         if file_reply_key:
             idempotency_key = file_reply_key
         # Cold resolution imports the lead-agent stack. Use the assembly pool
@@ -3366,6 +3367,9 @@ async def start_run_reporting_reuse(
                 except Exception:
                     logger.warning("Scheduler tool capability is unavailable for this run", exc_info=True)
             execution_context = replace(run_ctx, scheduler_capability=scheduler_capability) if scheduler_capability is not None else run_ctx
+            if admitted_files is not None:
+                file_input = replace(admitted_files, run_id=record.run_id, message_id=current_human_message.id)
+                execution_context = replace(execution_context, file_input=file_input)
             artifact_imports = getattr(request.state, "extension_artifact_imports", None)
             artifact_lifetime = None
             if artifact_imports:
@@ -3467,7 +3471,7 @@ async def start_run_reporting_reuse(
                         try:
                             head_id, prepared = await validate_prepared_replay(thread_id, request, run_metadata, config["configurable"])
                             if prepared is not None:
-                                await verify_file_replay(thread_id, body, current_human_message, prepared, config["configurable"], app_config)
+                                admitted_files = await verify_file_replay(thread_id, body, current_human_message, prepared, config["configurable"], app_config)
                             replay_head = head_id
                         except HTTPException as exc:
                             # A peer Gateway can win during the source read.

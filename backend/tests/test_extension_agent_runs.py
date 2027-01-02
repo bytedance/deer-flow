@@ -113,16 +113,14 @@ async def test_permissions_are_intersected_with_original_grant_and_current_polic
     assert revoked.value.status_code == 403
 
 
-def test_runtime_handle_is_host_owned_redacted_and_released():
-    from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
-
+@pytest.mark.parametrize(("key", "argument"), [("__deerflow_extension_agent_runs", "agent_runs"), ("__deerflow_file_input", "file_input")])
+def test_runtime_handle_is_host_owned_redacted_and_released(key, argument):
     from deerflow.runtime.runs.worker import _build_runtime_context, _install_runtime_context, _release_run_scoped_references
     from deerflow.runtime.secret_context import redact_config_secrets
 
-    key = AGENT_RUNS_CONTEXT_KEY
     assert key not in _build_runtime_context("thread", "run", {key: "forged"})
     handle = object()
-    runtime = _build_runtime_context("thread", "run", {key: "forged"}, agent_runs=handle)
+    runtime = _build_runtime_context("thread", "run", {key: "forged"}, **{argument: handle})
     config = {"context": {key: "forged"}, "configurable": {key: "forged"}}
     _install_runtime_context(config, runtime)
     assert config["context"][key] is handle
@@ -131,6 +129,15 @@ def test_runtime_handle_is_host_owned_redacted_and_released():
     _release_run_scoped_references([config], runtime, None)
     assert key not in runtime
     assert key not in config["context"]
+
+
+def test_gateway_strips_client_supplied_file_input():
+    from app.gateway.services import strip_internal_context_keys
+    from deerflow.runtime.context_keys import FILE_INPUT_CONTEXT_KEY
+
+    config = {section: {FILE_INPUT_CONTEXT_KEY: "forged"} for section in ("context", "configurable")}
+    strip_internal_context_keys(config)
+    assert config == {"context": {}, "configurable": {}}
 
 
 @pytest_asyncio.fixture
@@ -1014,6 +1021,7 @@ def test_action_and_tool_context_keep_positional_compatibility():
     principal = ExtensionPrincipal("owner")
     assert ActionContext(principal, {}).agent_runs is None
     assert ToolContext(principal, {}, "thread").agent_runs is None
+    assert ToolContext(principal, {}, "thread").file_input is None
 
 
 @pytest.mark.asyncio
