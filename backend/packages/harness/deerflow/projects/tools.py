@@ -358,10 +358,10 @@ async def _search_project_documents_impl(runtime: Runtime, *, query: str, limit:
             skipped["error"] += 1
             logger.warning("Shelf search: failed to read %s", row["id"], exc_info=True)
             continue
-        budget_left -= len(text)
         if len(text) > cap:
             text = text[:cap]
             truncated_ids.append(row["id"])
+        budget_left -= len(text)
         match = pattern.search(text)
         if match is not None:
             results.append({"id": row["id"], "name": neutralize_untrusted_tags(str(row.get("name") or "")), "matched": "content", "excerpt": _search_excerpt(text, match), "offset": match.start()})

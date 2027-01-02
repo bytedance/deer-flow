@@ -1931,6 +1931,14 @@ export interface Translations {
     emptyError: string;
     requiredError: string;
     requiredA11yLabel: string;
+    fileChoose: string;
+    fileUploading: string;
+    fileUploaded: string;
+    fileFailed: string;
+    fileInvalid: string;
+    fileCancel: string;
+    fileRemove: string;
+    fileUnavailable: string;
     selectPlaceholder: string;
     answeredValue: (value: string) => string;
     approval: {

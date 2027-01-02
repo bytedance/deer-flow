@@ -1,10 +1,10 @@
 # Agent middlewares (`deerflow/agents/middlewares/`)
 
-Every model and tool call of lead and subagents passes through this chain. Order
-lives in code: `tool_error_handling_middleware.py::_build_runtime_middlewares`
-builds the shared base; `../lead_agent/agent.py::build_middlewares` appends the
-lead-only part. Read those functions.
-Background: [execution flow](../../../../../docs/middleware-execution-flow.md),
+Lead agents and subagents share a model and tool middleware chain built by
+`tool_error_handling_middleware.py::_build_runtime_middlewares`.
+`../lead_agent/agent.py::build_middlewares` adds the lead-only wrappers.
+
+See [execution flow](../../../../../docs/middleware-execution-flow.md),
 [summarization](../../../../../docs/summarization.md),
 [guardrails](../../../../../docs/GUARDRAILS.md),
 [tool artifacts](TOOL_ARTIFACTS.md),
@@ -18,27 +18,30 @@ python -m pytest tests -q -k "middleware"
 make test-blocking-io
 ```
 
+## File clarifications
+
+Offer file fields only in regular chats where the client advertises
+`context.client.capabilities.clarification_uploads` and required files fit
+`deerflow.uploads.limits.max_upload_files`. Otherwise, convert file fields
+to text before assigning the request ID. The Gateway verifies access and
+files independently.
+
 ## Order is behaviour
 
-- **The first middleware is the outermost model wrapper.** Input sanitization is
-  first so that every inner middleware, including model retries, sees sanitized
-  messages. Decide where a new middleware goes by what it needs to see and what
-  needs to see its output.
-- **Lead and subagent chains differ on purpose.** Subagents skip the lead-only
-  part. A middleware declared in config needs an explicit scope from each builder;
-  there is no implicit lead default.
-- **Tool wrappers nest.** Receipts wrap authorization, audit and write checks, so
-  a denied call still gets a receipt. Progress tracking wraps error handling, so it
-  sees the result that error handling produced.
-- **Progress tracking fences late results and hint retries by graph entry**, also
-  within one run.
-- **A model retry runs the inner wraps again.** LLM error handling retries a call
-  that raised and a call that returned an empty stop response
-  (`model_response.is_empty_stop_response`). A wrap that takes a queued hint for
-  one call puts it back in both cases, or the retry goes out without it.
-- **A model fallback is only for provider outages.** Overflow, auth, quota and
-  generic errors never switch; progress is run-scoped, the breaker is keyed per
-  model, and a switch applies the backup's window and vision capability.
+- **Sanitize first.** The first model wrapper is outermost, so all inner
+  wrappers and retries see sanitized messages. Order wrappers by data flow.
+- **Set scope explicitly.** Each builder must select a scope for configured
+  middleware. Subagents skip lead-only wrappers.
+- **Wrap authorization, audit and write checks with receipts** so denied
+  calls get receipts too. Progress tracking wraps error handling to see the
+  handled result. It fences late results and hint retries per graph entry,
+  even within a run.
+- **Model retries rerun inner wrappers.** Restore a queued hint consumed by
+  a failed call on both exceptions and empty stops
+  (`model_response.is_empty_stop_response`) so the retry receives it.
+- **Only provider outages trigger fallback.** Overflow, auth, quota and
+  generic errors stay on the current model. Track progress per run and
+  breakers per model. Use the backup's context window and vision support.
 
 ## Rules for a middleware that changes messages
 

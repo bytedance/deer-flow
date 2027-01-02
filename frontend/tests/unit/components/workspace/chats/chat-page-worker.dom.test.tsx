@@ -53,6 +53,7 @@ const mocks = rs.hoisted(() => ({
   onStreamOptions:
     rs.fn<
       (options: {
+        context: { client?: { capabilities?: Record<string, boolean> } };
         onFinish: (state: { title: string; messages: Message[] }) => void;
       }) => void
     >(),
@@ -548,14 +549,31 @@ it("blocks worker input without permission to resolve the task", async () => {
 });
 
 it("hides replay actions while looking up a worker and after confirming a managed thread", async () => {
+  mocks.permissions.push("threads:write");
   const threadId = "coord-worker-review";
   mocks.fetch.mockResolvedValueOnce(Response.json(task(threadId)));
   showChat(threadId);
   expectReplayHidden();
   await screen.findByRole("link", { name: "Back to parent conversation" });
   expectReplayHidden();
+  expect(
+    mocks.onStreamOptions.mock.lastCall?.[0].context.client?.capabilities
+      ?.clarification_uploads,
+  ).not.toBe(true);
   expect(send().disabled).toBe(false);
 });
+
+it.each([false, true])(
+  "advertises clarification uploads only with thread write access (%s)",
+  (writable) => {
+    if (writable) mocks.permissions.push("threads:write");
+    showChat("orders");
+    const context = mocks.onStreamOptions.mock.lastCall?.[0].context;
+    expect(context?.client?.capabilities?.clarification_uploads === true).toBe(
+      writable,
+    );
+  },
+);
 
 it("binds only the selected worker when a model prefix precedes two identical labels", async () => {
   const threadId = "parent-with-model";

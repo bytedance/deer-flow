@@ -1426,12 +1426,13 @@ async def _prepare_edit_regenerate_payload(
     )
 
 
-async def validate_prepared_replay(thread_id: str, request: Request, metadata: Mapping[str, Any], configurable: Mapping[str, Any]) -> str:
-    """Re-resolve the target under the admission lock before the edit can hide its source."""
+async def validate_prepared_replay(thread_id: str, request: Request, metadata: Mapping[str, Any], configurable: Mapping[str, Any]) -> tuple[str, RegeneratePrepareResponse | None]:
+    """Pin the current head and recover the original input for non-edit replays."""
     stale = "Replay target changed. Prepare the replay again."
     answer_id = metadata.get("regenerate_from_message_id")
     if not isinstance(answer_id, str) or not answer_id:
         raise HTTPException(409, stale)
+    prepared = None
     try:
         head = await _replay_head(thread_id, request)
         if metadata.get("replay_kind") == "edit":
@@ -1454,7 +1455,7 @@ async def validate_prepared_replay(thread_id: str, request: Request, metadata: M
         raise HTTPException(409, stale)
     if base["checkpoint_id"] != configurable.get("checkpoint_id") or base["checkpoint_ns"] != configurable.get("checkpoint_ns", ""):
         raise HTTPException(409, stale)
-    return _checkpoint_configurable(head)["checkpoint_id"]
+    return _checkpoint_configurable(head)["checkpoint_id"], prepared
 
 
 # ---------------------------------------------------------------------------
