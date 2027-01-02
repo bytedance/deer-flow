@@ -3,7 +3,7 @@ from pathlib import Path
 from deerflow.sandbox.search import ignore_rules_for
 
 
-def list_dir(path: str, max_depth: int = 2, *, user_data: bool = False) -> list[str]:
+def list_dir(path: str, max_depth: int = 2, *, user_data: bool = False, excluded_paths: frozenset[Path] = frozenset()) -> list[str]:
     """
     List files and directories up to max_depth levels deep.
 
@@ -44,7 +44,7 @@ def list_dir(path: str, max_depth: int = 2, *, user_data: bool = False) -> list[
             return
 
         for item in current_path.iterdir():
-            if rules.should_ignore(item.name):
+            if item in excluded_paths or rules.should_ignore(item.name):
                 continue
 
             if item.is_symlink():

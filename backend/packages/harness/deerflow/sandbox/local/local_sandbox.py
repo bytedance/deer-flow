@@ -26,7 +26,7 @@ from deerflow.sandbox.env_policy import build_sandbox_env
 from deerflow.sandbox.local.list_dir import list_dir
 from deerflow.sandbox.path_patterns import PATH_START_BOUNDARY, replace_output_path_matches
 from deerflow.sandbox.sandbox import CommandOutput, Sandbox, _validate_extra_env
-from deerflow.sandbox.search import GrepCoverage, GrepMatch, find_glob_matches, find_grep_matches, is_user_data_path, path_matches
+from deerflow.sandbox.search import GrepCoverage, GrepMatch, RegexSearchBudget, find_glob_matches, find_grep_matches, ignore_rules_for, is_user_data_path, path_matches, should_ignore_path
 from deerflow.utils.atomic_write import publish_bytes_atomically
 
 logger = logging.getLogger(__name__)
@@ -303,6 +303,13 @@ class PathMapping:
     container_path: str
     local_path: str
     read_only: bool = False
+
+
+class _MountEntry(NamedTuple):
+    child: str
+    root: Path | None  # A virtual intermediate directory has no host root.
+    covered: frozenset[Path] = frozenset()
+    is_file: bool = False
 
 
 class ResolvedPath(NamedTuple):
@@ -1421,24 +1428,89 @@ class LocalSandbox(Sandbox):
         except subprocess.TimeoutExpired:
             logger.warning("Process group for pid %s did not exit after SIGKILL", process.pid)
 
-    def list_dir(self, path: str, max_depth=2) -> list[str]:
-        resolved_path = self._resolve_path(path)
-        container_path = path.rstrip("/")
-        virtual_children: list[PathMapping] = []
+    def _mounted_roots(self, path: str, *, user_data: bool, glob: str | None = None, max_depth: int | None = None) -> list[_MountEntry] | None:
+        """Walk each mounted tree once, pruning entries replaced by deeper mounts."""
+        prefix = path.rstrip("/") + "/"
+        roots = {}
         for mapping in self.path_mappings:
-            if not mapping.container_path.startswith(container_path + "/"):
+            if mapping.container_path.startswith(prefix):
+                child = mapping.container_path[len(prefix) :]
+                roots.setdefault(child, Path(self._resolved_local_paths[mapping]))
+        if not roots:
+            return None
+
+        resolved = self._resolve_path_with_mapping(path)
+        root = Path(resolved.path)
+        rules = ignore_rules_for(root, glob=glob, user_data=user_data)
+        entries = []
+        # Only missing ancestors are virtual. An explicit mount must exist,
+        # and an existing file cannot serve as the parent of a mount.
+        parents = {parent.as_posix() for child in roots for parent in PurePosixPath(child).parents if parent.parts}
+        for parent in sorted(parents - roots.keys()):
+            if max_depth is not None and len(PurePosixPath(parent).parts) > max_depth:
                 continue
-            child_rel = mapping.container_path[len(container_path) + 1 :]
-            if "/" in child_rel:
-                continue
+            virtual = prefix + parent
             try:
-                if os.path.isdir(self._resolved_local_paths[mapping]):
+                mode = Path(self._resolve_path(virtual)).stat().st_mode
+            except FileNotFoundError:
+                if not should_ignore_path(parent, rules=rules):
+                    entries.append(_MountEntry(parent, None))
+            else:
+                if not stat.S_ISDIR(mode):
+                    raise NotADirectoryError(virtual)
+
+        for child, source in {"": root, **roots}.items():
+            if max_depth is not None and len(PurePosixPath(child).parts) > max_depth:
+                continue
+            virtual = (prefix + child).rstrip("/")
+            try:
+                mode = source.stat().st_mode
+            except FileNotFoundError:
+                if not child and resolved.mapping and virtual != resolved.mapping.container_path:
+                    continue
+                raise FileNotFoundError(virtual) from None
+            child_prefix = child + "/" if child else ""
+            covered = frozenset(source / name[len(child_prefix) :] for name in roots if name.startswith(child_prefix))
+            if stat.S_ISDIR(mode):
+                entries.append(_MountEntry(child, source, covered))
+            elif child and stat.S_ISREG(mode) and not covered:
+                if not should_ignore_path(child, rules=rules):
+                    entries.append(_MountEntry(child, source, is_file=True))
+            else:
+                raise NotADirectoryError(virtual)
+        return entries
+
+    def list_dir(self, path: str, max_depth=2) -> list[str]:
+        mapped = self._find_path_mapping(path) is not None
+        container_path = path.rstrip("/")
+        virtual_children = []
+        if not mapped:
+            for mapping in self.path_mappings:
+                if mapping.container_path.rpartition("/")[0] == container_path and os.path.isdir(self._resolved_local_paths[mapping]):
                     virtual_children.append(mapping)
-            except OSError:
-                pass
 
         try:
-            entries = list_dir(resolved_path, max_depth, user_data=self._is_user_data_path(path))
+            user_data = self._is_user_data_path(path)
+            walks = self._mounted_roots(path, user_data=user_data, max_depth=max_depth) if mapped else None
+            if walks is not None:
+                listing = []
+                for child, root, covered, is_file in walks:
+                    depth = len(PurePosixPath(child).parts)
+                    virtual = f"{container_path}/{child}" if child else container_path
+                    if is_file:
+                        listing.append(virtual)
+                        continue
+                    if child:
+                        listing.append(f"{virtual}/")
+                    if root is None or depth == max_depth:
+                        continue
+                    entries = list_dir(str(root), max_depth - depth, user_data=user_data, excluded_paths=covered)
+                    for entry in entries:
+                        relative = Path(entry).relative_to(root).as_posix()
+                        suffix = "/" if entry.endswith(("/", "\\")) else ""
+                        listing.append(f"{virtual}/{relative}{suffix}")
+                return sorted(listing)
+            entries = list_dir(self._resolve_path(path), max_depth, user_data=user_data)
         except FileNotFoundError:
             # The requested path may exist only in the container, as the
             # parent of mounted sub-directories (e.g. /mnt/skills with only
@@ -1446,10 +1518,13 @@ class LocalSandbox(Sandbox):
             # with virtual children only when the resolved host path is
             # missing. An existing file is not a directory and must still
             # raise, as must a path without direct virtual children.
-            if not virtual_children or os.path.exists(resolved_path):
+            if not virtual_children or os.path.exists(path):
                 raise
             entries = []
         except OSError as e:
+            if isinstance(e, NotADirectoryError) and e.filename is None:
+                # list_dir reports a non-directory root as FileNotFoundError.
+                raise FileNotFoundError(path) from None
             if e.filename is None:
                 raise
             # Keep custom-mount host paths out of public listing errors.
@@ -1464,22 +1539,11 @@ class LocalSandbox(Sandbox):
             reversed_entry = self._reverse_resolve_path(entry.rstrip("/\\")) if is_dir else self._reverse_resolve_path(entry)
             result.append(f"{reversed_entry}/" if is_dir and not reversed_entry.endswith("/") else reversed_entry)
 
-        # Virtual sub-directory overlay: when a container path like /mnt/skills
-        # has child mappings (public, custom, legacy) whose local_path targets
-        # are outside the resolved host directory (symlinks or bind-mount style),
-        # the ``list_dir`` utility skips them for security. We patch those
-        # missing virtual children back in so the agent can discover them via
-        # ``ls /mnt/skills``.
-        existing_dirs = {e.rstrip("/") for e in result if e.endswith("/")}
+        # Unmapped parents such as /mnt/skills expose their category names.
         for mapping in virtual_children:
-            # Compare the mapping's full container path -- not the bare child
-            # name -- against existing_dirs, which holds full paths (e.g.
-            # "/mnt/user-data/workspace"). Comparing the bare name here would
-            # never match, so an already-listed mount (the common case: real
-            # nested workspace/uploads/outputs subdirectories under
-            # /mnt/user-data) would be appended a second time.
-            if mapping.container_path.rstrip("/") not in existing_dirs:
-                result.append(f"{mapping.container_path}/")
+            directory = f"{mapping.container_path}/"
+            if directory not in result:
+                result.append(directory)
 
         return sorted(result)
 
@@ -1636,15 +1700,14 @@ class LocalSandbox(Sandbox):
             # Re-raise with the original path for clearer error messages, hiding internal resolved paths
             raise type(e)(e.errno, e.strerror, path) from None
 
-    def _virtual_search_mounts(self, path: str) -> list[tuple[str, Path]] | None:
-        """Search only mounted children of an unmapped virtual parent.
+    def _virtual_search_mounts(self, path: str, *, user_data: bool, glob: str | None) -> list[_MountEntry] | None:
+        """Use the mapped root and its overlays, or just the mounts of a virtual parent.
 
         Default skills have four category mounts, not an aggregate host root.
         Never substitute an incidental host directory for that virtual view.
-        Mapped roots (including policy-scoped skill views) keep their normal walk.
         """
         if self._find_path_mapping(path) is not None:
-            return None
+            return self._mounted_roots(path, user_data=user_data, glob=glob)
         prefix = path.rstrip("/") + "/"
         mounts = None
         for mapping in self.path_mappings:
@@ -1664,7 +1727,7 @@ class LocalSandbox(Sandbox):
             except OSError:
                 logger.warning("Could not search virtual mount %s", mapping.container_path, exc_info=True)
                 raise
-            mounts.append((child, root))
+            mounts.append(_MountEntry(child, root))
         if mounts is not None:
             # As with list_dir, an existing host file is not a virtual directory.
             try:
@@ -1681,14 +1744,14 @@ class LocalSandbox(Sandbox):
         # content, not repository noise, even if the host path sits in a checkout.
         user_data = self._is_user_data_path(path)
         try:
-            mounts = self._virtual_search_mounts(path)
+            mounts = self._virtual_search_mounts(path, user_data=user_data, glob=pattern)
             if mounts is not None:
                 results = []
-                for child, root in mounts:
-                    virtual_dir = f"{path.rstrip('/')}/{child}"
-                    if include_dirs and path_matches(pattern, child):
+                for child, root, covered, is_file in mounts:
+                    virtual_dir = f"{path.rstrip('/')}/{child}".rstrip("/")
+                    if child and (is_file or include_dirs) and path_matches(pattern, child):
                         results.append(virtual_dir)
-                    if len(results) <= max_results:
+                    if root is not None and not is_file and len(results) <= max_results:
                         # One lookahead match proves whether the combined view
                         # exceeds the cap, without collecting a cap per mount.
                         matches, _ = find_glob_matches(
@@ -1697,6 +1760,7 @@ class LocalSandbox(Sandbox):
                             include_dirs=include_dirs,
                             max_results=max_results - len(results) + 1,
                             relative_prefix=child,
+                            excluded_paths=covered,
                             user_data=user_data,
                         )
                         results.extend(f"{virtual_dir}/{Path(match).relative_to(root).as_posix()}" for match in matches)
@@ -1747,10 +1811,14 @@ class LocalSandbox(Sandbox):
     ) -> tuple[list[GrepMatch], bool]:
         user_data = self._is_user_data_path(path)
         try:
-            mounts = self._virtual_search_mounts(path)
+            mounts = self._virtual_search_mounts(path, user_data=user_data, glob=glob)
             if mounts is not None:
+                regex_budget = RegexSearchBudget()
                 results = []
-                for child, root in mounts:
+                for child, root, covered, is_file in mounts:
+                    virtual_dir = f"{path.rstrip('/')}/{child}".rstrip("/")
+                    if root is None:
+                        continue
                     matches, _ = find_grep_matches(
                         root,
                         pattern,
@@ -1759,11 +1827,15 @@ class LocalSandbox(Sandbox):
                         case_sensitive=case_sensitive,
                         max_results=max_results - len(results) + 1,
                         relative_prefix=child,
+                        excluded_paths=covered,
                         user_data=user_data,
                         display_line=self._grep_line_with_virtual_paths,
                         coverage=coverage,
+                        regex_budget=regex_budget,
                     )
-                    results.extend(GrepMatch(path=f"{path.rstrip('/')}/{child}/{Path(match.path).relative_to(root).as_posix()}", line_number=match.line_number, line=match.line) for match in matches)
+                    for match in matches:
+                        virtual_path = virtual_dir if is_file else f"{virtual_dir}/{Path(match.path).relative_to(root).as_posix()}"
+                        results.append(GrepMatch(path=virtual_path, line_number=match.line_number, line=match.line))
                     if len(results) > max_results:
                         return results[:max_results], True
                 return results, False

@@ -303,6 +303,12 @@ def is_binary_file(path: Path, sample_size: int = 8192) -> bool:
         return b"\0" in handle.read(sample_size)
 
 
+def _prune_mounts(current_root: str, dirs: list[str], files: list[str], excluded_paths: frozenset[Path]) -> None:
+    root = Path(current_root)
+    dirs[:] = [name for name in dirs if root / name not in excluded_paths]
+    files[:] = [name for name in files if root / name not in excluded_paths]
+
+
 def find_glob_matches(
     root: Path,
     pattern: str,
@@ -310,6 +316,7 @@ def find_glob_matches(
     include_dirs: bool = False,
     max_results: int = 200,
     relative_prefix: str = "",
+    excluded_paths: frozenset[Path] = frozenset(),
     user_data: bool = False,
 ) -> tuple[list[str], bool]:
     matches: list[str] = []
@@ -331,6 +338,8 @@ def find_glob_matches(
             raise error
 
     for current_root, dirs, files in os.walk(root, onerror=handle_walk_error):
+        if excluded_paths:
+            _prune_mounts(current_root, dirs, files, excluded_paths)
         dirs[:] = [name for name in dirs if not rules.should_ignore(name)]
         # root is already resolved; os.walk builds current_root by joining under root,
         # so relative_to() works without an extra stat()/resolve() per directory.
@@ -495,25 +504,30 @@ def _skip_comment(pattern: str, index: int, terminator: str) -> int:
     return length
 
 
-def _make_regex_matcher(pattern: str, *, case_sensitive: bool) -> Callable[[str], bool]:
+class RegexSearchBudget:
+    """Matching time left across all roots traversed by one grep call."""
+
+    def __init__(self) -> None:
+        self.remaining = REGEX_SEARCH_BUDGET_SECONDS
+
+
+def _make_regex_matcher(pattern: str, *, case_sensitive: bool, budget: RegexSearchBudget) -> Callable[[str], bool]:
     # ``re`` still decides which patterns are valid, and its error reaches the caller.
     re.compile(pattern, 0 if case_sensitive else re.IGNORECASE)
     compiled = regex.compile(_pin_re_literals(pattern), regex.VERSION0 | (0 if case_sensitive else regex.IGNORECASE))
-    remaining = REGEX_SEARCH_BUDGET_SECONDS
 
     def matches_line(line: str) -> bool:
-        nonlocal remaining
-        if remaining <= 0:
+        if budget.remaining <= 0:
             raise _regex_budget_error()
         started = time.perf_counter()
         try:
-            return compiled.search(line, timeout=remaining, concurrent=True) is not None
+            return compiled.search(line, timeout=budget.remaining, concurrent=True) is not None
         except TimeoutError:
             # The builtin TimeoutError is an OSError, which the file loop
             # would treat as a read failure.
             raise _regex_budget_error() from None
         finally:
-            remaining -= time.perf_counter() - started
+            budget.remaining -= time.perf_counter() - started
 
     return matches_line
 
@@ -535,9 +549,11 @@ def find_grep_matches(
     max_file_size: int | None = None,
     line_summary_length: int = DEFAULT_LINE_SUMMARY_LENGTH,
     relative_prefix: str = "",
+    excluded_paths: frozenset[Path] = frozenset(),
     user_data: bool = False,
     display_line: Callable[[str], str] | None = None,
     coverage: GrepCoverage | None = None,
+    regex_budget: RegexSearchBudget | None = None,
 ) -> tuple[list[GrepMatch], bool]:
     """Search text files under ``root``.
 
@@ -556,12 +572,13 @@ def find_grep_matches(
         raise NotADirectoryError(root)
     # The traversal budget keeps a directory walk bounded; a file the caller
     # named is read whatever its size, unless that caller sets its own budget.
+    direct_file = root_is_file and not relative_prefix
     size_limit = DEFAULT_MAX_FILE_SIZE_BYTES if max_file_size is None else max_file_size
 
     if literal:
         matches_line = _make_literal_matcher(pattern, case_sensitive=case_sensitive)
     else:
-        matches_line = _make_regex_matcher(pattern, case_sensitive=case_sensitive)
+        matches_line = _make_regex_matcher(pattern, case_sensitive=case_sensitive, budget=regex_budget or RegexSearchBudget())
 
     # Only regex searches need the long-line work guard. Literal matching
     # avoids repeated-prefix rescans, including case-insensitive searches.
@@ -578,10 +595,13 @@ def find_grep_matches(
 
     def candidate_files():
         if root_is_file:
-            yield root, root.name
+            # For a file mount the prefix already names the file in the virtual tree.
+            yield root, relative_prefix or root.name
             return
 
         for current_root, dirs, files in os.walk(root, onerror=handle_search_error):
+            if excluded_paths:
+                _prune_mounts(current_root, dirs, files, excluded_paths)
             dirs[:] = [name for name in dirs if not rules.should_ignore(name)]
             rel_dir = Path(current_root).relative_to(root)
             for name in files:
@@ -590,7 +610,7 @@ def find_grep_matches(
                 yield Path(current_root) / name, (rel_dir / name).as_posix()
 
     for candidate_path, rel_path in candidate_files():
-        if relative_prefix:
+        if relative_prefix and not root_is_file:
             rel_path = f"{relative_prefix}/{rel_path}"
         if glob_pattern is not None and not path_matches(glob_pattern, rel_path):
             continue
@@ -606,7 +626,7 @@ def find_grep_matches(
             file_stat = file_path.stat()
             if not stat.S_ISREG(file_stat.st_mode):
                 continue
-            if is_binary_file(file_path) or (file_stat.st_size > size_limit and (not root_is_file or max_file_size is not None)):
+            if is_binary_file(file_path) or (file_stat.st_size > size_limit and (not direct_file or max_file_size is not None)):
                 if coverage is not None:
                     coverage.skipped_files = True
                 continue
