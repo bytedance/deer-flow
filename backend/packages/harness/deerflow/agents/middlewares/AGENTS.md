@@ -34,8 +34,8 @@ files independently.
   middleware. Subagents skip lead-only wrappers.
 - **Wrap authorization, audit and write checks with receipts** so denied
   calls get receipts too. Progress tracking wraps error handling to see the
-  handled result. It fences late results and hint retries per graph entry,
-  even within a run.
+  handled result. Live entries fence results and hint retries, even within
+  a run. Other threads' model-only entries retain live fences.
 - **Model retries rerun inner wrappers.** Restore a queued hint consumed by
   a failed call on both exceptions and empty stops
   (`model_response.is_empty_stop_response`) so the retry receives it.
