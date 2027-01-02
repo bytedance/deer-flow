@@ -21,6 +21,7 @@ from deerflow.agents.goal_state import GoalOutcomeState, GoalState
 from deerflow.agents.task_continuity.state import TaskNotesChannel, merge_task_notes
 from deerflow.config.database_config import DEFAULT_CHECKPOINT_SNAPSHOT_FREQUENCY, CheckpointChannelMode
 from deerflow.config.paths import current_thread_file_path
+from deerflow.sandbox.overwrite import unwrap_sandbox
 from deerflow.subagents.status_contract import SUBAGENT_STATUS_VALUES
 
 
@@ -101,24 +102,59 @@ class ViewedImageData(TypedDict):
     blob_ref: NotRequired[BlobRefData]
 
 
+_SANDBOX_REPLACES_ID_KEY = "_replaces_sandbox_id"
+
+
+def sandbox_replacement_update(
+    sandbox_id: str,
+    *,
+    replaces_sandbox_id: str | None = None,
+) -> dict[str, Any]:
+    """Build a reducer-compatible update that replaces a prior sandbox binding.
+
+    Parallel sandbox tools in the same super-step can all observe an evicted or
+    fork-restored sandbox and bind to the same replacement. Emitting
+    ``Overwrite(...)`` from each sibling tool fails LangGraph's
+    one-Overwrite-per-super-step rule, whereas this plain dict reduces
+    idempotently across identical siblings while still failing closed when
+    siblings disagree on the replacement ID.
+    """
+    return {
+        "sandbox_id": sandbox_id,
+        _SANDBOX_REPLACES_ID_KEY: replaces_sandbox_id,
+    }
+
+
 def merge_sandbox(existing: SandboxState | None, new: SandboxState | None) -> SandboxState | None:
-    """Reducer for sandbox state - accepts idempotent writes only.
+    """Reducer for sandbox state - accepts idempotent writes and matching replacements.
 
     Multiple sandbox tools can initialize lazily in the same graph step and
     emit the same sandbox_id via Command(update=...). LangGraph needs an
-    explicit reducer for that shared state key. Different sandbox ids in the
-    same thread indicate a lifecycle/isolation bug, so fail closed instead of
-    choosing one silently.
+    explicit reducer for that shared state key. Explicit replacements built
+    with ``sandbox_replacement_update`` may replace the prior ID (or unwrap a
+    fork-restored ``Overwrite`` wrapper) while remaining idempotent across
+    identical sibling tools. Different sandbox ids in the same thread indicate
+    a lifecycle/isolation bug, so fail closed instead of choosing one silently.
     """
     if new is None:
         return existing
-    if existing is None:
-        return new
 
-    existing_id = existing.get("sandbox_id")
-    new_id = new.get("sandbox_id")
+    has_replacement = isinstance(new, Mapping) and _SANDBOX_REPLACES_ID_KEY in new
+    replaces_id = new.get(_SANDBOX_REPLACES_ID_KEY) if has_replacement else None
+    normalized_new: SandboxState = cast(SandboxState, {key: value for key, value in new.items() if key != _SANDBOX_REPLACES_ID_KEY}) if has_replacement else new
+
+    existing_state, existing_fork_restored = unwrap_sandbox(existing)
+    if existing_state is None:
+        return normalized_new
+
+    existing_id = existing_state.get("sandbox_id") if isinstance(existing_state, Mapping) else None
+    new_id = normalized_new.get("sandbox_id") if isinstance(normalized_new, Mapping) else None
     if existing_id == new_id:
+        if existing_fork_restored and has_replacement and replaces_id == existing_id:
+            return normalized_new
         return existing
+    if has_replacement and replaces_id == existing_id:
+        return normalized_new
     raise ValueError(f"Conflicting sandbox state updates: {existing_id!r} != {new_id!r}")
 
 

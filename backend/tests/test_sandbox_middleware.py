@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import threading
 from types import SimpleNamespace
 from typing import get_type_hints
@@ -15,7 +16,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command, Overwrite
 
 from deerflow.agents.human_input import extract_unanswered_human_input_request
-from deerflow.agents.thread_state import ThreadState
+from deerflow.agents.thread_state import ThreadState, merge_sandbox, sandbox_replacement_update
 from deerflow.sandbox.exceptions import SandboxAuthorizationError, SandboxRuntimeError
 from deerflow.sandbox.lease import (
     ensure_sandbox_lease_owner,
@@ -1070,8 +1071,10 @@ def test_wrap_tool_call_overwrites_a_repaired_checkpoint_sandbox() -> None:
 
     assert isinstance(result, Command)
     assert isinstance(result.update, dict)
-    assert isinstance(result.update["sandbox"], Overwrite)
-    assert result.update["sandbox"].value == {"sandbox_id": "canonical"}
+    assert result.update["sandbox"] == sandbox_replacement_update("canonical", replaces_sandbox_id="foreign")
+    merged = merge_sandbox(state["sandbox"], result.update["sandbox"])
+    assert not isinstance(merged, Overwrite)
+    assert merged == {"sandbox_id": "canonical"}
 
 
 def test_network_prompt_preserves_repaired_checkpoint_overwrite() -> None:
@@ -1093,8 +1096,10 @@ def test_network_prompt_preserves_repaired_checkpoint_overwrite() -> None:
     assert isinstance(result, Command)
     assert result.goto == END
     assert isinstance(result.update, dict)
-    assert isinstance(result.update["sandbox"], Overwrite)
-    assert result.update["sandbox"].value == {"sandbox_id": "canonical"}
+    assert result.update["sandbox"] == sandbox_replacement_update("canonical", replaces_sandbox_id="foreign")
+    merged = merge_sandbox(state["sandbox"], result.update["sandbox"])
+    assert not isinstance(merged, Overwrite)
+    assert merged == {"sandbox_id": "canonical"}
 
 
 @pytest.mark.parametrize("async_path", [False, True])
@@ -1877,3 +1882,328 @@ def test_wrap_tool_call_preserves_existing_command_fields_when_merging() -> None
     assert result.graph == "parent"
     assert result.goto == "next_node"
     assert result.resume == "resume-token"
+
+
+class _ScopeRecordingSandbox(_SandboxStub):
+    def __init__(self, sandbox_id: str) -> None:
+        super().__init__(sandbox_id)
+        self.released_scopes: list[str] = []
+
+    def release_command_scope(self, scope_id: str) -> None:
+        self.released_scopes.append(scope_id)
+
+
+class _ForkReplacementNetworkProvider(SandboxProvider):
+    def __init__(self, *, parent_live: bool = False) -> None:
+        self.parent_live = parent_live
+        self.parent_sandbox = _ScopeRecordingSandbox("parent-sandbox")
+        self.fresh_sandbox = _ScopeRecordingSandbox("fresh-sandbox")
+        self.acquired: list[tuple[str | None, str | None]] = []
+        self.released_ids: list[str] = []
+        self.events_by_sandbox: dict[str, list[dict[str, object]]] = {}
+        self.consume_calls: list[str] = []
+
+    def acquire(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
+        self.acquired.append((thread_id, user_id))
+        return self.fresh_sandbox.id
+
+    async def acquire_async(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
+        return self.acquire(thread_id, user_id=user_id)
+
+    def get(self, sandbox_id: str) -> Sandbox | None:
+        if self.parent_live and sandbox_id == self.parent_sandbox.id:
+            return self.parent_sandbox
+        if sandbox_id == self.fresh_sandbox.id and self.acquired:
+            return self.fresh_sandbox
+        return None
+
+    def get_scoped(self, sandbox_id: str, *, thread_id: str, user_id: str) -> Sandbox | None:
+        del thread_id, user_id
+        return self.get(sandbox_id)
+
+    def release(self, sandbox_id: str) -> None:
+        self.released_ids.append(sandbox_id)
+
+    def sandbox_network_mode(self) -> str:
+        return "allowlist"
+
+    def consume_network_policy_events(self, sandbox_id: str) -> list[dict[str, object]]:
+        self.consume_calls.append(sandbox_id)
+        return self.events_by_sandbox.pop(sandbox_id, [])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_wrap_tool_call_fork_restored_replacement_persists_state_and_polls_new_sandbox(asynchronous: bool) -> None:
+    provider = _ForkReplacementNetworkProvider(parent_live=False)
+    provider.events_by_sandbox["fresh-sandbox"] = [{"request_id": "req-1", "host": "example.com", "port": 443, "method": "CONNECT"}]
+    middleware = SandboxMiddleware()
+    state: dict = {"sandbox": Overwrite({"sandbox_id": "parent-sandbox"})}
+    context: dict = {"thread_id": "thread-fork", "user_id": "user-1"}
+    runtime = ToolRuntime(
+        state=state,
+        context=context,
+        config={"configurable": {}},
+        stream_writer=lambda _: None,
+        tools=[],
+        tool_call_id="call-1",
+        store=None,
+    )
+    request = ToolCallRequest(
+        tool_call={"id": "call-1", "name": "bash", "args": {}},
+        tool=None,
+        state=state,
+        runtime=runtime,
+    )
+
+    set_sandbox_provider(provider)
+    try:
+        if asynchronous:
+            await middleware.abefore_agent(state, runtime)
+
+            async def async_handler(req: ToolCallRequest) -> ToolMessage:
+                await ensure_sandbox_initialized_async(req.runtime)
+                return ToolMessage(content="ok", tool_call_id="call-1", name="bash")
+
+            result = await middleware.awrap_tool_call(request, async_handler)
+        else:
+            middleware.before_agent(state, runtime)
+
+            def sync_handler(req: ToolCallRequest) -> ToolMessage:
+                ensure_sandbox_initialized(req.runtime)
+                return ToolMessage(content="ok", tool_call_id="call-1", name="bash")
+
+            result = middleware.wrap_tool_call(request, sync_handler)
+
+        assert isinstance(result, Command)
+        assert isinstance(result.update, dict)
+        assert result.update["sandbox"] == sandbox_replacement_update("fresh-sandbox", replaces_sandbox_id="parent-sandbox")
+        merged = merge_sandbox(state["sandbox"], result.update["sandbox"])
+        assert not isinstance(merged, Overwrite)
+        assert merged == {"sandbox_id": "fresh-sandbox"}
+        assert provider.consume_calls == ["fresh-sandbox"]
+        assert result.update["messages"][0].artifact["human_input"]["request_id"] == "req-1"
+
+        updated_state = {"sandbox": merged}
+        if asynchronous:
+            await middleware.aafter_agent(updated_state, runtime)
+        else:
+            middleware.after_agent(updated_state, runtime)
+        assert provider.released_ids == ["fresh-sandbox"]
+    finally:
+        reset_sandbox_provider()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_wrap_tool_call_fork_restored_same_id_replacement_unwraps_state(asynchronous: bool) -> None:
+    middleware = SandboxMiddleware()
+    state: dict = {"sandbox": Overwrite({"sandbox_id": "same-sandbox"})}
+    request = _make_tool_call_request(state)
+
+    if asynchronous:
+
+        async def async_handler(req: ToolCallRequest) -> ToolMessage:
+            req.runtime.state["sandbox"] = {"sandbox_id": "same-sandbox"}
+            return ToolMessage(content="ok", tool_call_id="call-1", name="bash")
+
+        result = await middleware.awrap_tool_call(request, async_handler)
+    else:
+
+        def sync_handler(req: ToolCallRequest) -> ToolMessage:
+            req.runtime.state["sandbox"] = {"sandbox_id": "same-sandbox"}
+            return ToolMessage(content="ok", tool_call_id="call-1", name="bash")
+
+        result = middleware.wrap_tool_call(request, sync_handler)
+
+    assert isinstance(result, Command)
+    assert isinstance(result.update, dict)
+    assert result.update["sandbox"] == sandbox_replacement_update("same-sandbox", replaces_sandbox_id="same-sandbox")
+    merged = merge_sandbox(state["sandbox"], result.update["sandbox"])
+    assert not isinstance(merged, Overwrite)
+    assert merged == {"sandbox_id": "same-sandbox"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_after_agent_fork_restored_leased_borrower_cleans_scope_without_parking_parent(asynchronous: bool) -> None:
+    provider = _ForkReplacementNetworkProvider(parent_live=True)
+    middleware = SandboxMiddleware()
+    state: dict = {"sandbox": Overwrite({"sandbox_id": "parent-sandbox"})}
+    context: dict = {"thread_id": "thread-fork", "user_id": "user-1"}
+    runtime = ToolRuntime(
+        state=state,
+        context=context,
+        config={"configurable": {}},
+        stream_writer=lambda _: None,
+        tools=[],
+        tool_call_id="call-1",
+        store=None,
+    )
+
+    set_sandbox_provider(provider)
+    try:
+        if asynchronous:
+            await middleware.abefore_agent(state, runtime)
+            await ensure_sandbox_initialized_async(runtime)
+        else:
+            middleware.before_agent(state, runtime)
+            ensure_sandbox_initialized(runtime)
+
+        owner_id = context["sandbox_lease_owner_id"]
+        manager = get_sandbox_lease_manager(provider)
+        assert manager.binding_for(owner_id) == "parent-sandbox"
+
+        if asynchronous:
+            await middleware.aafter_agent(state, runtime)
+        else:
+            middleware.after_agent(state, runtime)
+
+        assert manager.binding_for(owner_id) is None
+        assert provider.parent_sandbox.released_scopes == [owner_id]
+        assert provider.released_ids == []
+    finally:
+        reset_sandbox_provider()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_after_agent_fork_restored_stale_state_still_releases_owned_replacement(asynchronous: bool) -> None:
+    provider = _ForkReplacementNetworkProvider(parent_live=False)
+    middleware = SandboxMiddleware()
+    stale_state: dict = {"sandbox": Overwrite({"sandbox_id": "parent-sandbox"})}
+    tool_state: dict = {"sandbox": Overwrite({"sandbox_id": "parent-sandbox"})}
+    context: dict = {"thread_id": "thread-fork", "user_id": "user-1"}
+    tool_runtime = ToolRuntime(
+        state=tool_state,
+        context=context,
+        config={"configurable": {}},
+        stream_writer=lambda _: None,
+        tools=[],
+        tool_call_id="call-1",
+        store=None,
+    )
+
+    set_sandbox_provider(provider)
+    try:
+        if asynchronous:
+            await middleware.abefore_agent(stale_state, tool_runtime)
+            await ensure_sandbox_initialized_async(tool_runtime)
+        else:
+            middleware.before_agent(stale_state, tool_runtime)
+            ensure_sandbox_initialized(tool_runtime)
+
+        owner_id = context["sandbox_lease_owner_id"]
+        manager = get_sandbox_lease_manager(provider)
+        assert manager.binding_for(owner_id) == "fresh-sandbox"
+
+        if asynchronous:
+            await middleware.aafter_agent(stale_state, tool_runtime)
+        else:
+            middleware.after_agent(stale_state, tool_runtime)
+
+        assert manager.binding_for(owner_id) is None
+        assert provider.released_ids == ["fresh-sandbox"]
+    finally:
+        reset_sandbox_provider()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_parallel_tools_fork_checkpoint_replacement_persists_single_sandbox_id(asynchronous: bool) -> None:
+    from langchain.agents import create_agent
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langchain_core.messages import AIMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    observed: list[str] = []
+
+    if asynchronous:
+
+        @tool
+        async def tool_a(runtime: ToolRuntime) -> str:
+            """First parallel sandbox tool."""
+            sandbox = await ensure_sandbox_initialized_async(runtime)
+            observed.append(sandbox.id)
+            return f"a:{sandbox.id}"
+
+        @tool
+        async def tool_b(runtime: ToolRuntime) -> str:
+            """Second parallel sandbox tool."""
+            sandbox = await ensure_sandbox_initialized_async(runtime)
+            observed.append(sandbox.id)
+            return f"b:{sandbox.id}"
+
+    else:
+
+        @tool
+        def tool_a(runtime: ToolRuntime) -> str:
+            """First parallel sandbox tool."""
+            sandbox = ensure_sandbox_initialized(runtime)
+            observed.append(sandbox.id)
+            return f"a:{sandbox.id}"
+
+        @tool
+        def tool_b(runtime: ToolRuntime) -> str:
+            """Second parallel sandbox tool."""
+            sandbox = ensure_sandbox_initialized(runtime)
+            observed.append(sandbox.id)
+            return f"b:{sandbox.id}"
+
+    class FakeModel(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    provider = _ForkReplacementNetworkProvider(parent_live=False)
+    saver = InMemorySaver()
+    agent = create_agent(
+        FakeModel(
+            responses=[
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"name": "tool_a", "args": {}, "id": "call-1"},
+                        {"name": "tool_b", "args": {}, "id": "call-2"},
+                    ],
+                ),
+                AIMessage(content="done"),
+            ]
+        ),
+        [tool_a, tool_b],
+        middleware=[SandboxMiddleware()],
+        state_schema=ThreadState,
+        checkpointer=saver,
+    )
+    config = {"configurable": {"thread_id": "thread-fork"}}
+    seeded_cfg = agent.update_state(config, {"sandbox": {"sandbox_id": "parent-sandbox"}})
+    tup = saver.get_tuple(seeded_cfg)
+    assert tup is not None
+    cp = copy.deepcopy(tup.checkpoint)
+    cp["channel_values"]["sandbox"] = Overwrite({"sandbox_id": "parent-sandbox"})
+    saver.put(tup.config, cp, tup.metadata, {"sandbox": cp["channel_versions"]["sandbox"]})
+    assert isinstance(agent.get_state(config).values["sandbox"], Overwrite)
+
+    set_sandbox_provider(provider)
+    try:
+        if asynchronous:
+            result = await agent.ainvoke(
+                {"messages": [HumanMessage(content="go")]},
+                config,
+                context={"thread_id": "thread-fork", "user_id": "user-1"},
+            )
+        else:
+            result = agent.invoke(
+                {"messages": [HumanMessage(content="go")]},
+                config,
+                context={"thread_id": "thread-fork", "user_id": "user-1"},
+            )
+    finally:
+        reset_sandbox_provider()
+
+    assert result["messages"][-1].content == "done"
+    assert observed == ["fresh-sandbox", "fresh-sandbox"]
+    assert len(provider.acquired) == 1
+    saved_sandbox = agent.get_state(config).values["sandbox"]
+    assert not isinstance(saved_sandbox, Overwrite)
+    assert saved_sandbox == {"sandbox_id": "fresh-sandbox"}
+    assert provider.released_ids == ["fresh-sandbox"]

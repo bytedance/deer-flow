@@ -710,3 +710,189 @@ async def test_async_tool_worker_uses_the_client_admitted_for_this_operation():
         assert await ensure_sandbox_initialized_async(runtime) is replacement
     finally:
         reset_sandbox_provider()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_fork_restored_replacement_updates_runtime_state(asynchronous: bool) -> None:
+    provider = _FallthroughProvider()
+    set_sandbox_provider(provider)
+    try:
+        runtime = _make_runtime({"sandbox": Overwrite({"sandbox_id": "parent-sandbox"})})
+        runtime.context.update(
+            {
+                SANDBOX_LEASE_OWNER_CONTEXT_KEY: "fork-child",
+                "thread_id": "thread-1",
+                "user_id": "user-1",
+            }
+        )
+        manager = get_sandbox_lease_manager(provider)
+
+        sandbox = await ensure_sandbox_initialized_async(runtime) if asynchronous else ensure_sandbox_initialized(runtime)
+
+        assert sandbox is provider.sandbox
+        assert runtime.state["sandbox"] == {"sandbox_id": "fresh-sandbox"}
+        assert not isinstance(runtime.state["sandbox"], Overwrite)
+        assert runtime.context["sandbox_id"] == "fresh-sandbox"
+        assert manager.is_borrowed_binding("fork-child") is False
+    finally:
+        reset_sandbox_provider()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("with_owner", [False, True], ids=["unowned", "owned"])
+@pytest.mark.parametrize("scenario", ["reused", "missing", "same-id-unhealthy"])
+async def test_fork_restored_instance_recovery_replacement_updates_runtime_state(
+    asynchronous: bool,
+    with_owner: bool,
+    scenario: str,
+) -> None:
+    class _ForkInstanceProvider(SandboxProvider):
+        supports_instance_recovery = True
+
+        def __init__(self) -> None:
+            self.parent = _StubSandbox("parent-sandbox")
+            fresh_id = "parent-sandbox" if scenario == "same-id-unhealthy" else "fresh-sandbox"
+            self.fresh = _StubSandbox(fresh_id)
+            self.acquired: list[tuple[str | None, str | None]] = []
+            self.released_refs: list[SandboxInstanceRef] = []
+
+        def get(self, sandbox_id: str) -> Sandbox | None:
+            if scenario == "reused" and sandbox_id == "parent-sandbox":
+                return self.parent
+            if scenario == "same-id-unhealthy" and sandbox_id == "parent-sandbox":
+                return self.parent if not self.acquired else self.fresh
+            if sandbox_id == self.fresh.id and self.acquired:
+                return self.fresh
+            return None
+
+        def get_scoped(self, sandbox_id: str, *, thread_id: str, user_id: str) -> Sandbox | None:
+            del thread_id, user_id
+            return self.get(sandbox_id)
+
+        def check_cached_sandbox(self, ref: SandboxInstanceRef) -> bool:
+            if ref.sandbox is self.parent and scenario == "same-id-unhealthy":
+                return False
+            return True
+
+        async def check_cached_sandbox_async(self, ref: SandboxInstanceRef) -> bool:
+            return self.check_cached_sandbox(ref)
+
+        def acquire(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
+            return self.acquire_instance(thread_id, user_id=user_id).sandbox_id
+
+        def acquire_instance(self, thread_id: str | None = None, *, user_id: str | None = None) -> SandboxInstanceRef:
+            self.acquired.append((thread_id, user_id))
+            return SandboxInstanceRef(self.fresh.id, self.fresh)
+
+        async def acquire_instance_async(self, thread_id: str | None = None, *, user_id: str | None = None) -> SandboxInstanceRef:
+            return self.acquire_instance(thread_id, user_id=user_id)
+
+        def release(self, sandbox_id: str) -> None:
+            raise AssertionError(f"Unexpected id-only release: {sandbox_id}")
+
+        def release_instance(self, ref: SandboxInstanceRef) -> None:
+            self.released_refs.append(ref)
+
+    provider = _ForkInstanceProvider()
+    set_sandbox_provider(provider)
+    try:
+        runtime = _make_runtime({"sandbox": Overwrite({"sandbox_id": "parent-sandbox"})})
+        runtime.context.update(thread_id="thread-1", user_id="user-1")
+        if with_owner:
+            runtime.context[SANDBOX_LEASE_OWNER_CONTEXT_KEY] = "fork-child"
+        manager = get_sandbox_lease_manager(provider)
+
+        sandbox = await ensure_sandbox_initialized_async(runtime) if asynchronous else ensure_sandbox_initialized(runtime)
+
+        if scenario == "reused":
+            assert sandbox is provider.parent
+            assert provider.acquired == []
+            assert isinstance(runtime.state["sandbox"], Overwrite)
+            assert runtime.context["sandbox_id"] == "parent-sandbox"
+            if with_owner:
+                assert manager.is_borrowed_binding("fork-child") is True
+                if asynchronous:
+                    await manager.release_async("fork-child")
+                else:
+                    manager.release("fork-child")
+                assert provider.released_refs == []
+        else:
+            assert sandbox is provider.fresh
+            assert provider.acquired == [("thread-1", "user-1")]
+            assert runtime.state["sandbox"] == {"sandbox_id": provider.fresh.id}
+            assert not isinstance(runtime.state["sandbox"], Overwrite)
+            assert runtime.context["sandbox_id"] == provider.fresh.id
+            if with_owner:
+                assert manager.is_borrowed_binding("fork-child") is False
+                if asynchronous:
+                    await manager.release_async("fork-child")
+                else:
+                    manager.release("fork-child")
+                assert provider.released_refs == [SandboxInstanceRef(provider.fresh.id, provider.fresh)]
+    finally:
+        reset_sandbox_provider()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("with_owner", [False, True], ids=["unowned", "owned"])
+async def test_fork_restored_empty_overwrite_instance_recovery_updates_runtime_state(
+    asynchronous: bool,
+    with_owner: bool,
+) -> None:
+    class _EmptyForkInstanceProvider(SandboxProvider):
+        supports_instance_recovery = True
+
+        def __init__(self) -> None:
+            self.fresh = _StubSandbox("fresh-sandbox")
+            self.released_refs: list[SandboxInstanceRef] = []
+
+        def get(self, sandbox_id: str) -> Sandbox | None:
+            return self.fresh if sandbox_id == self.fresh.id else None
+
+        def get_scoped(self, sandbox_id: str, *, thread_id: str, user_id: str) -> Sandbox | None:
+            del thread_id, user_id
+            return self.get(sandbox_id)
+
+        def acquire(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
+            return self.acquire_instance(thread_id, user_id=user_id).sandbox_id
+
+        def acquire_instance(self, thread_id: str | None = None, *, user_id: str | None = None) -> SandboxInstanceRef:
+            del thread_id, user_id
+            return SandboxInstanceRef(self.fresh.id, self.fresh)
+
+        async def acquire_instance_async(self, thread_id: str | None = None, *, user_id: str | None = None) -> SandboxInstanceRef:
+            return self.acquire_instance(thread_id, user_id=user_id)
+
+        def release(self, sandbox_id: str) -> None:
+            raise AssertionError(f"Unexpected id-only release: {sandbox_id}")
+
+        def release_instance(self, ref: SandboxInstanceRef) -> None:
+            self.released_refs.append(ref)
+
+    provider = _EmptyForkInstanceProvider()
+    set_sandbox_provider(provider)
+    try:
+        runtime = _make_runtime({"sandbox": Overwrite(None)})
+        runtime.context.update(thread_id="thread-1", user_id="user-1")
+        if with_owner:
+            runtime.context[SANDBOX_LEASE_OWNER_CONTEXT_KEY] = "fork-empty"
+        manager = get_sandbox_lease_manager(provider)
+
+        sandbox = await ensure_sandbox_initialized_async(runtime) if asynchronous else ensure_sandbox_initialized(runtime)
+
+        assert sandbox is provider.fresh
+        assert runtime.state["sandbox"] == {"sandbox_id": "fresh-sandbox"}
+        assert not isinstance(runtime.state["sandbox"], Overwrite)
+        assert runtime.context["sandbox_id"] == "fresh-sandbox"
+        if with_owner:
+            assert manager.is_borrowed_binding("fork-empty") is False
+            if asynchronous:
+                await manager.release_async("fork-empty")
+            else:
+                manager.release("fork-empty")
+            assert provider.released_refs == [SandboxInstanceRef("fresh-sandbox", provider.fresh)]
+    finally:
+        reset_sandbox_provider()

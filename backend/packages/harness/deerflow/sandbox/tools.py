@@ -2347,13 +2347,24 @@ def _initialize_runtime_instance(runtime: Runtime, provider: SandboxProvider, th
         ref = _unowned_instance_lookup(provider, sandbox_id, thread_id=thread_id, user_id=user_id, borrowed=borrowed)
         if ref is None or not can_reuse_cached_sandbox(provider, ref):
             ref = provider.acquire_instance(thread_id, user_id=user_id)
+            borrowed = False
     else:
         manager = get_sandbox_lease_manager(provider)
         graph_owner = graph_instance_lease_owner(runtime, manager)
+        lease_owner = graph_owner or owner
         if sandbox_id is None:
-            ref = manager.acquire_ref(graph_owner or owner, thread_id, user_id=user_id)
+            ref = manager.acquire_ref(lease_owner, thread_id, user_id=user_id)
+            borrowed = False
         else:
-            ref = manager.reuse_or_acquire_ref(graph_owner or owner, sandbox_id, thread_id=thread_id, user_id=user_id, release_on_last=not borrowed, allow_unscoped_borrow=borrowed)
+            ref = manager.reuse_or_acquire_ref(
+                lease_owner,
+                sandbox_id,
+                thread_id=thread_id,
+                user_id=user_id,
+                release_on_last=not borrowed,
+                allow_unscoped_borrow=borrowed,
+            )
+            borrowed = borrowed and manager.is_borrowed_binding(lease_owner)
         if graph_owner is not None:
             manager.retain(owner, ref, thread_id=thread_id, user_id=user_id, release_on_last=False)
     return _publish_runtime_instance(runtime, ref, borrowed=borrowed)
@@ -2366,16 +2377,27 @@ async def _initialize_runtime_instance_async(runtime: Runtime, provider: Sandbox
         ref = _unowned_instance_lookup(provider, sandbox_id, thread_id=thread_id, user_id=user_id, borrowed=borrowed)
         if ref is None or not await can_reuse_cached_sandbox_async(provider, ref):
             ref = await provider.acquire_instance_async(thread_id, user_id=user_id)
+            borrowed = False
     else:
         manager = get_sandbox_lease_manager(provider)
         graph_owner = graph_instance_lease_owner(runtime, manager)
+        lease_owner = graph_owner or owner
         if sandbox_id is None:
             # A prewarm may have finished just before its generation was marked
             # suspect. Re-enter the lease fast path to verify its captured client.
             await claim_sandbox_prewarm(runtime, provider=provider)
-            ref = await manager.acquire_ref_async(graph_owner or owner, thread_id, user_id=user_id)
+            ref = await manager.acquire_ref_async(lease_owner, thread_id, user_id=user_id)
+            borrowed = False
         else:
-            ref = await manager.reuse_or_acquire_ref_async(graph_owner or owner, sandbox_id, thread_id=thread_id, user_id=user_id, release_on_last=not borrowed, allow_unscoped_borrow=borrowed)
+            ref = await manager.reuse_or_acquire_ref_async(
+                lease_owner,
+                sandbox_id,
+                thread_id=thread_id,
+                user_id=user_id,
+                release_on_last=not borrowed,
+                allow_unscoped_borrow=borrowed,
+            )
+            borrowed = borrowed and manager.is_borrowed_binding(lease_owner)
         if graph_owner is not None:
             await manager.retain_async(owner, ref, thread_id=thread_id, user_id=user_id, release_on_last=False)
     return _publish_runtime_instance(runtime, ref, borrowed=borrowed)
@@ -2451,7 +2473,8 @@ def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
                         sandbox_id = provider.acquire(thread_id, user_id=user_id)
             else:
                 # Only the server-created fork wrapper may borrow from the parent.
-                sandbox_id = get_sandbox_lease_manager(provider).reuse_or_acquire(
+                manager = get_sandbox_lease_manager(provider)
+                sandbox_id = manager.reuse_or_acquire(
                     owner_id,
                     sandbox_id,
                     thread_id=thread_id,
@@ -2459,6 +2482,7 @@ def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
                     release_on_last=not fork_restored,
                     allow_unscoped_borrow=fork_restored,
                 )
+                fork_restored = fork_restored and manager.is_borrowed_binding(owner_id)
             if not fork_restored:
                 runtime.state["sandbox"] = {"sandbox_id": sandbox_id}
             sandbox = provider.get(sandbox_id)
@@ -2546,7 +2570,8 @@ async def ensure_sandbox_initialized_async(runtime: Runtime | None = None) -> Sa
                         sandbox_id = await provider.acquire_async(thread_id, user_id=user_id)
             else:
                 # Only the server-created fork wrapper may borrow from the parent.
-                sandbox_id = await get_sandbox_lease_manager(provider).reuse_or_acquire_async(
+                manager = get_sandbox_lease_manager(provider)
+                sandbox_id = await manager.reuse_or_acquire_async(
                     owner_id,
                     sandbox_id,
                     thread_id=thread_id,
@@ -2554,6 +2579,7 @@ async def ensure_sandbox_initialized_async(runtime: Runtime | None = None) -> Sa
                     release_on_last=not fork_restored,
                     allow_unscoped_borrow=fork_restored,
                 )
+                fork_restored = fork_restored and manager.is_borrowed_binding(owner_id)
             if not fork_restored:
                 runtime.state["sandbox"] = {"sandbox_id": sandbox_id}
             sandbox = provider.get(sandbox_id)
