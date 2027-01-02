@@ -474,6 +474,25 @@ Skill projection manifest saves preserve the original error or interruption even
 └── lark-cli/lark-doc/SKILL.md      ← managed, read-only
 ```
 
+**Reading a skill's reference files.** A slash command such as
+`/shipping-sql-assistant` loads `SKILL.md`. Files under `references/` stay on
+disk until the agent reads them. Tell the agent when to read each file in
+`SKILL.md`, for example:
+
+> Before writing a shipping query, read `references/database-map.md` next to
+> this `SKILL.md` and use the table names it defines.
+
+Check the tool calls for the turn. If the skill path is
+`/mnt/skills/custom/shipping-sql-assistant/SKILL.md`, expect a call like
+`read_file(path="/mnt/skills/custom/shipping-sql-assistant/references/database-map.md")`.
+Use the skill's advertised sandbox path, even if you can see the file in
+`skills_view` on the host.
+
+If `read_file` is unavailable, check the deployment's tool configuration and
+the agent's permissions. In `config.example.yaml`, `read_file` belongs to
+`file:read`. A custom agent with an explicit `tool_groups` allowlist needs
+that group. Adding `read_file` to the skill's `allowed-tools` cannot grant it.
+
 The built-in `image-generation` skill supports Gemini, MiniMax,
 OpenAI-compatible Images APIs, and BytePlus Agent Plan (Seedream). Select
 OpenAI-compatible with `IMAGE_GENERATION_PROVIDER=openai`, then configure
