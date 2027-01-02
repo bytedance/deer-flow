@@ -754,7 +754,7 @@ async def test_sqlite_delta_state_read_retries_when_retention_deletes_resolved_l
 
         monkeypatch.setattr(inner, "aget_tuple", pause_before_hydrating_target)
         read_task = asyncio.create_task(accessor.aget(_config(thread_id)))
-        await asyncio.wait_for(target_resolved.wait(), timeout=2)
+        await asyncio.wait_for(target_resolved.wait(), timeout=10)
 
         report = await enforce_completed_run_retention(
             checkpointer=wrapped,

@@ -25,7 +25,6 @@ import {
   serializeCron,
   utcToZonedLocalInput,
   WEEKDAYS,
-  validZonedLocalToUtcIso,
   type CronParts,
   type CronPreset,
   type IntervalUnit,
@@ -41,6 +40,8 @@ export type ScheduleValue = {
   schedule_type: ScheduleType;
   schedule_spec: ScheduleSpec;
   timezone: string;
+  /** The user entered a wall time, even if it matches an old offset-free definition. */
+  onceEdited?: boolean;
 };
 
 function parseInitialInterval(initial: ScheduleValue): {
@@ -67,12 +68,16 @@ const PRESETS: CronPreset[] = [
 
 export function ScheduledTaskScheduleInput({
   initial,
+  initialRunAtLocal,
+  invalidOnceTime = false,
   onChange,
   scheduleTypeLocked = false,
   timezoneUnavailable = false,
   minIntervalSeconds,
 }: {
   initial: ScheduleValue;
+  initialRunAtLocal?: string;
+  invalidOnceTime?: boolean;
   onChange: (value: ScheduleValue) => void;
   scheduleTypeLocked?: boolean;
   timezoneUnavailable?: boolean;
@@ -104,10 +109,12 @@ export function ScheduledTaskScheduleInput({
   );
   const [runAtLocal, setRunAtLocal] = useState(() =>
     initial.schedule_type === "once" && initial.schedule_spec.run_at
-      ? (utcToZonedLocalInput(
+      ? (initialRunAtLocal ??
+        utcToZonedLocalInput(
           onceRunAtInstant(initial.schedule_spec.run_at, timezone),
           timezone,
-        ) ?? "")
+        ) ??
+        "")
       : "",
   );
 
@@ -134,11 +141,6 @@ export function ScheduledTaskScheduleInput({
   );
   const [intervalEdited, setIntervalEdited] = useState(false);
 
-  const onceRunAt = runAtLocal
-    ? validZonedLocalToUtcIso(runAtLocal, timezone)
-    : null;
-  const invalidOnceTime = scheduleType === "once" && !!runAtLocal && !onceRunAt;
-
   // Hold the latest onChange in a ref so the effect below does not depend on
   // it. This avoids a re-render loop: if the parent passes an inline
   // onChange (new reference each render), depending on it directly would
@@ -153,10 +155,12 @@ export function ScheduledTaskScheduleInput({
     if (scheduleType === "once") {
       const unchanged =
         runAtLocal === initialOnce?.local && timezone === initialOnce.timezone;
-      const runAt = unchanged ? initialOnce.runAt : onceRunAt;
+      // The form asks the Gateway to resolve new wall times in this zone.
+      const runAt = unchanged ? initialOnce.runAt : runAtLocal;
       onChangeRef.current({
         schedule_type: "once",
         schedule_spec: runAt ? { run_at: runAt } : {},
+        ...(!unchanged && runAt ? { onceEdited: true } : {}),
         timezone,
       });
       return;
@@ -196,7 +200,6 @@ export function ScheduledTaskScheduleInput({
     scheduleType,
     preset,
     parts,
-    onceRunAt,
     runAtLocal,
     timezone,
     initialOnce,
@@ -489,11 +492,6 @@ export function ScheduledTaskScheduleInput({
         </Select>
       )}
 
-      {invalidOnceTime && (
-        <p role="alert" className="text-destructive text-sm">
-          {labels.fields.invalidRunAt}
-        </p>
-      )}
       <div
         className="text-muted-foreground text-sm"
         data-testid="schedule-preview"

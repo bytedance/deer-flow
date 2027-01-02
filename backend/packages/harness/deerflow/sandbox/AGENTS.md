@@ -38,10 +38,12 @@ run; portable string assertions do not replace it.
 - **Authorization comes first.** Every sandbox-backed tool call passes the
   `sandbox:execute` gate before it reuses a persisted sandbox ID or acquires a new
   one. A restored ID is not proof of permission.
-- **Two kinds of lease.** The cross-instance ownership lease decides which Gateway
-  may reap a container. The process-local `SandboxLeaseManager` counts the users of
-  one client (lead agent, subagents, Gateway requests, channel uploads). Release a
-  container only when the local count is zero.
+- **Leases.** Cross-instance ownership decides who can reap. Release after the
+  last local user leaves. Async cleanup waits for the scope lock without a worker
+  and runs blocking cleanup on its own executor, so writes and acquisitions
+  can keep using their pools independently. When a provider is replaced, reject
+  new acquisitions on its old manager and keep its cleanup executor alive
+  until the last admitted acquisition has finished any rollback.
 - **`get()` and `get_scoped()` never block.** They run on the event loop and read
   process memory only. Store and network calls belong in the acquire path.
 - **Shutdown can be retried.** A provider whose shutdown failed stays registered so
@@ -101,10 +103,9 @@ run; portable string assertions do not replace it.
 New third-party providers ship as independent external packages
 (`sandbox: {use: "pkg.mod:Class"}`), not `deerflow/community/`.
 
-In-tree providers use `derive_sandbox_scope_token`, `AcquireSerializer`,
-`WarmPoolLifecycleMixin` and the ownership store in
-[aio_sandbox](../community/aio_sandbox/AGENTS.md). Scoped command hooks default to
-pass-through, so a provider without server-side sessions needs no change.
+In-tree providers reuse `derive_sandbox_scope_token`, `AcquireSerializer`,
+`WarmPoolLifecycleMixin` (`warm_pool`) and `ownership/` here. Scoped command
+hooks default to pass-through, so stateless providers need no change.
 
 - **A provider reporting a failed read as text returns `ReadFailureText`
   and sets `marks_read_failures`.** Otherwise `str_replace` refuses an

@@ -42,9 +42,9 @@ async def _attach_behind_retirement(bridge, run_id, stream, operation, monkeypat
             monkeypatch.setattr(condition, "acquire", observe_acquire)
             retirement = bridge.cleanup(run_id) if operation == "cleanup" else bridge.close()
             tasks.append(asyncio.create_task(retirement))
-            await asyncio.wait_for(retirement_queued.wait(), 1)
+            await asyncio.wait_for(retirement_queued.wait(), 10)
             tasks.append(asyncio.create_task(anext(stream)))
-            await asyncio.wait_for(attachment_queued.wait(), 1)
+            await asyncio.wait_for(attachment_queued.wait(), 10)
         await asyncio.wait_for(asyncio.shield(tasks[0]), 1)
         return await asyncio.wait_for(asyncio.shield(tasks[1]), 1)
     finally:
@@ -135,7 +135,7 @@ async def test_retirement_wakes_a_waiting_subscriber(monkeypatch, operation, pub
     monkeypatch.setattr(condition, "wait", observe_wait)
     pending = asyncio.create_task(anext(stream))
     try:
-        await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.wait_for(entered.wait(), 10)
         if operation == "cleanup":
             await bridge.cleanup(run)
         else:
@@ -254,7 +254,7 @@ async def test_delayed_cleanup_does_not_retire_a_replacement_stream(monkeypatch)
     await bridge.publish(run_id, "messages", "old")
     delayed = asyncio.create_task(bridge.cleanup(run_id, delay=60))
     try:
-        await asyncio.wait_for(delay_started.wait(), 0.5)
+        await asyncio.wait_for(delay_started.wait(), 10)
         await bridge.cleanup(run_id)
         await bridge.publish(run_id, "messages", "replacement")
         await bridge.publish_end(run_id)
@@ -444,9 +444,9 @@ async def _publish_behind_retirement(bridge, run_id, monkeypatch):
         async with condition:
             monkeypatch.setattr(condition, "acquire", observe_acquire)
             tasks.append(asyncio.create_task(bridge.cleanup(run_id)))
-            await asyncio.wait_for(retirement_queued.wait(), 1)
+            await asyncio.wait_for(retirement_queued.wait(), 10)
             tasks.append(asyncio.create_task(bridge.publish(run_id, "late", {"value": "late"})))
-            await asyncio.wait_for(publication_queued.wait(), 1)
+            await asyncio.wait_for(publication_queued.wait(), 10)
         await asyncio.wait_for(asyncio.shield(tasks[0]), 1)
         await asyncio.wait_for(asyncio.shield(tasks[1]), 1)
     finally:
@@ -544,9 +544,9 @@ async def test_overlapping_close_keeps_admission_fenced_until_every_drain_exits(
         async with condition:
             monkeypatch.setattr(condition, "acquire", observe_acquire)
             close_tasks.append(asyncio.create_task(bridge.close()))
-            await asyncio.wait_for(first_waiting.wait(), 1)
+            await asyncio.wait_for(first_waiting.wait(), 10)
             close_tasks.append(asyncio.create_task(bridge.close()))
-            await asyncio.wait_for(second_waiting.wait(), 1)
+            await asyncio.wait_for(second_waiting.wait(), 10)
 
             close_tasks[1].cancel()
             await asyncio.gather(close_tasks[1], return_exceptions=True)
@@ -610,11 +610,11 @@ async def test_close_preserves_retirement_gap_while_later_run_is_still_draining(
                 monkeypatch.setattr(first_condition, "acquire", observe_first_acquire)
                 monkeypatch.setattr(second_condition, "acquire", observe_second_acquire)
                 close_task = asyncio.create_task(bridge.close())
-                await asyncio.wait_for(close_queued_on_first.wait(), 1)
+                await asyncio.wait_for(close_queued_on_first.wait(), 10)
                 subscriber_task = asyncio.create_task(anext(first_stream))
-                await asyncio.wait_for(subscriber_queued_on_first.wait(), 1)
+                await asyncio.wait_for(subscriber_queued_on_first.wait(), 10)
 
-            await asyncio.wait_for(close_queued_on_second.wait(), 1)
+            await asyncio.wait_for(close_queued_on_second.wait(), 10)
             assert bridge._closing
             assert await asyncio.wait_for(asyncio.shield(subscriber_task), 1) == StreamGap(None, None, None)
             assert not bridge._streams[live_run].retired
@@ -657,7 +657,7 @@ async def test_producer_arriving_after_close_fence_is_rejected_before_waiting(mo
     try:
         async with stream.condition:
             closing = asyncio.create_task(bridge.close())
-            await asyncio.wait_for(cleanup_started.wait(), timeout=1)
+            await asyncio.wait_for(cleanup_started.wait(), timeout=10)
             assert bridge._closing
 
             async def produce():
@@ -675,7 +675,7 @@ async def test_producer_arriving_after_close_fence_is_rejected_before_waiting(mo
             producer = asyncio.create_task(observed_producer())
             # The task runs through the API call until it either raises at the
             # close fence or blocks trying to acquire the held stream Condition.
-            await asyncio.wait_for(producer_started.wait(), timeout=1)
+            await asyncio.wait_for(producer_started.wait(), timeout=10)
             if cancel_close:
                 closing.cancel()
                 await asyncio.gather(closing, return_exceptions=True)

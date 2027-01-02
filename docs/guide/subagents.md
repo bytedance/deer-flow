@@ -115,7 +115,7 @@ Each task card uses the dispatching message ID and tool call ID to match live pr
 
 For older steps without a dispatch ID, the card waits for the complete history and checks that only one task in the execution run used the call ID. If the steps remain ambiguous, the card shows **Step history unavailable** and keeps the confirmed status, result and token usage.
 
-When a sub-agent ends with `return_direct=True` tools, including tools contributed by extension middleware, their outputs are returned in tool-call order. A failed tool marks the task as failed while preserving the batch outputs.
+When a sub-agent ends with `return_direct=True` tools, including tools contributed by extension middleware, their outputs are returned in tool-call order. A failed tool marks the task as failed while preserving the batch outputs. That includes a failure the tool reports in structured form, such as an HTTP error, but not text that merely begins with `Error:`. This also applies when the tools finish on the last turn that `max_turns` allows: their outputs are the complete answer, so no `turn_capped` stop reason is recorded. If a follow-up instruction or a middleware asks for another model call that no turn is left for, the outputs are returned and `turn_capped` is recorded.
 
 After its stream closes, a cancelled sub-agent keeps its execution slot until
 sandbox cleanup and extension task-stop notifications finish under their existing
@@ -243,6 +243,14 @@ in the same run, can reuse an ID without replacing earlier work or escaping the
 per-run delegation cap. A `task` call that needs approval keeps its ledger entry
 across the pause: the approved call records its result there, and a rejected or
 denied call is recorded as cancelled.
+
+After summarization, the lead can still see an excerpt of a completed task
+whose original tool message has left the conversation window. The ledger
+reserves space for its usual entries, status guidance and acceptance gaps
+first. Eligible tasks then share the remaining 6,000-character budget, with
+up to 400 characters from the start of each saved brief. These excerpts
+are sub-agent reports and may omit details. Check the original source
+before relying on a claim.
 
 The lead agent can spawn sub-agents on the fly — each with its own scoped context, tools, and termination conditions — when delegation has clear net benefit from real parallel latency, specialist capability, or context isolation. It keeps interdependent scopes and overlapping side effects out of parallel dispatch; a bounded sequential chain can still run in one sub-agent when specialist or context-isolation benefit clearly wins. The lead uses the fewest useful sub-agents and re-evaluates later batches instead of fanning out solely because a task is large or multi-step. Sub-agents report back structured results, and the lead agent verifies and synthesizes them into a coherent output. Deterministic tool receipts cover both direct tool messages and state-updating `Command` results such as delegated `task` responses; when the receipt ledger reaches its context budget, it retains the newest actions and their original receipt IDs. Operators can disable this provenance layer with `verification.receipts_enabled: false`. Their configured skills are resolved from the same user-scoped catalog as the lead agent, so user-owned custom skills remain available without exposing another user's version. An unset sub-agent `skills` list inherits the lead agent's `available_skills`, an empty list (`[]`) disables skills for that sub-agent, and an explicit non-empty list applies independently of the lead agent's skill list while still enforcing the caller's skill authorization. Their allowed skill files are available to their tools, including shell commands where enabled.
 

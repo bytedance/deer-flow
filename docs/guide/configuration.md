@@ -13,6 +13,10 @@ can publish with only one pool slot available. See [Run Event Stream](../../back
 
 PostgreSQL async ORM connections and the offline command accept `postgres://`
 and `postgresql://` URLs, including `?sslmode=disable` or `?sslmode=verify-full`.
+Gateway and Alembic accept `?application_name=deerflow_gateway&connect_timeout=5`.
+In these two options, `+` is a literal plus sign. Use `%20` for spaces.
+Positive connection timeouts have a minimum of two seconds. Zero or negative values disable the timeout.
+The separate `database.command_timeout` limits SQL execution time.
 SSL modes are preserved; conflicting `ssl`/`sslmode` settings are rejected.
 Explicit `channel_binding` options are rejected because asyncpg cannot enforce
 them. Synchronous psycopg and LangGraph DSNs retain their libpq options.
@@ -155,6 +159,12 @@ fences, including unclosed fences, in complete and streamed replies.
 
    InfoQuest web and image search screen result URLs through the shared public-URL policy and omit rejected rows. Responses without the required `search_result` envelope return a format error instead of exposing the raw provider payload.
 
+   If InfoQuest returns HTTP 403, check your account permissions and service availability in your region.
+   If you cannot use InfoQuest, replace the affected tool entry in `config.yaml` with its default from
+   [`config.example.yaml`](../../config.example.yaml). DuckDuckGo handles `web_search` and `image_search`,
+   and Jina AI Reader handles `web_fetch`. Keep one entry per tool name and restart the Gateway.
+   DeerFlow does not automatically send the failed request to another provider.
+
    Jina, Browserless, and InfoQuest web fetches resolve relative links and image sources using the requested page URL (or a usable HTML base URL), so returned Markdown includes complete destinations. Link resolution preserves the surrounding HTML source, including malformed-page formatting.
 
    Direct Python calls to `web_fetch_tool` return `(content, artifact)` so Browserless can keep the target page's HTTP status out of page prose. Callers that previously expected a string should unpack the tuple; Agent tool calls continue to expose content and artifact through LangChain's tool result.
@@ -230,6 +240,12 @@ fences, including unclosed fences, in complete and streamed replies.
    When a provider reports a dated snapshot ID such as `gpt-4o-2024-08-06`,
    Console prices it at the configured `gpt-4o` entry unless that snapshot has
    its own pricing.
+   If a run records that any model call omitted token usage, its cost is unknown
+   even when other calls reported tokens and have configured prices.
+   Otherwise, when per-model input or output counts show usage, the run cost
+   and aggregate estimates include only the priced models' usage. If none of
+   those models have a price, the run cost is unknown.
+   It uses the run's model for pricing only when no usable per-model counts exist.
    For older runs without a per-model usage breakdown, Console attributes the
    recorded total and input token counts to the run's model.
 

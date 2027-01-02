@@ -16,6 +16,7 @@ from deerflow.agents.middlewares.tool_result_meta import (
     ToolResultMeta,
     normalize_tool_message,
     normalize_tool_result,
+    reports_failure,
     stamp_exception_meta,
 )
 
@@ -669,3 +670,74 @@ def test_normalize_tool_result_command_task_failures(subagent_status: str):
     assert isinstance(result, Command)
     stamped = result.update["messages"][0]
     assert _meta(stamped)["status"] == "error"
+
+
+@pytest.mark.parametrize("normalized", [True, False])
+@pytest.mark.parametrize(
+    ("fields", "failed"),
+    [
+        ({"content": "report"}, False),
+        # Only the wording looks like an error.
+        ({"content": "Error: is the title of this report"}, False),
+        ({"content": '{"error": "quoted in a report"}'}, False),
+        ({"content": "Error: refused", "status": "error"}, True),
+        ({"content": "unavailable", "artifact": {"deerflow_http_response": {"status_code": 503}}}, True),
+        ({"content": "Error: declared", "additional_kwargs": {TOOL_META_KEY: {"status": "error", "source": "tool_return"}}}, True),
+        ({"content": "plain text", "additional_kwargs": {TOOL_META_KEY: {"status": "error", "source": "tool_return"}}}, True),
+        ({"content": "half", "additional_kwargs": {TOOL_META_KEY: {"status": "partial_success", "source": "tool_return"}}}, False),
+        ({"content": "stopped", "additional_kwargs": {"subagent_status": "failed"}}, True),
+        # The exit marker decides, not the prefix that a provider puts before it.
+        ({"name": "bash", "content": "Error: command timed out\nExit Code: 124"}, True),
+        ({"name": "bash", "content": "make: failed\nExit Code: 2"}, True),
+        ({"name": "bash", "content": "Error: is what the log says"}, False),
+    ],
+)
+def test_reports_failure_ignores_errors_inferred_from_text(fields, failed, normalized):
+    message = ToolMessage(**{"name": "report", "tool_call_id": "call", **fields})
+    if normalized:
+        message = normalize_tool_message(message)
+
+    assert reports_failure(message) is failed
+
+
+@pytest.mark.parametrize("kind", ["error", "blocks", "structured", "analysis"])
+def test_approval_notice_is_request_local_and_visible_to_goal(kind):
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    from deerflow.agents.middlewares.tool_result_meta import APPROVED_ARGS_KEY, tool_result_for_model
+    from deerflow.runtime.goal import format_visible_conversation
+
+    call = {"id": "call", "name": "write_file", "args": {"path": "/mnt/user-data/workspace/A.txt"}}
+    path = "/mnt/user-data/workspace/B.txt"
+    identity = {"changes": [{"path": ["path"], "value": path}], "omitted": False}
+    kwargs = {APPROVED_ARGS_KEY: identity}
+    status = "error" if kind in {"error", "analysis"} else "success"
+    if kind in {"analysis", "structured"}:
+        kwargs[TOOL_META_KEY] = {"source": "content_analysis" if kind == "analysis" else "tool_return", "status": status}
+    content = [{"type": "text", "text": "OK"}] if kind == "blocks" else "x" * 4000
+    msg = ToolMessage(name="write_file", tool_call_id="call", content=content, status=status, additional_kwargs=kwargs)
+    raw = msg.model_dump()
+    view = tool_result_for_model(msg)
+    assert tool_result_for_model(view).content == view.content
+    if kind == "blocks":
+        assert path in view.content[0]["text"] and view.content[1:] == content
+    else:
+        envelope = json.loads(view.content)
+        assert "original proposal" in envelope["reviewer_edit"]
+        assert path in envelope["reviewer_edit"] and envelope["content"] == content
+        if status == "error":
+            assert envelope["status"] == "error"
+    assert APPROVED_ARGS_KEY not in view.additional_kwargs
+    messages = [HumanMessage(content="write"), AIMessage(content="", tool_calls=[call]), msg, AIMessage(content="done")]
+    assert path in format_visible_conversation(messages)
+    for text in (str(tool_result_for_model(msg, redact=True).content), format_visible_conversation(messages, redact=True)):
+        assert path not in text and "omitted" in text
+    assert msg.model_dump() == raw
+
+
+@pytest.mark.parametrize("edit", [None, [], {"id": "another"}, {"id": "call", "name": "write_file", "proposal": [], "actual": {}}])
+def test_unusable_approval_metadata_leaves_plain_text_unchanged(edit):
+    from deerflow.agents.middlewares.tool_result_meta import APPROVED_ARGS_KEY, tool_result_for_model
+
+    msg = ToolMessage(name="write_file", tool_call_id="call", content="OK", additional_kwargs={APPROVED_ARGS_KEY: edit})
+    assert tool_result_for_model(msg) is msg

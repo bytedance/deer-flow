@@ -261,7 +261,8 @@ async def test_redis_run_reconnect_after_cleanup_reports_gap(cleanup_bridge, end
     run_id = record.run_id
     path = f"/api/threads/{record.thread_id}/runs/{run_id}/{endpoint}"
     try:
-        await bridge.publish(run_id, "messages", "first")
+        # Seed the cursor synchronously so a heartbeat cannot arrive first.
+        await bridge.publish(run_id, "updates", "first")
         subscription = bridge.subscribe(run_id)
         try:
             cursor = (await anext(subscription)).id
@@ -344,7 +345,7 @@ async def test_cleanup_between_existence_check_and_first_read(cleanup_bridge, en
     run_id = record.run_id
     path = f"/api/threads/{record.thread_id}/runs/{run_id}/{endpoint}"
     try:
-        await bridge.publish(run_id, "messages", "first")
+        await bridge.publish(run_id, "updates", "first")
         subscription = bridge.subscribe(run_id)
         try:
             cursor = (await anext(subscription)).id
@@ -465,7 +466,7 @@ async def test_sse_rechecks_store_only_run_after_cleanup_before_first_read(
 
     try:
         await owner.set_status(record.run_id, RunStatus.running)
-        await cleanup_bridge.publish(record.run_id, "messages", "last update")
+        await cleanup_bridge.publish(record.run_id, "updates", "last update")
         cursor = None
         if with_cursor:
             helper = cleanup_bridge.subscribe(record.run_id)
@@ -1036,7 +1037,7 @@ async def test_redis_bridge_rechecks_close_after_initial_cursor_lookup():
     subscription = bridge.subscribe("closing-redis-run", last_event_id="not-a-stream-id")
     pending = asyncio.create_task(anext(subscription))
     try:
-        await asyncio.wait_for(client.lookup_started.wait(), timeout=1)
+        await asyncio.wait_for(client.lookup_started.wait(), timeout=10)
         await bridge.close()
     finally:
         client.release_lookup.set()

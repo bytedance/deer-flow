@@ -1312,6 +1312,18 @@ export const enUS: Translations = {
 
   // Scheduled tasks
   scheduledTasks: {
+    timePreview: {
+      loading: "Checking the time with the server…",
+      failed: "Couldn’t verify the time with the server.",
+      retry: "Retry preview",
+      scheduled: "Scheduled for {time}",
+      next: "Next run at {time}",
+      random:
+        "This schedule picks a random time when saved. One example is {time}.",
+      end: "Ends at {time}",
+      different:
+        "Your browser shows {time} for the same instant. The server’s timezone rules apply.",
+    },
     scheduleType: {
       cron: "Recurring",
       once: "One-time",
@@ -2261,6 +2273,14 @@ export const enUS: Translations = {
     emptyError: "Enter an answer before submitting.",
     requiredError: "Fill in all required fields before submitting.",
     requiredA11yLabel: "required",
+    fileChoose: "Choose a file or drop it here",
+    fileUploading: "Uploading…",
+    fileUploaded: "Uploaded",
+    fileFailed: "Upload failed. Check the file and try again.",
+    fileInvalid: "Choose one file of a supported type.",
+    fileCancel: "Cancel upload",
+    fileRemove: "Remove attachment",
+    fileUnavailable: "File requests are available in Web chat.",
     selectPlaceholder: "Select...",
     answeredValue: (value: string) => `Answered: ${value}`,
     approval: {
@@ -2295,6 +2315,8 @@ export const enUS: Translations = {
       reject: "Reject",
       approveAll: "Approve all",
       rejectAll: "Reject all and finish",
+      legacyRecovery:
+        "This older request has missing or duplicate tool call IDs. Reject all calls to continue this conversation. None of these calls will run.",
       submitDecisions: "Submit decisions",
       reasonLabel: "Rejection reason (optional)",
       reasonPlaceholder: "Tell the agent why it should not run these tools...",
@@ -2302,6 +2324,8 @@ export const enUS: Translations = {
         "The approval could not be submitted. Review your decisions and try again.",
       submitTimeout:
         "The approval submission timed out and was stopped. Review your decisions and try again.",
+      modeNotAllowed:
+        "The selected tool permission mode is no longer allowed. Check Tool permissions, then send again.",
       featureDisabled:
         "Tool approval is now disabled. You can still reject all and finish safely.",
       noPending:
@@ -2617,6 +2641,12 @@ export const enUS: Translations = {
       factDeleteConfirmDescription:
         "This fact will be removed from memory immediately. This action cannot be undone.",
       factDeleteSuccess: "Fact deleted",
+      confirmFact: "Confirm",
+      confirmFactSuccess: "Fact confirmed",
+      confirmFactStale:
+        "This fact changed since you last viewed it. Review the updated version before confirming.",
+      factConfirmed: "Confirmed",
+      factConfirmationCount: "Confirmations",
       factContentLabel: "Content",
       factCategoryLabel: "Category",
       factConfidenceLabel: "Confidence",
@@ -2628,7 +2658,7 @@ export const enUS: Translations = {
       factValidationConfidence: "Confidence must be a number between 0 and 1.",
       noFacts: "No saved facts yet.",
       summaryReadOnly:
-        "Summary sections are read-only for now. You can currently add, edit, or delete individual facts, or clear all memory.",
+        "Summary sections are read-only for now. You can currently add, edit, confirm, or delete individual facts, or clear all memory.",
       memoryFullyEmpty: "No memory saved yet.",
       factPreviewLabel: "Fact to delete",
       searchPlaceholder: "Search memory",

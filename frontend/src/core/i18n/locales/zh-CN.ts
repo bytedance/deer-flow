@@ -1220,6 +1220,16 @@ export const zhCN: Translations = {
 
   // 定时任务
   scheduledTasks: {
+    timePreview: {
+      loading: "正在向服务器核对时间…",
+      failed: "无法向服务器核对时间。",
+      retry: "重试预览",
+      scheduled: "计划执行时间为 {time}",
+      next: "下一次执行时间为 {time}",
+      random: "此计划在保存时随机选择执行时间，例如 {time}。",
+      end: "截止于 {time}",
+      different: "浏览器将同一时刻显示为 {time}。排期以服务器的时区规则为准。",
+    },
     scheduleType: {
       cron: "重复",
       once: "单次",
@@ -2129,6 +2139,14 @@ export const zhCN: Translations = {
     emptyError: "请输入回答后再提交。",
     requiredError: "请填写所有必填字段后再提交。",
     requiredA11yLabel: "必填",
+    fileChoose: "选择文件或拖到此处",
+    fileUploading: "正在上传…",
+    fileUploaded: "已上传",
+    fileFailed: "上传失败，请检查文件后重试。",
+    fileInvalid: "请选择一个支持的文件。",
+    fileCancel: "取消上传",
+    fileRemove: "移除附件",
+    fileUnavailable: "请在普通网页对话中提交文件。",
     selectPlaceholder: "请选择...",
     answeredValue: (value: string) => `已回答：${value}`,
     approval: {
@@ -2159,11 +2177,15 @@ export const zhCN: Translations = {
       reject: "拒绝",
       approveAll: "全部批准",
       rejectAll: "全部拒绝并结束",
+      legacyRecovery:
+        "这条旧版审批的工具调用 ID 缺失或重复。全部拒绝后即可继续对话，以下操作均不会执行。",
       submitDecisions: "提交所选决定",
       reasonLabel: "拒绝理由（可选）",
       reasonPlaceholder: "告诉智能体不应执行这些工具的原因……",
       submitFailed: "审批提交失败。请检查所选决定后重试。",
       submitTimeout: "审批提交超时，已停止本次提交。请检查所选决定后重试。",
+      modeNotAllowed:
+        "所选的工具权限模式已不被允许，请检查工具权限后重新发送。",
       featureDisabled: "工具审批现已关闭，仍可安全地全部拒绝并结束。",
       noPending: "该审批已不再挂起，请重新加载对话后重试。",
     },
@@ -2458,6 +2480,12 @@ export const zhCN: Translations = {
       factDeleteConfirmDescription:
         "这条事实会立即从记忆中删除。此操作无法撤销。",
       factDeleteSuccess: "事实已删除",
+      confirmFact: "确认",
+      confirmFactSuccess: "事实已确认",
+      confirmFactStale:
+        "该事实在你查看之后已被修改。请先查看更新后的内容再确认。",
+      factConfirmed: "已确认",
+      factConfirmationCount: "确认次数",
       factContentLabel: "内容",
       factCategoryLabel: "类别",
       factConfidenceLabel: "置信度",
@@ -2469,7 +2497,7 @@ export const zhCN: Translations = {
       factValidationConfidence: "置信度必须是 0 到 1 之间的数字。",
       noFacts: "还没有保存的事实。",
       summaryReadOnly:
-        "摘要分区当前仍为只读。现在你可以清空全部记忆或删除单条事实。",
+        "摘要分区当前仍为只读。现在你可以添加、编辑、确认或删除单条事实，或清空全部记忆。",
       memoryFullyEmpty: "还没有保存任何记忆。",
       factPreviewLabel: "即将删除的事实",
       searchPlaceholder: "搜索记忆",

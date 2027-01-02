@@ -119,7 +119,7 @@ sequenceDiagram
     participant Worker as Provider worker
     participant Bus as MessageBus<br/>bounded admission + queue
     participant Mgr as ChannelManager<br/>fixed worker pool
-    participant Client as langgraph_sdk<br/>async client
+    participant Client as ChannelGatewayClient
     participant Gateway as Gateway<br/>/api/* routers
 
     Platform->>Worker: inbound chat message<br/>(resolved to connection_id + owner_user_id)
@@ -223,6 +223,8 @@ line breaks, and `~~~` fences are plain text.
 For the special GitHub case (`fire_and_forget=True` channel policy), the manager calls `runs.create()` and returns once the run is `pending` — no outbound reply, because GitHub agents post via the `gh` CLI from inside their sandbox. See [GITHUB_AGENTS.md](GITHUB_AGENTS.md) for the full GitHub flow.
 
 ## Attachment delivery feedback
+
+If `present_files` rejects a batch, the channel skips the entire batch for both uploads and the file list it appends to the reply. A successful retry can still deliver any of those files. If the stream breaks, the channel keeps files with a successful tool result and skips pending or ambiguous presentations.
 
 The shared channel outbound path sends text before uploading attachments. Channels inheriting the default, unsupported `send_file` implementation explain the limitation in that first reply instead of attempting uploads. Supported channels continue trying the other attachments after an individual failure, then send one combined notice listing only unsent files. Successful uploads need no additional confirmation.
 
@@ -927,6 +929,10 @@ lookup is unavailable, delivery waits without consuming a send attempt.
 Once DingTalk responds, a client cleanup error cannot change the result.
 If the robot accepts a message but its acknowledgement is lost, the outbox
 may send the message again when it retries.
+
+Gateway workers recheck the delivery time before claiming a notice.
+During a rolling upgrade, older workers can still retry a notice early.
+Parking a notice preserves its retry budget.
 
 When shutdown cancels a notification batch, the worker tries to return
 unstarted notices to the queue for the next poll without using a retry.

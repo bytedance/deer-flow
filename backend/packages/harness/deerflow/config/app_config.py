@@ -1,14 +1,15 @@
 import logging
 import os
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Literal, Self
 
 import yaml
 from dotenv import load_dotenv
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationInfo, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter, ValidationInfo, field_validator, model_validator
 
 from deerflow.config._boolean_guards import reject_boolean
 from deerflow.config.acp_config import ACPAgentConfig
@@ -32,6 +33,7 @@ from deerflow.config.harness_guard_config import HarnessGuardConfig
 from deerflow.config.hitl_approval_config import HitlApprovalConfig
 from deerflow.config.input_polish_config import InputPolishConfig
 from deerflow.config.knowledge_base_config import KnowledgeBaseConfig
+from deerflow.config.lead_agent_config import LeadAgentConfig
 from deerflow.config.loop_detection_config import LoopDetectionConfig
 from deerflow.config.mcp_agent_auth_config import BindingId, McpAgentCredentialBinding
 from deerflow.config.mcp_tasks_config import McpTasksConfig
@@ -76,6 +78,8 @@ if not load_selected_env_file():
     load_dotenv()
 
 logger = logging.getLogger(__name__)
+
+_RECURSION_LIMIT_INT = TypeAdapter(int)
 
 
 CONFIG_FILE_DATABASE_DEFAULTS = {
@@ -263,12 +267,26 @@ class AppConfig(BaseModel):
     recursion_limit: int = Field(
         default=100,
         ge=1,
-        description="Default LangGraph recursion_limit for Gateway runs when the client does not provide one. Applied per run and capped by max_recursion_limit.",
+        description=(
+            "Fallback raw LangGraph super-step budget for Gateway runs when no lead_agent.max_turns budget applies "
+            "(lead_agent.max_turns is null or the run uses a bare graph) and the request does not provide an explicit "
+            "recursion_limit. LangGraph counts super-steps (graph node executions), not model/tool turns; one turn "
+            "spends one node per middleware hook as well as the model and tools nodes. Capped by max_recursion_limit."
+        ),
     )
     max_recursion_limit: int = Field(
         default=1000,
         ge=1,
-        description="Hard server-side ceiling for configured defaults and client-supplied run recursion_limit values. Values above this are clamped; prevents runaway LangGraph super-steps (LLM cost / DoS).",
+        description=(
+            "Hard server-side ceiling for raw recursion_limit values (the configured fallback and explicit request "
+            "values). Values above this are clamped. It does not clamp the super-step budget resolved from "
+            "lead_agent.max_turns, which is operator-owned configuration; a resolved budget above this ceiling logs "
+            "a warning instead."
+        ),
+    )
+    lead_agent: LeadAgentConfig = Field(
+        default_factory=LeadAgentConfig,
+        description=("Lead Agent run budget. max_turns is converted to LangGraph super-steps from the assembled middleware chain and is the default budget for Lead Agent runs unless the request supplies an explicit recursion_limit."),
     )
 
     @field_validator("recursion_limit", "max_recursion_limit", mode="before")
@@ -518,7 +536,14 @@ class AppConfig(BaseModel):
             return cls._from_yaml_text(f.read(), resolved_path)
 
     @classmethod
-    def _from_yaml_text(cls, text: str, resolved_path: Path, extensions: ExtensionsConfig | None = None) -> Self:
+    def _from_yaml_text(
+        cls,
+        text: str,
+        resolved_path: Path,
+        extensions: ExtensionsConfig | None = None,
+        *,
+        apply_singletons: bool = True,
+    ) -> Self:
         """Build the config from already-read YAML *text* of *resolved_path*.
 
         Split out of :meth:`from_file` so the process-wide cache can parse the
@@ -530,6 +555,10 @@ class AppConfig(BaseModel):
 
         # Check config version before processing
         cls._check_config_version(config_data, resolved_path)
+
+        # Decide the legacy budget fallback on the raw values: it shares its
+        # normalization with the upgrade script, which never sees resolved ones.
+        cls._apply_legacy_lead_agent_budget_defaults(config_data)
 
         config_data = cls.resolve_env_variables(config_data)
         cls._apply_database_defaults(config_data)
@@ -558,7 +587,8 @@ class AppConfig(BaseModel):
                 "No models are configured in %s. Add at least one entry under `models:` (see the commented examples in config.example.yaml) or run `make setup`.",
                 resolved_path,
             )
-        cls._apply_singleton_configs(result)
+        if apply_singletons:
+            cls._apply_singleton_configs(result)
         return result
 
     @classmethod
@@ -614,6 +644,52 @@ class AppConfig(BaseModel):
             return
         for key, value in CONFIG_FILE_DATABASE_DEFAULTS.items():
             database_config.setdefault(key, value)
+
+    @classmethod
+    def _apply_legacy_lead_agent_budget_defaults(cls, config_data: dict[str, Any]) -> None:
+        """Preserve custom raw limits when ``lead_agent.max_turns`` is omitted.
+
+        In any config version, a custom ``recursion_limit`` or
+        ``max_recursion_limit`` disables the default turn budget unless
+        ``lead_agent.max_turns`` is explicitly set.
+        """
+        lead_agent = config_data.get("lead_agent")
+        if isinstance(lead_agent, Mapping):
+            if "max_turns" in lead_agent:
+                return
+            merged = dict(lead_agent)
+        elif lead_agent is None:
+            merged = {}
+        else:
+            return
+        if not cls.has_custom_recursion_limits(config_data):
+            return
+        merged["max_turns"] = None
+        config_data["lead_agent"] = merged
+
+    @classmethod
+    def has_custom_recursion_limits(cls, config_data: Mapping[str, Any]) -> bool:
+        """Whether raw config data sets the recursion limits away from their defaults.
+
+        Takes the values exactly as they appear in ``config.yaml``, unresolved:
+        a ``$VAR`` reference is resolved the way :meth:`resolve_env_variables`
+        does and numeric strings compare as integers. The loader and the
+        upgrade script both decide through this one function, so a quoted
+        ``"100"`` or an environment reference that resolves to a default is
+        not mistaken for a customized limit. An unset referenced variable
+        raises ``ValueError`` here, as it would when the file is loaded.
+        """
+
+        def differs(key: str, default: int) -> bool:
+            value = cls.resolve_env_variables(config_data.get(key))
+            if value is None:
+                return False
+            try:
+                return _RECURSION_LIMIT_INT.validate_python(value) != default
+            except ValueError:
+                return True
+
+        return differs("recursion_limit", 100) or differs("max_recursion_limit", 1000)
 
     @classmethod
     def _check_config_version(cls, config_data: dict, config_path: Path) -> None:
@@ -775,6 +851,55 @@ _app_config_source: str | None = None
 _app_config_extensions_source: ExtensionsConfig | None = None
 _current_app_config: ContextVar[AppConfig | None] = ContextVar("deerflow_current_app_config", default=None)
 _current_app_config_stack: ContextVar[tuple[AppConfig | None, ...]] = ContextVar("deerflow_current_app_config_stack", default=())
+_app_config_commit_validator: ContextVar[tuple[Callable[[AppConfig], None], Callable[[AppConfig], None] | None] | None] = ContextVar(
+    "deerflow_app_config_commit_validator",
+    default=None,
+)
+_pending_commit_app_config: ContextVar[AppConfig | None] = ContextVar(
+    "deerflow_pending_commit_app_config",
+    default=None,
+)
+_app_config_skip_commit: ContextVar[bool] = ContextVar(
+    "deerflow_app_config_skip_commit",
+    default=False,
+)
+
+
+@contextmanager
+def defer_app_config_commit() -> Iterator[None]:
+    """Read ``AppConfig`` without publishing the cache or applying config singletons.
+
+    While active in the current context, a ``get_app_config()`` reload parses
+    ``config.yaml`` with ``apply_singletons=False`` and returns the candidate
+    ``AppConfig`` without mutating ``_app_config`` or any process singletons.
+    """
+    token = _app_config_skip_commit.set(True)
+    try:
+        yield
+    finally:
+        _app_config_skip_commit.reset(token)
+
+
+@contextmanager
+def validate_app_config_before_commit(
+    validator: Callable[[AppConfig], None],
+    *,
+    on_commit_error: Callable[[AppConfig], None] | None = None,
+) -> Iterator[None]:
+    """Validate freshly parsed ``AppConfig`` instances before committing cache or singletons.
+
+    While active in the current context, ``_load_and_cache_app_config()`` parses
+    ``config.yaml`` without mutating process singletons, runs *validator* on the
+    candidate ``AppConfig``, and only applies singletons and publishes the cache
+    after *validator* succeeds. If applying singletons raises after *validator*
+    succeeds, *on_commit_error* (when supplied) runs before releasing
+    ``_app_config_lock``.
+    """
+    token = _app_config_commit_validator.set((validator, on_commit_error))
+    try:
+        yield
+    finally:
+        _app_config_commit_validator.reset(token)
 
 
 def _get_config_mtime(config_path: Path) -> float | None:
@@ -783,6 +908,24 @@ def _get_config_mtime(config_path: Path) -> float | None:
         return config_path.stat().st_mtime
     except OSError:
         return None
+
+
+def _parse_app_config_without_commit(
+    config_path: str | None = None,
+    *,
+    extensions_source: ExtensionsConfig | None = None,
+) -> AppConfig:
+    """Parse ``config.yaml`` into a candidate ``AppConfig`` without mutating cache or singletons."""
+    resolved_path = AppConfig.resolve_config_path(config_path).absolute()
+    if extensions_source is None:
+        extensions_source = get_extensions_config()
+    raw, _signature = _read_config_with_signature(resolved_path)
+    return AppConfig._from_yaml_text(
+        raw.decode("utf-8"),
+        resolved_path,
+        extensions_source,
+        apply_singletons=False,
+    )
 
 
 def _load_and_cache_app_config(config_path: str | None = None, *, extensions_source: ExtensionsConfig | None = None) -> AppConfig:
@@ -812,7 +955,31 @@ def _load_and_cache_app_config(config_path: str | None = None, *, extensions_sou
     if extensions_source is None:
         extensions_source = get_extensions_config()
     raw, signature = _read_config_with_signature(resolved_path)
-    config = AppConfig._from_yaml_text(raw.decode("utf-8"), resolved_path, extensions_source)
+    commit_hook = _app_config_commit_validator.get()
+    if commit_hook is None:
+        config = AppConfig._from_yaml_text(raw.decode("utf-8"), resolved_path, extensions_source)
+    else:
+        validator, on_commit_error = commit_hook
+        config = AppConfig._from_yaml_text(
+            raw.decode("utf-8"),
+            resolved_path,
+            extensions_source,
+            apply_singletons=False,
+        )
+        pending_token = _pending_commit_app_config.set(config)
+        try:
+            validator(config)
+        finally:
+            _pending_commit_app_config.reset(pending_token)
+        try:
+            AppConfig._apply_singleton_configs(config)
+        except BaseException:
+            if on_commit_error is not None:
+                try:
+                    on_commit_error(config)
+                except Exception:
+                    logger.warning("Failed to roll back app config commit validator", exc_info=True)
+            raise
     _app_config = config
     _app_config_path = resolved_path
     _app_config_mtime = signature[0]
@@ -837,15 +1004,19 @@ def get_app_config(*, use_runtime_override: bool = True) -> AppConfig:
     Credential grant checks set `use_runtime_override=False` so revocation is
     read from the operator configuration even while a run keeps its snapshot.
     """
+    return _get_process_config(include_managed_models=True, use_runtime_override=use_runtime_override)
+
+
+def _get_process_config(*, include_managed_models: bool, use_runtime_override: bool = False) -> AppConfig:
+    """Refresh YAML singletons independently of the optional managed catalog."""
+    pending_commit = _pending_commit_app_config.get()
+    if pending_commit is not None:
+        return pending_commit
+
     runtime_override = _current_app_config.get() if use_runtime_override else None
     if runtime_override is not None:
         return runtime_override
 
-    return _get_process_config(include_managed_models=True)
-
-
-def _get_process_config(*, include_managed_models: bool) -> AppConfig:
-    """Refresh YAML singletons independently of the optional managed catalog."""
     with _app_config_lock:
         if _app_config is not None and _app_config_is_custom:
             return _app_config
@@ -857,18 +1028,23 @@ def _get_process_config(*, include_managed_models: bool) -> AppConfig:
 
         should_reload = _app_config is None or _app_config_path != resolved_path or _app_config_signature != current_signature or current_extensions_source is not _app_config_extensions_source
         if should_reload:
-            if _app_config_path == resolved_path and _app_config_mtime is not None and current_mtime is not None and _app_config_mtime != current_mtime:
-                logger.info(
-                    "Config file has been modified (mtime: %s -> %s), reloading AppConfig",
-                    _app_config_mtime,
-                    current_mtime,
-                )
-            elif _app_config_path == resolved_path and _app_config_signature != current_signature:
-                logger.info("Config file content signature changed, reloading AppConfig")
-            elif _app_config_path == resolved_path:
-                logger.info("Extensions config changed, reloading AppConfig")
-            _load_and_cache_app_config(str(resolved_path), extensions_source=current_extensions_source)
-        config = _app_config
+            if _app_config_skip_commit.get():
+                config = _parse_app_config_without_commit(str(resolved_path), extensions_source=current_extensions_source)
+            else:
+                if _app_config_path == resolved_path and _app_config_mtime is not None and current_mtime is not None and _app_config_mtime != current_mtime:
+                    logger.info(
+                        "Config file has been modified (mtime: %s -> %s), reloading AppConfig",
+                        _app_config_mtime,
+                        current_mtime,
+                    )
+                elif _app_config_path == resolved_path and _app_config_signature != current_signature:
+                    logger.info("Config file content signature changed, reloading AppConfig")
+                elif _app_config_path == resolved_path:
+                    logger.info("Extensions config changed, reloading AppConfig")
+                _load_and_cache_app_config(str(resolved_path), extensions_source=current_extensions_source)
+                config = _app_config
+        else:
+            config = _app_config
     if not include_managed_models:
         return config
 
