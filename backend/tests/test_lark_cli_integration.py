@@ -1859,7 +1859,11 @@ def test_install_lark_integration_installs_managed_gateway_cli_before_skill_pack
     monkeypatch.setenv("LARKSUITE_CLI_CONFIG_DIR", "private")
     monkeypatch.setenv("LARK_APP_SECRET", "test-only")
 
+    real_run = subprocess.run
+
     def list_skills(cmd, **kwargs):
+        if cmd and cmd[0] == "whoami":
+            return real_run(cmd, **kwargs)
         assert kwargs["env"]["LARKSUITE_CLI_CONFIG_DIR"] != "private"
         assert "LARK_APP_SECRET" not in kwargs["env"]
         assert cmd == ["/managed/bin/lark-cli", "skills", "list"]
@@ -1896,7 +1900,11 @@ def test_lark_upgrade_keeps_matching_components_on_failure(monkeypatch, tmp_path
     pack = lark_cli.lark_integration_root()
     target = "1.0.65"
 
+    real_run = subprocess.run
+
     def run(args, **kwargs):
+        if args and args[0] == "whoami":
+            return real_run(args, **kwargs)
         if args[0] == "npm":
             binary = Path(args[args.index("--prefix") + 1]) / "node_modules" / ".bin" / "lark-cli"
             binary.parent.mkdir(parents=True, exist_ok=True)
