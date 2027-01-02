@@ -2028,15 +2028,15 @@ def _state_accessor_graph(agent_factory: Any, assistant_id: str | None, mode: st
         return graph
 
 
-def build_checkpoint_state_accessor(
+def build_checkpoint_state_accessor_with_schema(
     request: Request,
     *,
     thread_id: str,
     assistant_id: str | None = None,
     checkpoint_id: str | None = None,
     checkpoint_ns: str = "",
-) -> tuple[ThreadStateStore, dict[str, Any]]:
-    """Build the mode-selected lead graph used for materialized checkpoint state."""
+) -> tuple[ThreadStateStore, dict[str, Any], Any | None]:
+    """Build the mode-selected state reader alongside the assistant's effective schema."""
     ctx = get_run_context(request)
     try:
         custom_agent_name(assistant_id)
@@ -2078,14 +2078,52 @@ def build_checkpoint_state_accessor(
             thread_id,
             exc_info=True,
         )
-        return LangGraphThreadStateStore(ctx.checkpointer, ctx.checkpoint_channel_mode), config
+        return LangGraphThreadStateStore(ctx.checkpointer, ctx.checkpoint_channel_mode), config, None
     accessor = LangGraphThreadStateStore(
         ctx.checkpointer,
         graph=graph,
         store=ctx.store,
         mode=ctx.checkpoint_channel_mode,
     )
+    return accessor, config, graph_state_schema(graph)
+
+
+def build_checkpoint_state_accessor(
+    request: Request,
+    *,
+    thread_id: str,
+    assistant_id: str | None = None,
+    checkpoint_id: str | None = None,
+    checkpoint_ns: str = "",
+) -> tuple[ThreadStateStore, dict[str, Any]]:
+    """Build the mode-selected lead graph used for materialized checkpoint state."""
+    accessor, config, _state_schema = build_checkpoint_state_accessor_with_schema(
+        request,
+        thread_id=thread_id,
+        assistant_id=assistant_id,
+        checkpoint_id=checkpoint_id,
+        checkpoint_ns=checkpoint_ns,
+    )
     return accessor, config
+
+
+async def abuild_checkpoint_state_accessor_with_schema(
+    request: Request,
+    *,
+    thread_id: str,
+    assistant_id: str | None = None,
+    checkpoint_id: str | None = None,
+    checkpoint_ns: str = "",
+) -> tuple[ThreadStateStore, dict[str, Any], Any | None]:
+    """Async variant of :func:`build_checkpoint_state_accessor_with_schema`."""
+    kwargs: dict[str, Any] = {
+        "thread_id": thread_id,
+        "assistant_id": assistant_id,
+        "checkpoint_id": checkpoint_id,
+    }
+    if checkpoint_ns:
+        kwargs["checkpoint_ns"] = checkpoint_ns
+    return await run_assembly(build_checkpoint_state_accessor_with_schema, request, **kwargs)
 
 
 async def abuild_checkpoint_state_accessor(
@@ -2143,6 +2181,26 @@ async def resolve_thread_assistant_id(
     return record.get("assistant_id") if isinstance(record, dict) else None
 
 
+async def build_thread_checkpoint_state_accessor_with_schema(
+    request: Request,
+    *,
+    thread_id: str,
+    checkpoint_id: str | None = None,
+    checkpoint_ns: str = "",
+    fail_closed: bool = False,
+) -> tuple[ThreadStateStore, dict[str, Any], Any | None]:
+    """Resolve a thread's state reader together with its assistant's effective schema."""
+    assistant_id = await resolve_thread_assistant_id(request, thread_id, fail_closed=fail_closed)
+    kwargs: dict[str, Any] = {
+        "thread_id": thread_id,
+        "assistant_id": assistant_id,
+        "checkpoint_id": checkpoint_id,
+    }
+    if checkpoint_ns:
+        kwargs["checkpoint_ns"] = checkpoint_ns
+    return await abuild_checkpoint_state_accessor_with_schema(request, **kwargs)
+
+
 async def build_thread_checkpoint_state_accessor(
     request: Request,
     *,
@@ -2178,9 +2236,10 @@ async def build_thread_checkpoint_state_mutation_accessor(
 ) -> tuple[CheckpointStateAccessor, dict[str, Any]]:
     """Mutation accessor compiled with the thread's effective state schema.
 
-    Derives the schema through :func:`build_thread_checkpoint_state_accessor`
-    so writes carrying materialized state do not silently discard
-    extension-owned channels.
+    Derives the schema at assembly time through
+    :func:`build_thread_checkpoint_state_accessor_with_schema` so writes carrying
+    materialized state preserve extension-owned channels even when the reader
+    exposes only :class:`ThreadStateStore`.
     """
     read_kwargs: dict[str, Any] = {
         "thread_id": thread_id,
@@ -2189,8 +2248,7 @@ async def build_thread_checkpoint_state_mutation_accessor(
     }
     if checkpoint_ns:
         read_kwargs["checkpoint_ns"] = checkpoint_ns
-    read_accessor, _read_config = await build_thread_checkpoint_state_accessor(request, **read_kwargs)
-    state_schema = graph_state_schema(getattr(read_accessor, "graph", None))
+    _read_accessor, _read_config, state_schema = await build_thread_checkpoint_state_accessor_with_schema(request, **read_kwargs)
     mutation_kwargs: dict[str, Any] = {
         "thread_id": thread_id,
         "as_node": as_node,

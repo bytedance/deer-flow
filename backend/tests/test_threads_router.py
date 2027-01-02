@@ -403,7 +403,12 @@ def _patch_checkpoint_state_builder(monkeypatch):
     async def _abuild(request, *, thread_id, assistant_id=None, checkpoint_id=None):
         return _builder(request, thread_id=thread_id, assistant_id=assistant_id, checkpoint_id=checkpoint_id)
 
+    async def _abuild_with_schema(request, *, thread_id, assistant_id=None, checkpoint_id=None):
+        accessor, config = _builder(request, thread_id=thread_id, assistant_id=assistant_id, checkpoint_id=checkpoint_id)
+        return accessor, config, None
+
     monkeypatch.setattr(threads, "abuild_checkpoint_state_accessor", _abuild)
+    monkeypatch.setattr(threads, "abuild_checkpoint_state_accessor_with_schema", _abuild_with_schema)
     monkeypatch.setattr(threads, "build_checkpoint_state_mutation_accessor", _mutation_builder)
     monkeypatch.setattr(threads, "build_thread_checkpoint_state_accessor", _read_boundary)
     monkeypatch.setattr(threads, "build_thread_checkpoint_state_mutation_accessor", _mutation_boundary)
@@ -3921,7 +3926,11 @@ def test_branch_thread_uses_materialized_history_and_overwrites_fresh_seed(monke
             }
         }
 
-    monkeypatch.setattr(threads, "abuild_checkpoint_state_accessor", AsyncMock(side_effect=build_accessor))
+    async def build_accessor_with_schema(request, *, thread_id, assistant_id=None, checkpoint_id=None):
+        accessor, config = await build_accessor(request, thread_id=thread_id, assistant_id=assistant_id, checkpoint_id=checkpoint_id)
+        return accessor, config, None
+
+    monkeypatch.setattr(threads, "abuild_checkpoint_state_accessor_with_schema", AsyncMock(side_effect=build_accessor_with_schema))
     monkeypatch.setattr(threads, "build_checkpoint_state_mutation_accessor", build_mutation_accessor)
 
     with TestClient(app) as client:
@@ -4040,7 +4049,11 @@ def test_branch_thread_preserves_unlinked_legacy_histories(
             }
         }
 
-    monkeypatch.setattr(threads, "abuild_checkpoint_state_accessor", AsyncMock(side_effect=build_accessor))
+    async def build_accessor_with_schema(request, *, thread_id, assistant_id=None, checkpoint_id=None):
+        accessor, config = await build_accessor(request, thread_id=thread_id, assistant_id=assistant_id, checkpoint_id=checkpoint_id)
+        return accessor, config, None
+
+    monkeypatch.setattr(threads, "abuild_checkpoint_state_accessor_with_schema", AsyncMock(side_effect=build_accessor_with_schema))
     monkeypatch.setattr(threads, "build_checkpoint_state_mutation_accessor", build_mutation_accessor)
 
     with TestClient(app) as client:
@@ -4168,8 +4181,12 @@ def test_branch_thread_real_mutation_graph_finishes_without_scheduling(monkeypat
             }
         }
 
+    async def source_builder_with_schema(request, *, thread_id, assistant_id=None, checkpoint_id=None):
+        accessor, config = await source_builder(request, thread_id=thread_id, assistant_id=assistant_id, checkpoint_id=checkpoint_id)
+        return accessor, config, None
+
     real_mutation_builder = gateway_services.build_checkpoint_state_mutation_accessor
-    monkeypatch.setattr(threads, "abuild_checkpoint_state_accessor", AsyncMock(side_effect=source_builder))
+    monkeypatch.setattr(threads, "abuild_checkpoint_state_accessor_with_schema", AsyncMock(side_effect=source_builder_with_schema))
     monkeypatch.setattr(
         threads,
         "build_checkpoint_state_mutation_accessor",
@@ -4243,6 +4260,7 @@ def _wire_extension_agent(monkeypatch, app, checkpointer, mode):
     monkeypatch.setattr(gateway_services, "get_run_context", lambda _request: ctx)
     monkeypatch.setattr(gateway_services, "resolve_agent_factory", selective_factory)
     monkeypatch.setattr(threads, "abuild_checkpoint_state_accessor", gateway_services.abuild_checkpoint_state_accessor)
+    monkeypatch.setattr(threads, "abuild_checkpoint_state_accessor_with_schema", gateway_services.abuild_checkpoint_state_accessor_with_schema)
     monkeypatch.setattr(threads, "build_checkpoint_state_mutation_accessor", gateway_services.build_checkpoint_state_mutation_accessor)
     monkeypatch.setattr(threads, "build_thread_checkpoint_state_accessor", gateway_services.build_thread_checkpoint_state_accessor)
     monkeypatch.setattr(threads, "build_thread_checkpoint_state_mutation_accessor", gateway_services.build_thread_checkpoint_state_mutation_accessor)
@@ -4297,6 +4315,53 @@ def test_state_endpoints_preserve_extension_reducer_channels(monkeypatch, mode) 
     app, _store, checkpointer = _build_thread_app()
     app.include_router(thread_runs.router)
     custom_factory = _wire_extension_agent(monkeypatch, app, checkpointer, mode)
+
+    # Wrap the real LangGraphThreadStateStore so readers expose only ThreadStateStore
+    # protocol methods (no .graph attribute); schema preservation must rely on the
+    # assembly-time schema rather than peeking at adapter internals.
+    from deerflow.runtime import ThreadStateStore
+
+    class _ProtocolOnlyThreadStateStore:
+        __slots__ = ("_inner",)
+
+        def __init__(self, inner: ThreadStateStore) -> None:
+            self._inner = inner
+
+        async def aget(self, config):
+            return await self._inner.aget(config)
+
+        async def aget_with_pending_writes(self, config):
+            return await self._inner.aget_with_pending_writes(config)
+
+        async def ahistory(self, config, *, limit=None):
+            return await self._inner.ahistory(config, limit=limit)
+
+        async def aexists(self, config):
+            return await self._inner.aexists(config)
+
+        async def aget_checkpoint(self, config):
+            return await self._inner.aget_checkpoint(config)
+
+        def acheckpoint_history(self, config, *, start_config=None, limit=20):
+            return self._inner.acheckpoint_history(config, start_config=start_config, limit=limit)
+
+        async def apending_writes(self, config):
+            return await self._inner.apending_writes(config)
+
+        async def aread_goal(self, thread_id):
+            return await self._inner.aread_goal(thread_id)
+
+    wrapped_readers: list[_ProtocolOnlyThreadStateStore] = []
+    real_store_cls = gateway_services.LangGraphThreadStateStore
+
+    def _build_protocol_only_store(*args, **kwargs):
+        wrapped = _ProtocolOnlyThreadStateStore(real_store_cls(*args, **kwargs))
+        assert isinstance(wrapped, ThreadStateStore)
+        assert not hasattr(wrapped, "graph")
+        wrapped_readers.append(wrapped)
+        return wrapped
+
+    monkeypatch.setattr(gateway_services, "LangGraphThreadStateStore", _build_protocol_only_store)
 
     async def list_messages(_thread_id: str, *, limit: int, **_kwargs) -> list[dict]:
         assert limit == thread_runs.REGENERATE_HISTORY_SCAN_LIMIT
@@ -4369,6 +4434,7 @@ def test_state_endpoints_preserve_extension_reducer_channels(monkeypatch, mode) 
         )
         assert prepare_response.status_code == 200, prepare_response.text
 
+    assert len(wrapped_readers) >= 4
     # The branch write must copy every reducer channel with replace semantics.
     branch_update = recorded_updates[-1]
     assert isinstance(branch_update["ext_list"], Overwrite)

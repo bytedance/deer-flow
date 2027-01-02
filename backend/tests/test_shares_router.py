@@ -186,7 +186,12 @@ async def test_anonymous_snapshot_and_files_are_immutable_and_scoped(share_app):
 async def test_branch_shares_only_artifacts_in_its_workspace(share_app, monkeypatch):
     ctx = share_app
     monkeypatch.setattr(threads, "get_paths", lambda: ctx.paths)
-    monkeypatch.setattr(threads, "abuild_checkpoint_state_accessor", share_snapshot.build_thread_checkpoint_state_accessor)
+
+    async def branch_source_accessor(req, *, thread_id, **kwargs):
+        acc, cfg = await share_snapshot.build_thread_checkpoint_state_accessor(req, thread_id=thread_id, **kwargs)
+        return acc, cfg, None
+
+    monkeypatch.setattr(threads, "abuild_checkpoint_state_accessor_with_schema", branch_source_accessor)
     # The report predates both turns, so it is also in the replay base.
     source = ctx.config
     for turn in ("recap", "latest"):
