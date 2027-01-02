@@ -71,9 +71,21 @@ def test_tap_points_and_incomplete_or_inconsistent_counts_remain_unverified(outp
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_failing_summary_wins_over_successful_sibling(reverse):
-    summaries = [_summary(), _summary(failed=1)]
-    verdict = _verdict("\n".join(reversed(summaries) if reverse else summaries))
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        _summary(failed=1),
+        "FAIL\texample/pkg\t0.002s",
+        "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        "Ran 1 test in 0.002s\n\nFAILED (failures=1)",
+    ],
+    ids=["node", "go", "cargo", "unittest"],
+)
+def test_failing_summary_wins_over_successful_sibling(reverse, newline, failure):
+    summaries = [_summary(), failure]
+    output = "\n".join(reversed(summaries) if reverse else summaries) + "\n"
+    verdict = _verdict(output.replace("\n", newline))
     assert (verdict["leaves"][0]["checked"], verdict["all_hold"]) == (True, False)
 
 
@@ -399,9 +411,10 @@ def test_node_sibling_pytest_duration_does_not_admit_arbitrary_suffixes(suffix):
 
 
 @pytest.mark.parametrize("node_passed", [0, 1])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
 @pytest.mark.parametrize("cases", ["--- SKIP: TestA (0.00s)", "--- PASS: TestA (0.00s)", "--- SKIP: TestA (0.00s)\n--- PASS: TestB (0.00s)"])
-def test_node_sibling_go_preserves_case_evidence(node_passed, cases):
+def test_node_sibling_go_preserves_case_evidence(node_passed, newline, cases):
     output = _summary(passed=node_passed, skipped=1) + "\n=== RUN   TestA\n" + cases + "\nok  \texample/pkg\t0.002s"
-    verdict = _verdict(output)
+    verdict = _verdict(output.replace("\n", newline))
     holds = node_passed > 0 or "--- PASS:" in cases
     assert (verdict["leaves"][0]["checked"], verdict["all_hold"]) == (holds, holds)
