@@ -6,7 +6,6 @@ on demand via the ``list_uploaded_files`` tool.
 
 import logging
 import math
-from collections import Counter
 from pathlib import Path
 from typing import NotRequired, override
 
@@ -19,7 +18,7 @@ from langgraph.runtime import Runtime
 from deerflow.agents.middlewares.input_sanitization_middleware import neutralize_untrusted_tags
 from deerflow.config.paths import Paths, get_paths
 from deerflow.runtime.user_context import resolve_runtime_user_id
-from deerflow.uploads.manager import is_upload_staging_file
+from deerflow.uploads.manager import format_omitted_file_types, is_upload_staging_file
 from deerflow.utils.file_outline import extract_outline_for_file
 from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, get_original_user_content_text
 
@@ -35,9 +34,7 @@ def _extension_label(file: dict) -> str:
 
 
 def _format_omitted_file_types(files: list[dict]) -> str:
-    counts = Counter(_extension_label(file) for file in files)
-    parts = [f"{count} {extension}" for extension, count in sorted(counts.items())]
-    return neutralize_untrusted_tags(", ".join(parts))
+    return neutralize_untrusted_tags(format_omitted_file_types(_extension_label(file) for file in files))
 
 
 class UploadsMiddlewareState(AgentState):
