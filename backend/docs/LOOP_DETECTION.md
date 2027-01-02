@@ -130,6 +130,20 @@ The jitter layer covers three stagnation modes on `_JITTER_TRACKED_TOOLS`:
    single letters and digits also count, so `F 股价` and `T 股价` remain distinct.
    ASCII-only tokenization is unchanged.
 
+   For successful `web_search` calls without Han, Kana or Hangul, similar
+   queries can still name distinct targets. Each search must have a
+   double-quoted phrase absent from the other query. For example,
+   `"bump langgraph from 1.2.9 to 1.2.13"` and `"bump langgraph from 1.2.9 to 1.2.14"`
+   get separate attempts even if earlier searches returned `[]`. If a query
+   returns to a previous target, results seen for that target count across
+   similar searches again. This prevents rotating the same few phrases from
+   resetting the limit. Moving the quotes, changing case or whitespace, or
+   adding common qualifiers such as `tips` and `docs` can still count as retries.
+   If an earlier search had no quotes or quoted only a qualifier, a later
+   quoted search can reuse its result for loop detection when the full
+   normalized queries match.
+   Unbalanced or escaped quotes fall back to the usual similarity check.
+
    Successful searches containing Han, Kana or Hangul also have to agree on
    one ordered target, including filters such as `time_range`. A final comparison
    cannot combine earlier searches just because it overlaps with each of them.

@@ -494,6 +494,41 @@ def _grep_glob_key(pattern: str) -> str:
     return "grep:" + "/".join(normalized)
 
 
+@dataclass(frozen=True, slots=True)
+class _QuotedSearch:
+    """Normalized words for comparing exact phrases across similar searches."""
+
+    text: str
+    phrases: frozenset[str]
+
+    def matches(self, other: _QuotedSearch) -> bool:
+        # An earlier search may have quoted only a qualifier such as "docs".
+        # With no phrase left, only the full normalized query can establish a retry.
+        if not self.phrases or not other.phrases:
+            return self.text == other.text
+        # Moving quotes shouldn't create a new target. Match whole words so
+        # "1.2.1" doesn't match "1.2.14".
+        return all(f" {p} " in other.text for p in self.phrases) or all(f" {p} " in self.text for p in other.phrases)
+
+
+def _quoted_search(call: dict) -> _QuotedSearch | None:
+    args, _ = _normalize_tool_call_args(call.get("args", {}))
+    query = str(args.get("query") or "")
+    if '\\"' in query or _CJK_SEARCH_RE.search(query):
+        return None
+    parts = query.casefold().split('"')
+    if len(parts) % 2 == 0:  # Unbalanced quotes are not reliable evidence of a new target.
+        return None
+
+    def words(text: str) -> str:
+        terms = (match.group().strip("./:-") for match in _TOKEN_RE.finditer(text))
+        return " ".join(term for term in terms if term and term not in _EN_SEARCH_QUALIFIERS)
+
+    normalized = [words(part) for part in parts]
+    phrases = frozenset(filter(None, normalized[1::2]))
+    return _QuotedSearch(" " + " ".join(filter(None, normalized)) + " ", phrases)
+
+
 def _search_jitter_key(call: dict, tokens: frozenset[str], history: Sequence[_CallObservation]) -> str | None:
     """Compare retries within the same search filters, preserving CJK query grouping."""
     args, _ = _normalize_tool_call_args(call.get("args", {}))
@@ -571,6 +606,7 @@ class _CallObservation:
     tool_error_signatures: tuple[tuple[str, str], ...] = ()
     settled: bool = False
     search_key: str | None = None
+    quoted_search: _QuotedSearch | None = None
 
     def matches_jitter(self, current: _CallObservation, threshold: float) -> bool:
         if not self.settled or self.jitter_feature is None or current.jitter_feature is None:
@@ -1269,6 +1305,16 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         if all(entry.call_hash == current.call_hash for entry in similar_settled):
             return None, None
 
+        if current.quoted_search is not None and current.quoted_search.phrases:
+            # Give a new phrase its first attempt. Once it returns an outcome,
+            # count that outcome across similar searches as before. Otherwise
+            # rotating five phrases can outlive the 20-call window indefinitely.
+            seen_results = set()
+            for entry in similar_settled:
+                if not entry.is_error and entry.quoted_search is not None and current.quoted_search.matches(entry.quoted_search):
+                    seen_results.add(entry.raw_result_hash)
+            similar_settled = [entry for entry in similar_settled if entry.is_error or entry.quoted_search is None or not entry.quoted_search.phrases or entry.raw_result_hash in seen_results]
+
         # Cluster stagnant outcomes: either same error signature or identical unchanged non-error result.
         # For non-search tools (bash, grep, glob, web_fetch), require a matching normalized target
         # before treating successful identical output (e.g. "done") as stagnation so batch processing
@@ -1504,6 +1550,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                 history[-1] = replace(
                     previous,
                     search_key=history[-1].search_key,
+                    quoted_search=history[-1].quoted_search,
                     edit_versions=history[-1].edit_versions,
                     new_success_tools=frozenset(item[0] for item in previous.successes - seen),
                 )
@@ -1537,6 +1584,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                 jitter_feature=feature,
                 target_signature=_extract_target_signature(tool_calls),
                 search_key=_search_jitter_key(tool_calls[0], feature[1], history) if feature and feature[0] in {"web_search", "grep"} else None,
+                quoted_search=_quoted_search(tool_calls[0]) if feature and feature[0] == "web_search" else None,
             )
             history.append(observation)
             if len(history) > self.window_size:
