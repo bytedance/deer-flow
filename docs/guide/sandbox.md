@@ -605,6 +605,12 @@ Each task gets its own execution environment with a full filesystem view — ski
 
 The read-before-write gate ties each read mark to that `read_file` call's result, including custom tools returning multi-message `Command` updates. An unrelated result cannot authorize a write after a failed read or hide a successful read.
 
+Read marks identify the source version returned by `read_file`, including ranged and truncated views. An external change requires a new read before writing. Custom tools without snapshot evidence must return the exact complete file to authorize writes. Source line labels affect only the displayed view, never the original-source hash.
+
+The `read_file` tool derives the displayed range and version hash from one complete read and records that snapshot at the tool boundary. If the complete read exceeds a provider size limit (`EFBIG`) or cannot be decoded, a range request can still return the provider's bounded view without granting a read mark. Providers whose size limit also applies to ranged reads, such as AIO, raise `SandboxSharedReadLimitError` with `EFBIG` to skip the redundant retry.
+
+Providers return file text and honor the line bounds in `Sandbox.read_file`. Providers that report failures as text set `marks_read_failures = True` and wrap failures in `ReadFailureText` so logs beginning with `Error:` remain file content. See `test_read_snapshot_capture.py` and `test_read_mark_snapshot.py` for the contract.
+
 `write_file` and `str_replace` reject a standalone elision placeholder as new content. The built-in `str_replace` rejects a placeholder in `new_str` before reading the target file. When read-before-write is enabled, the gate records the refusal as a blocked write so it can elide oversized arguments from later model requests. To remove a placeholder already saved in a file, read the file and use the stored text as `str_replace`'s `old_str`.
 
 For a single `str_replace` edit, use `read_file` on the current version first when read-before-write is enabled. After validating the arguments and path, the built-in tool takes the file lock, reads the file once, checks the read mark, and computes the replacement. If the read mark is missing or stale, read the current version before retrying, even if the old text still matches. The lock serializes writes that share the same sandbox and resolved path in one process. Shell commands, external writers and other processes can still change the file concurrently.

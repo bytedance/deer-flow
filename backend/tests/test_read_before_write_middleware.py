@@ -87,8 +87,9 @@ async def test_serial_and_batch_tool_counts_and_file_bytes(batch_file, size, mis
     expected = source.replace(b"'before'", b"'after'", committed)
     assert len(calls) == (2 if batch else 2 * size)
     if batch:
-        # One read result, one mark read, and one locked snapshot for the edit.
-        assert reads.call_count == 3
+        # read_file returns content and its mark together. The edit takes one locked read.
+        assert reads.call_count == 2
+        assert calls[0].additional_kwargs["deerflow_read_mark"] == {"path": TEST_PATH, "hash": _sha(source.decode())}
     assert writes.call_count == (int(not missing_last) if batch else committed)
     assert target.read_bytes() == expected
     if missing_last:
@@ -427,7 +428,7 @@ class TestReadMarkStamping:
         mark = result.additional_kwargs["deerflow_read_mark"]
         assert mark == {"path": "/mnt/user-data/outputs/report.md", "hash": _sha("v1")}
 
-    def test_ranged_read_stamps_full_file_hash(self):
+    def test_custom_ranged_read_without_source_snapshot_does_not_stamp_full_hash(self):
         mw = _middleware({"/mnt/user-data/outputs/report.md": "line1\nline2\nline3"})
         request = _make_request(
             "read_file",
@@ -435,7 +436,7 @@ class TestReadMarkStamping:
         )
         handler = MagicMock(return_value=ToolMessage(content="line3", tool_call_id="call-1", name="read_file"))
         result = mw.wrap_tool_call(request, handler)
-        assert result.additional_kwargs["deerflow_read_mark"]["hash"] == _sha("line1\nline2\nline3")
+        assert "deerflow_read_mark" not in result.additional_kwargs
 
     def test_error_tool_message_gets_no_mark(self):
         mw = _middleware({"/mnt/user-data/outputs/report.md": "v1"})
