@@ -62,13 +62,17 @@ VAR_REFERENCE_RE = re.compile(r"^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$")
 ENV_SECRET_RE = re.compile(r"(?im)^([A-Z0-9_]*(?:API[_-]?KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTHORIZATION|COOKIE|CREDENTIAL)[A-Z0-9_]*\s*=\s*)(.+)$")
 YAML_SECRET_RE = re.compile(r"(?im)^(\s*[\w.-]*(?:api[_-]?key|token|secret|password|passwd|authorization|cookie|credential|private[_-]?key)[\w.-]*\s*:\s*)(.+)$")
 BEARER_RE = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]+")
-OPENAI_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
+# Explicit ASCII boundaries so CJK letters do not break matching and a trailing
+# hyphen in the 8+-char token alphabet still terminates before CJK/non-token text.
+OPENAI_KEY_RE = re.compile(r"(?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])")
 URL_USERINFO_RE = re.compile(r"([a-zA-Z][\w+.-]*://)([^/?#\s@]+)@")
 URL_QUERY_SECRET_RE = re.compile(r"(?i)([?&][\w.-]*(?:api[_-]?key|token|secret|password|passwd|authorization|access[_-]?token|credential)[\w.-]*=)([^&\s#]+)")
 CLI_INLINE_SECRET_RE = re.compile(r"(?i)(--?[\w.-]*(?:api[_-]?key|token|secret|password|passwd|authorization|cookie|credential)[\w.-]*=)(\S+)")
 SECRET_FLAG_RE = re.compile(r"(?i)^--?[\w.-]*(?:api[_-]?key|token|secret|password|passwd|authorization|cookie|credential)[\w.-]*$")
 HEADER_KEY_RE = re.compile(r"(?i)header")
-POSIX_HOME_RE = re.compile(r"(?<![\w.-])(/Users|/home)/([^/\s:]+)")
+# ASCII lookbehind so CJK text before `/Users/...` or `/home/...` does not suppress
+# redaction while keeping Unicode `\s` (e.g. U+3000) as a username delimiter.
+POSIX_HOME_RE = re.compile(r"(?<![A-Za-z0-9_.-])(/Users|/home)/([^/\s:]+)")
 WINDOWS_HOME_RE = re.compile(r"(?i)([A-Z]:\\Users\\)([^\\\s:]+)")
 # Must stay byte-identical to deerflow.utils.thread_id.THREAD_ID_PATTERN
 # (canonical thread ID contract); pinned by a parity test in backend/tests.
@@ -99,15 +103,18 @@ def _redact_yaml_secret_match(match: re.Match[str]) -> str:
 
 def redact_text(text: str) -> str:
     """Redact common secret patterns from free-form text."""
-    text = POSIX_HOME_RE.sub(r"\1/<user>", text)
-    text = WINDOWS_HOME_RE.sub(r"\1<user>", text)
+    # Mask credentials before home paths so a home-path match cannot consume
+    # adjacent punctuation and the next credential marker (e.g. `Bearer ` or a
+    # URL scheme before `://`).
     text = URL_USERINFO_RE.sub(r"\1<redacted>@", text)
     text = URL_QUERY_SECRET_RE.sub(r"\1<redacted>", text)
     text = CLI_INLINE_SECRET_RE.sub(r"\1<redacted>", text)
     text = ENV_SECRET_RE.sub(r"\1<redacted>", text)
     text = YAML_SECRET_RE.sub(_redact_yaml_secret_match, text)
     text = BEARER_RE.sub(r"\1<redacted>", text)
-    return OPENAI_KEY_RE.sub("sk-<redacted>", text)
+    text = OPENAI_KEY_RE.sub("sk-<redacted>", text)
+    text = POSIX_HOME_RE.sub(r"\1/<user>", text)
+    return WINDOWS_HOME_RE.sub(r"\1<user>", text)
 
 
 def _redact_secret_flag_list(items: list[Any]) -> list[Any]:

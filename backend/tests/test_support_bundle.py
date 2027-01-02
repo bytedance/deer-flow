@@ -340,6 +340,102 @@ def test_redact_text_masks_home_directory_paths():
     assert r"C:\Users\<user>\deer-flow\config.yaml" in redacted
 
 
+def test_redact_text_masks_cjk_adjacent_api_keys_and_home_paths():
+    text = "\n".join(
+        [
+            "密钥是sk-live-secret请保密",
+            "sk-live-secret已失效",
+            "sk-1234567-已失效",
+            "キーはsk-live-secretです",
+            "task-example-123456",
+            "配置位于/Users/alice/deer-flow/config.yaml",
+            "配置位于/Users/alice，Bearer samplevalue",
+            "配置位于/Users/alice，http://proxyuser:proxypass@proxy.example.com:8080",
+            "路径/home/bob\u3000说明",
+            "パス/Users/carol/work",
+            "backup/home/dave/data",
+            "v1.0/Users/erin/data",
+        ]
+    )
+
+    redacted = support_bundle.redact_text(text)
+
+    assert "sk-live-secret" not in redacted
+    assert "sk-1234567-" not in redacted
+    assert "samplevalue" not in redacted
+    assert "proxyuser" not in redacted
+    assert "proxypass" not in redacted
+    assert "密钥是sk-<redacted>请保密" in redacted
+    assert redacted.splitlines().count("sk-<redacted>已失效") == 2
+    assert "キーはsk-<redacted>です" in redacted
+    assert "task-example-123456" in redacted
+    assert "alice" not in redacted
+    assert "bob" not in redacted
+    assert "carol" not in redacted
+    assert "配置位于/Users/<user>/deer-flow/config.yaml" in redacted
+    assert "配置位于/Users/<user> <redacted>" in redacted
+    assert "配置位于/Users/<user>://<redacted>@proxy.example.com:8080" in redacted
+    assert "路径/home/<user>\u3000说明" in redacted
+    assert "パス/Users/<user>/work" in redacted
+    assert "backup/home/dave/data" in redacted
+    assert "v1.0/Users/erin/data" in redacted
+
+
+def test_support_bundle_redacts_cjk_adjacent_secret_and_home_path_in_bundle(tmp_path):
+    project_root = tmp_path / "project"
+    outputs = project_root / ".deer-flow" / "threads" / "thread-cjk" / "user-data" / "outputs"
+    outputs.mkdir(parents=True)
+    (outputs / "报告sk-live-secret.txt").write_text("content", encoding="utf-8")
+    (project_root / "extensions_config.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "demo": {
+                        "command": "npx",
+                        "args": [
+                            "配置位于/Users/alice/deer-flow",
+                            "密钥sk-live-secret请保密",
+                            "sk-1234567-已失效",
+                            "配置位于/Users/alice，Bearer samplevalue",
+                            "配置位于/Users/alice，http://proxyuser:proxypass@proxy.example.com:8080",
+                        ],
+                    }
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    output_path = tmp_path / "support-cjk.zip"
+    support_bundle.create_support_bundle(
+        project_root=project_root,
+        out_path=output_path,
+        thread_id="thread-cjk",
+        include_doctor=False,
+    )
+
+    all_text = "\n".join(_zip_text(output_path, name) for name in zipfile.ZipFile(output_path).namelist())
+    assert "sk-live-secret" not in all_text
+    assert "sk-1234567-" not in all_text
+    assert "alice" not in all_text
+    assert "samplevalue" not in all_text
+    assert "proxyuser" not in all_text
+    assert "proxypass" not in all_text
+
+    thread_summary = json.loads(_zip_text(output_path, "thread-summary.json"))
+    assert [item["path"] for item in thread_summary["outputs"]] == ["报告sk-<redacted>.txt"]
+
+    extensions_summary = json.loads(_zip_text(output_path, "extensions-summary.json"))
+    assert extensions_summary["mcpServers"]["demo"]["args"] == [
+        "配置位于/Users/<user>/deer-flow",
+        "密钥sk-<redacted>请保密",
+        "sk-<redacted>已失效",
+        "配置位于/Users/<user> <redacted>",
+        "配置位于/Users/<user>://<redacted>@proxy.example.com:8080",
+    ]
+
+
 def test_redact_data_masks_non_keyword_env_secrets_but_keeps_var_references():
     data = {
         "mcpServers": {
