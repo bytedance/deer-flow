@@ -31,7 +31,10 @@ import type {
   SubagentBatchItem,
   SubagentBatchItemDetail,
 } from "@/core/subagent-batches";
-import { subagentBatchItemsKey } from "@/core/subagent-batches/hooks";
+import {
+  subagentBatchItemsKey,
+  subagentBatchesKey,
+} from "@/core/subagent-batches/hooks";
 
 const translations = { "en-US": enUS, "zh-CN": zhCN };
 const BATCH_URL = "/api/threads/thread-1/subagent-batches";
@@ -138,7 +141,7 @@ afterEach(() => {
   mocks.fetch.mockReset();
 });
 
-async function openReview(locale: keyof typeof translations = "en-US") {
+async function openItems(locale: keyof typeof translations = "en-US") {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: Infinity } },
   });
@@ -155,6 +158,10 @@ async function openReview(locale: keyof typeof translations = "en-US") {
   const t = translations[locale].subagentBatches;
   fireEvent.click(await screen.findByRole("button", { name: t.label }));
   fireEvent.click(await screen.findByRole("button", { name: t.viewItems }));
+  return t;
+}
+async function openReview(locale: keyof typeof translations = "en-US") {
+  const t = await openItems(locale);
   expect(detailRequests()).toBe(0);
   fireEvent.click(await screen.findByRole("button", { name: t.viewResult }));
   await waitFor(() => expect(detailRequests()).toBe(1));
@@ -254,6 +261,167 @@ describe("stored batch result review", () => {
     expect(within(dialog).queryByText("Error details")).toBeNull();
     expect(within(dialog).queryByText("Attempt ID")).toBeNull();
   });
+
+  function mockItemPages(
+    total: number,
+    delay?: (offset: number) => Promise<void> | undefined,
+  ) {
+    const rows = Array.from(
+      { length: total },
+      (_, position): SubagentBatchItem => ({
+        ...item,
+        id: `item-${position + 1}`,
+        item_key: `record-${position + 1}`,
+        position,
+        status: "succeeded",
+      }),
+    );
+    const offsets: number[] = [];
+    mocks.fetch.mockImplementation(async (input: string) => {
+      const { pathname, searchParams } = new URL(input, "http://test");
+      if (pathname === BATCH_URL) return Response.json([currentBatch]);
+      if (pathname !== `${BATCH_URL}/batch-1/items`)
+        throw new Error(`Unexpected HTTP request: ${input}`);
+      const offset = Number(searchParams.get("offset"));
+      const limit = Number(searchParams.get("limit"));
+      offsets.push(offset);
+      // Snapshot the page before delaying its response.
+      const response = Response.json(rows.slice(offset, offset + limit));
+      await delay?.(offset);
+      return response;
+    });
+    return { rows, offsets };
+  }
+
+  function refreshSummary() {
+    return act(() =>
+      clients[0]!.refetchQueries({
+        queryKey: subagentBatchesKey("thread-1"),
+        exact: true,
+      }),
+    );
+  }
+
+  it.each([
+    ["before", 101],
+    ["after", 201],
+  ] as const)(
+    "refreshes loaded items once when the batch finishes %s page two arrives",
+    async (timing, total) => {
+      mocks.workerRunning = true;
+      currentBatch = {
+        ...batch,
+        total_items: total,
+        max_live_items: 2,
+        max_running_items: 2,
+        counts: { ...batch.counts, succeeded: total - 2, running: 2 },
+      };
+      let release!: () => void;
+      const delayedResponse = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const { rows, offsets } = mockItemPages(total, (offset) => {
+        const hold =
+          timing === "before"
+            ? offset === 100
+            : currentBatch.status === "completed";
+        return hold ? delayedResponse : undefined;
+      });
+      rows[99]!.status = "running";
+      rows[100]!.status = "running";
+
+      const t = await openItems();
+      const more = await screen.findByText(enUS.common.loadMore, {
+        selector: "button",
+      });
+      fireEvent.click(more);
+      await waitFor(() => expect(offsets).toEqual([0, 100]));
+      if (timing === "after") {
+        await screen.findByTitle("record-101");
+        expect(screen.getAllByText("running")).toHaveLength(2);
+      }
+
+      rows[99] = { ...rows[99]!, status: "failed", error: "Record 100 failed" };
+      rows[100]!.status = "succeeded";
+      currentBatch = {
+        ...currentBatch,
+        status: "completed",
+        completed_at: "2026-10-17T00:01:00Z",
+        counts: {
+          ...batch.counts,
+          running: 0,
+          succeeded: total - 1,
+          failed: 1,
+        },
+      };
+      await refreshSummary();
+      await screen.findByText(t.progress(total, total));
+      if (timing === "before") {
+        expect(offsets).toEqual([0, 100]);
+      } else {
+        // A request for page three would cancel the refresh of pages one and two.
+        await waitFor(() => {
+          expect(offsets).toEqual([0, 100, 0]);
+          expect(more).toHaveProperty("disabled", true);
+        });
+      }
+      release();
+
+      await screen.findByText("Record 100 failed");
+      expect(screen.getByText("failed")).toBeDefined();
+      expect(screen.getAllByText("succeeded")).toHaveLength(
+        Math.min(total, 200) - 1,
+      );
+      expect(screen.queryByText("running")).toBeNull();
+      expect(
+        screen.getByText(t.retryItem, { selector: "button" }),
+      ).toHaveProperty("disabled", false);
+      expect(offsets).toEqual([0, 100, 0, 100]);
+      if (timing === "after") expect(more).toHaveProperty("disabled", false);
+    },
+    10000,
+  );
+
+  it("waits for a new completion when a retry reaches the rows before the summary", async () => {
+    mocks.workerRunning = true;
+    currentBatch = {
+      ...batch,
+      status: "completed",
+      completed_at: "2026-10-17T00:01:00Z",
+      total_items: 101,
+      counts: { ...batch.counts, running: 0, succeeded: 100, failed: 1 },
+    };
+    const { rows, offsets } = mockItemPages(101);
+    rows[100]!.status = "failed";
+    const t = await openItems();
+    fireEvent.click(
+      await screen.findByText(enUS.common.loadMore, { selector: "button" }),
+    );
+    await screen.findByText(t.retryItem, { selector: "button" });
+    expect(offsets).toEqual([0, 100]);
+
+    rows[100] = { ...rows[100]!, status: "running", attempt: 2 };
+    await act(() =>
+      clients[0]!.refetchQueries({
+        queryKey: subagentBatchItemsKey("thread-1", "batch-1"),
+        exact: true,
+      }),
+    );
+    await screen.findByText("running");
+    expect(offsets).toEqual([0, 100, 0, 100]);
+
+    // A fast retry can finish between two summary polls.
+    rows[100].status = "succeeded";
+    rows[100].result_preview = "Retried record";
+    currentBatch = {
+      ...currentBatch,
+      completed_at: "2026-10-17T00:02:00Z",
+      counts: { ...batch.counts, running: 0, succeeded: 101 },
+    };
+    await refreshSummary();
+    await screen.findByText("Retried record");
+    expect(offsets).toEqual([0, 100, 0, 100, 0, 100]);
+  }, 10000);
 
   it("refreshes an open terminal detail after an external retry and completion", async () => {
     compactItem = { ...item, status: "failed", error: "Previous failure" };

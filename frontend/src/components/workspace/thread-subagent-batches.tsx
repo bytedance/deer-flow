@@ -292,9 +292,15 @@ function BatchItems({
   workerRunning: boolean;
 }) {
   const { t } = useI18n();
+  const finished = ["completed", "failed", "cancelled"].includes(batch.status);
   const query = useSubagentBatchItems(threadId, batch.id, {
     polling: workerRunning,
+    // A retry can finish between two summary polls.
+    completionKey: finished ? (batch.completed_at ?? batch.status) : undefined,
   });
+  // Fetching another page would cancel the final refresh of the loaded pages.
+  const refreshingPages =
+    finished && (query.data?.pages.length ?? 0) > 1 && query.isRefetching;
   const retry = useRetrySubagentBatchItem(threadId, batch.id);
   if (query.isLoading) {
     return (
@@ -330,7 +336,7 @@ function BatchItems({
           size="sm"
           variant="outline"
           className="w-full"
-          disabled={query.isFetchingNextPage}
+          disabled={query.isFetchingNextPage || refreshingPages}
           onClick={() => void query.fetchNextPage()}
         >
           {query.isFetchingNextPage && (

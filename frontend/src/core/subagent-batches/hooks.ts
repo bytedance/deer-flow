@@ -31,6 +31,7 @@ export const subagentBatchItemDetailKey = (
   position: number,
 ) => [...subagentBatchItemsKey(threadId, batchId), position, "detail"] as const;
 const SUBAGENT_BATCH_ITEMS_PAGE_SIZE = 100;
+const TERMINAL_ITEM_STATUSES = ["succeeded", "failed", "cancelled"];
 
 export function useSubagentBatches(
   threadId: string,
@@ -105,9 +106,13 @@ export function useSubagentBatches(
 export function useSubagentBatchItems(
   threadId: string,
   batchId: string,
-  options: { enabled?: boolean; polling?: boolean } = {},
+  options: {
+    enabled?: boolean;
+    polling?: boolean;
+    completionKey?: string;
+  } = {},
 ) {
-  return useInfiniteQuery({
+  const query = useInfiniteQuery({
     queryKey: subagentBatchItemsKey(threadId, batchId),
     queryFn: ({ pageParam }) =>
       fetchSubagentBatchItems(threadId, batchId, {
@@ -120,15 +125,40 @@ export function useSubagentBatchItems(
         ? allPages.reduce((total, page) => total + page.length, 0)
         : undefined,
     enabled: options.enabled !== false && Boolean(threadId) && Boolean(batchId),
-    // React Query refetches every loaded infinite page. Keep live polling for
-    // the bounded first page, then stop automatic fan-out after the user loads
-    // more; window-focus/manual invalidation still refreshes the loaded pages.
+    // React Query refetches every loaded page, so only poll the first page.
     refetchInterval: (query) => {
       if (options.polling === false) return false;
       return (query.state.data?.pages.length ?? 0) <= 1 ? 3000 : false;
     },
     refetchIntervalInBackground: false,
   });
+
+  const { data, refetch } = query;
+  // Wait for Load more to settle before checking the newly loaded rows.
+  const canRefresh =
+    query.isEnabled &&
+    options.polling !== false &&
+    data &&
+    data.pages.length > 1 &&
+    query.fetchStatus === "idle";
+  const { completionKey } = options;
+  const checkedFinish = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!completionKey) {
+      checkedFinish.current = undefined;
+      return;
+    }
+    if (!canRefresh || checkedFinish.current === completionKey) return;
+
+    // A retry can update rows before the summary. Check each finish once,
+    // even if the rows are already final or the refresh fails.
+    checkedFinish.current = completionKey;
+    const unfinished = data.pages.some((page) =>
+      page.some((item) => !TERMINAL_ITEM_STATUSES.includes(item.status)),
+    );
+    if (unfinished) void refetch({ cancelRefetch: false });
+  }, [canRefresh, completionKey, data, refetch]);
+  return query;
 }
 
 export function useSubagentBatchItemDetail(
@@ -162,9 +192,7 @@ export function useSubagentBatchItemDetail(
     refetchInterval: (query) => {
       if (options.polling === false) return false;
       const status = query.state.data?.status;
-      return status && ["succeeded", "failed", "cancelled"].includes(status)
-        ? false
-        : 2000;
+      return status && TERMINAL_ITEM_STATUSES.includes(status) ? false : 2000;
     },
     refetchIntervalInBackground: false,
   });
