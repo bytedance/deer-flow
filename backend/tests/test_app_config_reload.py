@@ -1025,6 +1025,59 @@ def test_an_unquoted_off_mode_loads_and_rolls_back(tmp_path, monkeypatch):
         _reset_config_singletons()
 
 
+# Two more "off" modes an operator can set in config.yaml: run-event producer
+# fencing, and an MCP server's routing hints under the `extensions:` section.
+_FENCING_AND_ROUTING_CONFIG = """\
+sandbox:
+  use: deerflow.sandbox.local:LocalSandboxProvider
+models:
+  - name: first-model
+    use: langchain_openai:ChatOpenAI
+    model: gpt-test
+run_events:
+  backend: db
+  producer_cutover_id: deployment-test
+  producer_fencing: {fencing}
+extensions:
+  mcpServers:
+    docs:
+      command: npx
+      routing:
+        mode: {routing}
+      tools:
+        search:
+          routing:
+            mode: {routing}
+"""
+
+
+def test_unquoted_off_loads_for_fencing_and_mcp_routing(tmp_path, monkeypatch):
+    """Parsing only: ``run_events`` is read at startup, where an activated fence still refuses ``off``."""
+    config_path = tmp_path / "config.yaml"
+    extensions_path = tmp_path / "extensions_config.json"
+    _write_extensions_config(extensions_path)
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions_path))
+
+    def write_modes(fencing: str, routing: str) -> None:
+        config_path.write_text(_FENCING_AND_ROUTING_CONFIG.format(fencing=fencing, routing=routing), encoding="utf-8")
+
+    try:
+        write_modes("strict", "prefer")
+        enabled = AppConfig.from_file(str(config_path))
+        assert enabled.run_events.producer_fencing == "strict"
+        assert enabled.extensions.mcp_servers["docs"].routing.mode == "prefer"
+
+        write_modes("off", "off")
+        config = AppConfig.from_file(str(config_path))
+        docs = config.extensions.mcp_servers["docs"]
+
+        assert config.run_events.producer_fencing == "off"
+        assert docs.routing.mode == "off"
+        assert docs.tools["search"].routing.mode == "off"
+    finally:
+        _reset_config_singletons()
+
+
 def test_get_app_config_refreshes_extensions_snapshot_after_peer_extensions_write(tmp_path, monkeypatch):
     extensions_path = _stage_singleton_configs(tmp_path, monkeypatch, middlewares=["pkg.first:FirstMiddleware"])
 

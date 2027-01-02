@@ -21,13 +21,19 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
-from deerflow.config._boolean_guards import reject_boolean
+from deerflow.config._boolean_guards import reject_boolean, yaml_off_as_off_mode
 from deerflow.constants import RUN_EVENTS_BACKEND_PATTERN
 
 
 class RunEventsConfig(BaseModel):
     producer_fencing: Literal["off", "strict"] = "off"
     producer_cutover_id: str | None = Field(default=None, min_length=1, max_length=64)
+
+    @field_validator("producer_fencing", mode="before")
+    @classmethod
+    def _read_yaml_off(cls, value: object) -> object:
+        """Accept the unquoted YAML ``off`` (see :func:`yaml_off_as_off_mode`)."""
+        return yaml_off_as_off_mode(value)
 
     @model_validator(mode="after")
     def _validate_producer_fencing(self):

@@ -185,7 +185,8 @@ stops when none provides it, naming the backend, the extension-provided
 backends and any extension that failed to load. An unresolved extension name
 never falls back to another backend. With a memory-only database, `db`
 uses the in-memory event store and the Gateway warns at startup.
-`producer_fencing: strict` requires `db` with PostgreSQL.
+`producer_fencing: strict` requires `db` with PostgreSQL. An unquoted `off`
+parses as a YAML boolean and is read back as `off`.
 
 For maintainers: the registry only collects factories. `make_run_event_store`
 resolves against the extension snapshot it is passed, never a process-global

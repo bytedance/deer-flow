@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
-from deerflow.config._boolean_guards import reject_boolean
+from deerflow.config._boolean_guards import reject_boolean, yaml_off_as_off_mode
 from deerflow.config.file_signature import ConfigSignature, get_config_signature, read_config_with_signature
 from deerflow.config.runtime_paths import existing_project_file, project_root
 from deerflow.constants import (
@@ -162,6 +162,12 @@ class McpRoutingConfig(BaseModel):
         description="Operator-authored keywords that describe when this MCP tool should be preferred.",
     )
     model_config = ConfigDict(extra="forbid")
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _read_yaml_off(cls, value: object) -> object:
+        """Accept the unquoted YAML ``off`` (see :func:`yaml_off_as_off_mode`)."""
+        return yaml_off_as_off_mode(value)
 
     @field_validator("priority")
     @classmethod

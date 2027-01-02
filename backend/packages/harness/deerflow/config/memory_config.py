@@ -16,6 +16,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from deerflow.config._boolean_guards import yaml_off_as_off_mode
+
 logger = logging.getLogger(__name__)
 
 # Host-shared MemoryConfig fields (read by every backend / call site / factory).
@@ -53,19 +55,6 @@ _LEGACY_DEERMEM_FIELDS = frozenset(
 )
 
 
-def _yaml_off_is_the_off_mode(value: object) -> object:
-    """Read the YAML ``off`` spelling as the mode name it looks like.
-
-    ``yaml.safe_load`` follows YAML 1.1, where an unquoted ``off`` (like ``no`` and
-    ``false``) is a boolean, so the ``mode: off`` that ``config.example.yaml`` ships
-    and that a rollback types arrives here as ``False``. Rejecting it would fail the
-    config *reload* that returns a deployment to off, and a failed reload leaves the
-    previous judge (and its judging requests) running. ``True`` has no mode it could
-    mean, so it is left to the ``Literal``, which rejects it naming the modes.
-    """
-    return "off" if value is False else value
-
-
 class MemoryPrescreenConfig(BaseModel):
     """Host-shared pre-screen slot: a cost gate over the extraction call.
 
@@ -83,8 +72,8 @@ class MemoryPrescreenConfig(BaseModel):
     @field_validator("mode", mode="before")
     @classmethod
     def _read_yaml_off(cls, value: object) -> object:
-        """Accept the unquoted YAML ``off`` (see :func:`_yaml_off_is_the_off_mode`)."""
-        return _yaml_off_is_the_off_mode(value)
+        """Accept the unquoted YAML ``off`` (see :func:`yaml_off_as_off_mode`)."""
+        return yaml_off_as_off_mode(value)
 
 
 class MemorySignalClassificationConfig(BaseModel):
@@ -105,8 +94,8 @@ class MemorySignalClassificationConfig(BaseModel):
     @field_validator("mode", mode="before")
     @classmethod
     def _read_yaml_off(cls, value: object) -> object:
-        """Accept the unquoted YAML ``off`` (see :func:`_yaml_off_is_the_off_mode`)."""
-        return _yaml_off_is_the_off_mode(value)
+        """Accept the unquoted YAML ``off`` (see :func:`yaml_off_as_off_mode`)."""
+        return yaml_off_as_off_mode(value)
 
 
 class MemoryConfig(BaseModel):

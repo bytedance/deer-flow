@@ -391,7 +391,8 @@ agent-level allow/deny policy for hard restrictions. When deferred schemas are e
 }
 ```
 
-- `routing.mode`: `off` disables hints; `prefer` emits hints.
+- `routing.mode`: `off` disables hints; `prefer` emits hints. An unquoted `off`
+  in the `extensions:` section of `config.yaml` is read as `off`, and so is a JSON `false`.
 - `routing.priority`: `0` to `100`; higher-priority hints are rendered first.
   This ordering does not select or authorize tools.
 - routing.keywords: operator-authored capability descriptions for advisory hints. They are not matched against conversation text to select a tool or infer user intent. Empty keywords emit no hint line.
