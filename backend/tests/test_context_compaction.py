@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import Annotated, NotRequired, TypedDict
 from unittest.mock import AsyncMock, MagicMock
@@ -213,6 +214,29 @@ async def test_compact_thread_context_rejects_unavailable_checkpoint_before_summ
     assert middleware.prepare_calls == 0
     assert middleware.runtime_contexts == []
     accessor.aupdate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["timed out", "lineage"])
+async def test_compact_refuses_unverified_history(monkeypatch, reason):
+    accessor = _FakeAccessor({"messages": [HumanMessage(content="question"), AIMessage(content="answer")]})
+    head = SimpleNamespace(config=accessor.snapshot.config, checkpoint={}, metadata={"source": "update"}, parent_config={"configurable": {"checkpoint_id": "parent"}})
+    accessor.aget_tuple = AsyncMock(return_value=head)
+
+    async def history(*args, **kwargs):
+        await asyncio.sleep(0)  # Give a zero-budget deadline a chance to fire.
+        # The only committed step on this page is from another branch.
+        yield SimpleNamespace(config={"configurable": {"checkpoint_id": "sibling"}}, metadata={"source": "loop"})
+
+    accessor.checkpointer = SimpleNamespace(alist=history, aget_tuple=AsyncMock(return_value=None))
+    if reason == "timed out":
+        monkeypatch.setattr(context_compaction, "_HISTORY_TIMEOUT_SECONDS", 0, raising=False)
+    create = MagicMock(return_value=_FakeCompactionMiddleware())
+    monkeypatch.setattr(context_compaction, "_create_compaction_middleware", create)
+    with pytest.raises(ContextCompactionPendingWork, match=reason):
+        await compact_thread_context(accessor, "thread-1", app_config=SimpleNamespace())
+    create.assert_not_called()
+    assert accessor.update_args is None
 
 
 @pytest.mark.asyncio
@@ -837,6 +861,7 @@ async def test_manual_compaction_fails_closed_without_valid_checkpoint_agent_bin
     "scenario",
     [
         "off_head_parallel_partial",
+        "partial_error_with_paused_sibling",
         "head_only_sequential_interrupt",
         "cross_checkpoint_partial_resume",
         "prior_error_before_fresh_interrupt",
@@ -886,6 +911,8 @@ async def test_compact_thread_context_rejects_unresolved_interrupt_with_resume_w
                     ),
                 ),
             )
+        elif scenario == "partial_error_with_paused_sibling":
+            tuples = (SimpleNamespace(pending_writes=(("task-1", "messages", []), ("task-1", "__error__", "routing"), ("task-2", "__interrupt__", qb))),)
         elif scenario == "prior_error_before_fresh_interrupt":
             tuples = (
                 SimpleNamespace(

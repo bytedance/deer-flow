@@ -410,7 +410,8 @@ def test_compact_rejects_partially_resumed_parallel_interrupts(mode: str, _summa
 
 
 @pytest.mark.parametrize("mode", ["full", "delta"])
-def test_compact_rejects_second_sequential_interrupt_in_same_task(mode: str, _summarization_app_config, _fake_summary_model):
+@pytest.mark.parametrize("action", ["resume", "clear", "metadata"])
+def test_compact_rejects_second_sequential_interrupt_in_same_task(mode: str, action: str, _summarization_app_config, _fake_summary_model):
     """An earlier ``__resume__`` write must not hide a later ``interrupt()`` in the same task."""
     checkpointer = InMemorySaver()
 
@@ -426,7 +427,7 @@ def test_compact_rejects_second_sequential_interrupt_in_same_task(mode: str, _su
     graph = builder.compile(checkpointer=checkpointer)
     config = _config(mode)
 
-    graph.invoke({"messages": [HumanMessage(content="hello", id="h1"), AIMessage(content="ack", id="a1")]}, config)
+    graph.invoke({"messages": [HumanMessage(content="hello", id="h1"), AIMessage(content="ack", id="a1"), HumanMessage(content="continue", id="h2")]}, config)
     graph.invoke(Command(resume="one"), config)
     second_pause = graph.get_state(config)
     assert len(second_pause.interrupts) == 1
@@ -439,13 +440,21 @@ def test_compact_rejects_second_sequential_interrupt_in_same_task(mode: str, _su
     assert response.json()["detail"] == "Thread has resumable pending execution. Resume the paused run before compacting."
     assert graph.get_state(config).config["configurable"]["checkpoint_id"] == second_pause_checkpoint_id
 
-    graph.invoke(Command(resume="two"), config)
+    if action == "resume":
+        graph.invoke(Command(resume="two"), config)
+    else:
+        graph.update_state(config, None, as_node=END if action == "clear" else None)
     final_state = graph.get_state(config)
-    assert not final_state.next
-    assert any(isinstance(message, AIMessage) and message.content == "done:one+two" for message in final_state.values["messages"])
-
     with TestClient(app) as client:
         response = client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
+    if action == "metadata":
+        assert final_state.next == ("two_step_pause",)
+        assert response.status_code == 409, response.text
+        assert graph.get_state(config).config == final_state.config
+        return
+    assert not final_state.next and not final_state.interrupts
+    if action == "resume":
+        assert any(isinstance(message, AIMessage) and message.content == "done:one+two" for message in final_state.values["messages"])
     assert response.status_code == 200, response.text
     assert response.json()["compacted"] is True
 
@@ -789,7 +798,7 @@ async def test_compact_rejects_interrupt_hidden_beyond_default_history_window(
     _summarization_app_config,
     _fake_summary_model,
 ):
-    """Metadata-only updates filling the 20-item history window must not hide a live interrupt."""
+    """Follow two pages of metadata updates for both paused and idle threads."""
     from deerflow.runtime.runs.worker import persist_run_history_metadata
 
     def pause(state):
@@ -806,45 +815,52 @@ async def test_compact_rejects_interrupt_hidden_beyond_default_history_window(
         config = _config(mode)
 
         await graph.ainvoke({"messages": [HumanMessage(content="hello", id="h1"), AIMessage(content="ack", id="a1")]}, config)
-        for index in range(20):
+        for index in range(40):
             await persist_run_history_metadata(
                 checkpointer=checkpointer,
                 thread_id=THREAD_ID,
                 durations={f"run-paused-{index}": index + 1},
             )
 
+        pages = MagicMock(wraps=checkpointer.alist)
+        checkpointer.alist = pages
         app = _make_compact_app(mode, checkpointer)
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
             assert response.status_code == 409, response.text
             assert response.json()["detail"] == "Thread has resumable pending execution. Resume the paused run before compacting."
 
+            assert sum("before" in call.kwargs for call in pages.call_args_list) == 2
             await graph.ainvoke(Command(resume="yes"), config)
             final_state = await graph.aget_state(config)
             assert not final_state.next
             assert any(isinstance(message, AIMessage) and message.content == "resumed:yes" for message in final_state.values["messages"])
 
-            for index in range(20):
+            for index in range(40):
                 await persist_run_history_metadata(
                     checkpointer=checkpointer,
                     thread_id=THREAD_ID,
                     durations={f"run-done-{index}": index + 1},
                 )
 
+            pages.reset_mock()
             response = await client.post(f"/api/threads/{THREAD_ID}/compact", json={"force": True, "keep": {"type": "messages", "value": 1}})
             assert response.status_code == 200, response.text
             assert response.json()["compacted"] is True
+            assert sum("before" in call.kwargs for call in pages.call_args_list) == 2
 
 
 @pytest.mark.parametrize("mode", ["full", "delta"])
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["model", "routing"])
 async def test_compact_allows_terminal_model_failure_after_prior_turn(
     mode: str,
+    failure: str,
     tmp_path: Path,
     _summarization_app_config,
     _fake_summary_model,
 ):
-    """A terminal model failure retains an unseen branch trigger with ``__error__`` and must still compact."""
+    """A terminal error can leave a trigger behind even if the task already wrote output."""
     from deerflow.runtime.runs.schemas import RunStatus
     from deerflow.runtime.runs.worker import RunContext, run_agent
     from deerflow.runtime.stream_bridge import MemoryStreamBridge
@@ -865,7 +881,18 @@ async def test_compact_allows_terminal_model_failure_after_prior_turn(
 
     async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "checkpoints.sqlite")) as checkpointer:
 
+        def route(state):
+            if sum(isinstance(m, HumanMessage) for m in state["messages"]) >= 2:
+                raise RuntimeError("routing failed after writing the answer")
+            return END
+
         def make_agent(**_kwargs: Any):
+            if failure == "routing":
+                builder = StateGraph(get_thread_state_schema(mode))
+                builder.add_node("model", lambda state: {"messages": [AIMessage(content="answer")]})
+                builder.add_edge(START, "model")
+                builder.add_conditional_edges("model", route)
+                return builder.compile(checkpointer=checkpointer)
             return create_agent(
                 model=_FailOnSecondTurnModel(responses=[]),
                 tools=[dummy_tool],
@@ -907,7 +934,13 @@ async def test_compact_allows_terminal_model_failure_after_prior_turn(
         assert "branch:to:model" in channel_values
         assert not channel_values.get("__pregel_tasks")
         writes = list(raw_head.pending_writes or ())
-        assert writes and all(write[1] == "__error__" for write in writes)
+        if failure == "routing":
+            failed = {task for task, channel, _ in writes if channel == "__error__"}
+            assert failed & {task for task, channel, _ in writes if channel == "messages"}
+            state = await make_agent().aget_state(config)
+            assert not state.next and not state.interrupts
+        else:
+            assert writes and all(write[1] == "__error__" for write in writes)
 
         app = _make_compact_app(mode, checkpointer)
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
