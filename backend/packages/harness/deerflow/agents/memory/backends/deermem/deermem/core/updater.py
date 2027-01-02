@@ -1776,6 +1776,7 @@ class MemoryUpdater:
             original_memory = current_memory
             original_by_id = {str(fact.get("id")): fact for fact in original_memory.get("facts", [])}
             desired_sections: dict[str, dict[str, Any]] | None = None
+            original_target_ids: set[str] | None = None
             for attempt in range(3):
                 capacity_decisions: list[tuple[FactEvictionDecision, FactEvictionDecision | None]] = []
                 # Deep-copy before in-place mutation so a failed commit cannot
@@ -1797,6 +1798,8 @@ class MemoryUpdater:
                 )
                 current_by_id = {str(fact.get("id")): fact for fact in current_memory.get("facts", [])}
                 updated_by_id = {str(fact.get("id")): fact for fact in updated_memory.get("facts", [])}
+                changed_upserts = {fact_id: fact for fact_id, fact in updated_by_id.items() if current_by_id.get(fact_id) != fact}
+                deletes = [fact_id for fact_id in current_by_id if fact_id not in updated_by_id]
                 if desired_sections is None:
                     # Only sections this extraction changes are written, so a
                     # concurrent edit to another section is never re-applied.
@@ -1808,15 +1811,26 @@ class MemoryUpdater:
                         )
                     }
                     desired_sections = {group: values for group, values in desired_sections.items() if values}
+                if original_target_ids is None:
+                    # Retain every original existing fact targeted by this
+                    # extraction (including paired replacement targets that
+                    # would drop out of `deletes` if concurrently removed).
+                    original_target_ids = {fact_id for fact_id in (*changed_upserts, *deletes) if fact_id in original_by_id}
 
-                changed_upserts = {fact_id: fact for fact_id, fact in updated_by_id.items() if current_by_id.get(fact_id) != fact}
-                deletes = [fact_id for fact_id in current_by_id if fact_id not in updated_by_id]
-                for fact_id in (*changed_upserts, *deletes):
+                for fact_id in (*original_target_ids, *changed_upserts, *deletes):
                     original = original_by_id.get(fact_id)
                     if original is None:
                         continue
                     current = current_by_id.get(fact_id)
-                    if current is None or int(current.get("revision") or 1) != int(original.get("revision") or 1):
+                    if (
+                        current is None
+                        or not _matches_displayed_confirmation(
+                            current,
+                            expected_revision=int(original.get("revision") or 1),
+                            expected_content=original.get("content") if isinstance(original.get("content"), str) else None,
+                        )
+                        or current != original
+                    ):
                         logger.info("Memory extraction target fact changed concurrently; leaving the batch retryable")
                         return False
                 for group, values in desired_sections.items():

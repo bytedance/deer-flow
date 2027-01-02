@@ -2709,3 +2709,90 @@ class TestExtractionConflictRetryPreconditions:
         assert stored["user"]["topOfMind"]["summary"] == "A's updated top of mind"
         assert stored["user"]["workContext"]["summary"] == "B's work context"
         assert sorted(fact["content"] for fact in stored["facts"]) == ["User lives in Berlin", "User works remotely"]
+
+    def test_conflict_retry_preserves_same_revision_reimported_fact(self, tmp_path: Path) -> None:
+        fact_id = "fact_reimported_target"
+
+        def seed(ua, sa) -> None:
+            sa.apply_changes(
+                {
+                    "upserts": [
+                        {
+                            "id": fact_id,
+                            "content": "User prefers tea",
+                            "category": "context",
+                            "confidence": 0.9,
+                            "createdAt": "2020-01-01T00:00:00Z",
+                            **_DURABLE_USER_FACT,
+                        }
+                    ]
+                },
+                agent_name="__default__",
+            )
+
+        def concurrent(ub, sb) -> None:
+            assert ub.delete_memory_fact(fact_id, agent_name="__default__") is not None
+            sb.apply_changes(
+                {
+                    "upserts": [
+                        {
+                            "id": fact_id,
+                            "content": "User drinks espresso",
+                            "category": "context",
+                            "confidence": 0.95,
+                            "createdAt": "2027-01-02T00:00:00Z",
+                            **_DURABLE_USER_FACT,
+                        }
+                    ]
+                },
+                agent_name="__default__",
+            )
+
+        response: dict[str, object] = {
+            "user": {},
+            "history": {},
+            "newFacts": [],
+            "factsToRemove": [{"id": fact_id, "scope": "user", "reason": "User retracted tea"}],
+        }
+
+        success, stored, updater_a, _ = self._run(tmp_path, seed, concurrent, response)
+
+        assert success is False
+        assert ("thread-conflict", None, "__default__") not in updater_a._watermarks
+        assert [(fact["id"], fact["content"], fact["revision"]) for fact in stored["facts"]] == [(fact_id, "User drinks espresso", 1)]
+
+    def test_conflict_retry_skips_paired_replacement_when_target_concurrently_deleted(self, tmp_path: Path) -> None:
+        fact_id = "fact_paired_target"
+
+        def seed(ua, sa) -> None:
+            sa.apply_changes(
+                {
+                    "upserts": [
+                        {
+                            "id": fact_id,
+                            "content": "User prefers tea",
+                            "category": "context",
+                            "confidence": 0.9,
+                            "createdAt": "2020-01-01T00:00:00Z",
+                            **_DURABLE_USER_FACT,
+                        }
+                    ]
+                },
+                agent_name="__default__",
+            )
+
+        def concurrent(ub, sb) -> None:
+            assert ub.delete_memory_fact(fact_id, agent_name="__default__") is not None
+
+        response: dict[str, object] = {
+            "user": {},
+            "history": {},
+            "newFacts": [{**_DURABLE_USER_FACT, "content": "User prefers green tea", "category": "context", "confidence": 0.9}],
+            "factsToRemove": [{"id": fact_id, "scope": "user", "reason": "Superseded", "replacementFactIndex": 0}],
+        }
+
+        success, stored, updater_a, _ = self._run(tmp_path, seed, concurrent, response)
+
+        assert success is False
+        assert ("thread-conflict", None, "__default__") not in updater_a._watermarks
+        assert stored["facts"] == []
