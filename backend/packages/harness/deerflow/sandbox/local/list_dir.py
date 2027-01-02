@@ -1,9 +1,9 @@
 from pathlib import Path
 
-from deerflow.sandbox.search import ignore_rules_for
+from deerflow.sandbox.search import ignore_rules_for, is_excluded_relative_path, normalize_exclude_prefixes
 
 
-def list_dir(path: str, max_depth: int = 2, *, user_data: bool = False) -> list[str]:
+def list_dir(path: str, max_depth: int = 2, *, user_data: bool = False, exclude_prefixes: tuple[str, ...] = ()) -> list[str]:
     """
     List files and directories up to max_depth levels deep.
 
@@ -27,6 +27,7 @@ def list_dir(path: str, max_depth: int = 2, *, user_data: bool = False) -> list[
     result: list[str] = []
     root_path = Path(path).resolve()
     rules = ignore_rules_for(root_path, user_data=user_data)
+    exclude_prefixes = normalize_exclude_prefixes(exclude_prefixes)
 
     if not root_path.is_dir():
         raise FileNotFoundError(path)
@@ -43,7 +44,10 @@ def list_dir(path: str, max_depth: int = 2, *, user_data: bool = False) -> list[
         if current_depth > max_depth:
             return
 
+        rel_dir = current_path.relative_to(root_path)
         for item in current_path.iterdir():
+            if is_excluded_relative_path((rel_dir / item.name).as_posix(), exclude_prefixes):
+                continue
             if rules.should_ignore(item.name):
                 continue
 
