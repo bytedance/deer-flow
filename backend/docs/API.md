@@ -36,7 +36,7 @@ return `503`.
 
 ### Account Preferences
 
-`GET /api/v1/auth/preferences` returns the signed-in browser user's five
+`GET /api/v1/auth/preferences` returns the signed-in browser user's six
 preferences. `PATCH` updates only explicitly supplied fields and returns `204`.
 Both require `X-Expected-User-Id` matching the session user; PATCH also requires
 the normal `X-CSRF-Token` header. The expected ID is a stale-tab guard, not an
@@ -49,16 +49,33 @@ authorization credential. PAT, internal, and auth-disabled callers receive
   "model_name": "my-model",
   "mode": "pro",
   "reasoning_effort": "high",
-  "locale": "zh-CN"
+  "locale": "zh-CN",
+  "nav_layout": {
+    "version": 1,
+    "primary": ["search", "chats", "agents"],
+    "more": ["usage"]
+  }
 }
 ```
 
-All five fields accept `null` to restore the default. `mode` accepts `flash`,
-`thinking`, `pro`, or `ultra`; `reasoning_effort` accepts `minimal`, `low`,
-`medium`, or `high`; `locale` accepts `en-US` or `zh-CN`; model names are at
-most 200 characters. Unknown fields and
-invalid values return `422`. Missing preferences read as `null`. Separate-field
-patches preserve each other's changes, and same-field writes are last-commit-wins.
+All six fields accept `null` to restore the default. `mode` accepts `flash`,
+`thinking`, `pro`, or `ultra`; `reasoning_effort` accepts any token of at most
+32 letters, digits, `_`, `.`, or `-`, such as `minimal`, `low`, `medium`,
+`high`, `max`, or `xhigh`; `locale` accepts `en-US` or `zh-CN`; model names are
+at most 200 characters. `nav_layout` is the web app's sidebar menu order:
+an object with an integer `version` of at least 1 and `primary`/`more` arrays
+of item keys, each array at most 50 entries of 1-64 characters that are valid
+UTF-8 text. Only the
+structure is validated; item keys are owned by the web app and unknown keys
+round-trip unchanged. A version newer than the reader understands still
+round-trips as long as the shape matches; a shape change needs a new
+preference key. The whole object is replaced on patch (no nested merge), and
+`null` restores the shipped menu. Unknown fields and
+invalid values return `422`. Missing preferences read as `null`; the GET
+response always includes every key so clients can detect an older Gateway by
+key absence. Separate-field
+patches preserve each other's changes, and same-field writes are last-commit-wins
+(for `nav_layout`, the whole layout).
 Storage requires SQLite or PostgreSQL (`503` when unavailable). Browser
 notification permission remains device-local and is not changed by this API.
 `locale` is the web UI language; the web app writes it after sign-in and on
