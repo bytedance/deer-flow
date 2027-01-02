@@ -561,6 +561,7 @@ async def test_gateway_lifespan_passes_the_gate_signal_and_the_run_worker_id():
 
     with (
         patch("app.gateway.app.get_app_config", return_value=startup_config),
+        patch("app.gateway.app.get_auth_config"),
         patch("app.gateway.app.get_gateway_config", return_value=MagicMock(host="x", port=0)),
         patch("app.gateway.app.langgraph_runtime", runtime),
         patch("app.gateway.app.multi_process_deployment", return_value=True) as signal,

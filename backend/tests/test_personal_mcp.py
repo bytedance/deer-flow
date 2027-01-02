@@ -672,6 +672,7 @@ async def test_gateway_registers_driver_for_personal_only_task_toolsets(personal
     channel.get_status.return_value = {}
     with (
         patch("app.gateway.app.get_app_config", return_value=startup),
+        patch("app.gateway.app.get_auth_config"),
         patch("app.gateway.app.get_gateway_config", return_value=MagicMock(host="x", port=0)),
         patch("app.gateway.app.langgraph_runtime", runtime),
         patch("app.gateway.app.auth.close_oidc_service", AsyncMock()),
