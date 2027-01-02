@@ -32,7 +32,7 @@ percentage. Exact provider tokenization is deliberately out of scope.
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, override
@@ -236,11 +236,13 @@ class ContextUsageMiddleware(AgentMiddleware[AgentState]):
         *,
         model_name: str | None = None,
         context_window: int | None = None,
+        fallback_models: Sequence[Any] = (),
         token_counter: Callable[..., int] = count_tokens_approximately,
     ) -> None:
         super().__init__()
         self._model_name = model_name
         self._context_window = int(context_window) if context_window else None
+        self._fallback_models = tuple(fallback_models)
         self._token_counter = token_counter
         self._static_fingerprint: tuple[Any, ...] | None = None
         self._static_counts: tuple[int, int, int] = (0, 0, 0)
@@ -248,11 +250,21 @@ class ContextUsageMiddleware(AgentMiddleware[AgentState]):
     def release_policy_parameters(self) -> dict[str, object]:
         return {
             "token_counter": _callable_identity(self._token_counter),
-            "snapshot_version": 1,
+            "snapshot_version": 2,
             "categories": list(_COUNT_FIELDS),
             "model_name": self._model_name,
             "context_window": self._context_window,
+            "fallback_models": [{"name": fallback.name, "context_window": self._fallback_window(fallback)} for fallback in self._fallback_models],
         }
+
+    @staticmethod
+    def _fallback_window(fallback: Any) -> int | None:
+        window = fallback.context_window
+        if type(window) is int and window > 0:
+            return window
+        profile = getattr(fallback.model, "profile", None)
+        window = profile.get("max_input_tokens") if isinstance(profile, dict) else None
+        return window if type(window) is int and window > 0 else None
 
     def _count_tools(self, tools: list[Any]) -> int:
         if not tools:
@@ -287,13 +299,20 @@ class ContextUsageMiddleware(AgentMiddleware[AgentState]):
             grouped.setdefault(_classify_message(message), []).append(message)
         counts = {bucket: int(self._token_counter(messages)) for bucket, messages in grouped.items()}
 
+        model_name, context_window = self._model_name, self._context_window
+        for fallback in self._fallback_models:
+            if fallback.model is request.model:
+                model_name = fallback.name
+                context_window = self._fallback_window(fallback)
+                break
+
         return ContextUsageSnapshot(
             system_prompt_tokens=system_tokens,
             builtin_tools_tokens=builtin_tokens,
             mcp_tools_tokens=mcp_tokens,
             **{field: counts.get(field, 0) for field in _COUNT_FIELDS[3:]},
-            model_name=self._model_name,
-            context_window=self._context_window,
+            model_name=model_name,
+            context_window=context_window,
             captured_at=datetime.now(UTC).isoformat(timespec="seconds"),
         )
 

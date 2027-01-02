@@ -461,3 +461,66 @@ def test_provenance_wins_over_retained_skill_metadata() -> None:
 
     assert payload["tool_result_tokens"] == 9
     assert payload["skill_body_tokens"] == 0
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(("fallback_window", "profile_window", "effective_window"), [(32000, 16000, 32000), (None, 16000, 16000), (None, None, None)])
+def test_snapshot_follows_rebound_fallback_and_primary_recovery(mode, fallback_window, profile_window, effective_window) -> None:
+    import asyncio
+
+    from langchain_core.language_models import BaseChatModel
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langchain_core.outputs import ChatGeneration, ChatResult
+
+    from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
+    from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+    from deerflow.config.app_config import AppConfig, LlmCallConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.models.fallbacks import ModelFallback
+
+    class Primary(BaseChatModel):
+        unavailable: bool = False
+        calls: int = 0
+
+        @property
+        def _llm_type(self):
+            return "test-primary"
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            self.calls += 1
+            if self.unavailable:
+                raise ConnectionError("provider unavailable")
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="primary response"))])
+
+    primary = Primary()
+    backup = FakeMessagesListChatModel(responses=[AIMessage(content="backup response")], profile={"max_input_tokens": profile_window} if profile_window else None)
+    fallback = ModelFallback("backup-alias", backup, context_window=fallback_window)
+    config = AppConfig(sandbox=SandboxConfig(use="test"), llm_call=LlmCallConfig(retry_max_attempts=1))
+    errors = LLMErrorHandlingMiddleware(app_config=config, primary_model_name="primary-alias", fallback_models=(fallback,), inner_context_budget=True)
+    usage = ContextUsageMiddleware(model_name="primary-alias", context_window=64000, fallback_models=(fallback,), token_counter=_CountingCounter())
+    budget = ContextBudgetMiddleware(64000, fallback_models=(fallback,))
+    agent = create_agent(model=primary, tools=[], system_prompt="system", middleware=[errors, usage, budget], context_schema=dict)
+
+    def run():
+        state = {"messages": [HumanMessage(content="hello")]}
+        result = agent.invoke(state, context={"run_id": "test"}) if mode == "sync" else asyncio.run(agent.ainvoke(state, context={"run_id": "test"}))
+        return result["messages"][-1]
+
+    normal = run()
+    primary.unavailable = True
+    failed_over = run()
+    primary.unavailable = False
+    recovered = run()
+
+    assert primary.calls == 3
+    assert [message.content for message in (normal, failed_over, recovered)] == ["primary response", "backup response", "primary response"]
+    snapshots = [message.additional_kwargs[CONTEXT_USAGE_KEY] for message in (normal, failed_over, recovered)]
+    assert [(item["model_name"], item["context_window"]) for item in snapshots] == [
+        ("primary-alias", 64000),
+        ("backup-alias", effective_window),
+        ("primary-alias", 64000),
+    ]
+    assert [(item["system_prompt_tokens"], item["conversation_tokens"], item["total_tokens"]) for item in snapshots] == [(6, 5, 11)] * 3
+    fallback_payload = ContextUsageSnapshot.from_dict(snapshots[1]).to_payload()
+    assert fallback_payload["remaining_tokens"] == (effective_window - 11 if effective_window else None)
+    assert fallback_payload["percentage"] == (round(11 / effective_window * 100, 4) if effective_window else None)

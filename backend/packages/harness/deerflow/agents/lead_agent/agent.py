@@ -770,6 +770,7 @@ def build_middlewares(
             ContextUsageMiddleware(
                 model_name=model_name,
                 context_window=getattr(model_config, "context_window", None),
+                fallback_models=model_fallbacks,
             )
         )
 
