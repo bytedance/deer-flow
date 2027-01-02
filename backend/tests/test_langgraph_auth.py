@@ -357,6 +357,15 @@ def test_assistant_writes_cannot_persist_child_execution_identity(action):
         assert section["agent_name"] == "researcher"
 
 
+@pytest.mark.parametrize("missing", ["langgraph_runtime.database", "langgraph_api.utils"])
+def test_standalone_thread_requires_studio_extra(monkeypatch, missing):
+    if missing == "langgraph_api.utils":
+        monkeypatch.setattr(auth_module, "_read_standalone_thread", AsyncMock(return_value=None))
+    monkeypatch.setitem(sys.modules, missing, None)
+    with pytest.raises(ImportError, match="uv sync --extra studio"):
+        asyncio.run(auth_module._ensure_standalone_thread_incarnation(uuid4(), uuid4(), _make_ctx("user-a", action="create_run"), create_if_missing=True))
+
+
 def test_existing_legacy_thread_uses_explicit_none_without_backfill():
     with patch.object(
         auth_module,

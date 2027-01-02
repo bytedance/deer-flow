@@ -200,6 +200,16 @@ def test_grep_lines_show_virtual_paths_that_write_file_stored_as_host_paths(prov
         assert [(m.path, m.line) for m in matches] == [("/mnt/user-data/workspace/run.py", 'DATA = "/mnt/user-data/workspace/data.csv"')]
 
 
+def test_grep_preserves_trailing_slash_at_mount_root(provider):
+    sbx = provider.get(provider.acquire("alpha"))
+    path = "/mnt/user-data/workspace/run.py"
+    line = 'out = "/mnt/user-data/outputs/"'
+    sbx.write_file(path, line + "\n")
+
+    matches, _ = sbx.grep(path, "out =")
+    assert [match.line for match in matches] == [line]
+
+
 @pytest.mark.skipif(os.name != "posix", reason="filenames with ':' and a symlink fixture need POSIX")
 def test_grep_lines_keep_filenames_that_the_path_scanner_cuts_at_punctuation(provider):
     sbx = provider.get(provider.acquire("alpha"))

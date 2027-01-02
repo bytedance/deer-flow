@@ -26,7 +26,7 @@ from support.mcp_cache import discovery_session as discovery_session
 from support.mcp_cache import reconciler as reconciler
 
 from app.gateway.routers.mcp import McpConfigResponse
-from app.gateway.routers.memory import MemoryConfigResponse, MemoryStatusResponse
+from app.gateway.routers.memory import MemoryConfigResponse, MemoryResponse, MemoryStatusResponse
 from app.gateway.routers.models import ModelResponse, ModelsListResponse
 from app.gateway.routers.skills import SkillInstallResponse, SkillResponse, SkillsListResponse
 from app.gateway.routers.threads import ThreadGoalResponse
@@ -4370,6 +4370,29 @@ class TestMemoryManagement:
             )
         assert result == data
 
+    def test_confirm_memory_fact(self, client):
+        data = {"version": "1.0", "facts": []}
+        mock_mgr = MagicMock()
+        mock_mgr.confirm_fact.return_value = data
+        with patch("deerflow.agents.memory.get_memory_manager", return_value=mock_mgr):
+            result = client.confirm_memory_fact("fact_123")
+            mock_mgr.confirm_fact.assert_called_once_with("fact_123", user_id=ANY)
+        assert result == data
+
+    def test_confirm_memory_fact_forwards_displayed_identity(self, client):
+        data = {"version": "1.0", "facts": []}
+        mock_mgr = MagicMock()
+        mock_mgr.confirm_fact.return_value = data
+        with patch("deerflow.agents.memory.get_memory_manager", return_value=mock_mgr):
+            result = client.confirm_memory_fact("fact_123", expected_revision=1, expected_content="Use tabs")
+            mock_mgr.confirm_fact.assert_called_once_with(
+                "fact_123",
+                user_id=ANY,
+                expected_revision=1,
+                expected_content="Use tabs",
+            )
+        assert result == data
+
     def test_get_memory_config(self, client):
         config = MagicMock()
         config.enabled = True
@@ -4485,6 +4508,14 @@ class TestNamedAgentMemoryManagement:
         with patch("deerflow.agents.memory.get_memory_manager", return_value=mock_mgr):
             named_client.update_memory_fact("fact_123", "Use A4")
         assert mock_mgr.update_fact.call_args.kwargs["agent_name"] == "buyer"
+
+    def test_confirm_memory_fact_targets_the_agent_bucket(self, named_client):
+        mock_mgr = MagicMock()
+        mock_mgr.supports_agent_scoped_management = True
+        mock_mgr.confirm_fact.return_value = {"version": "1.0", "facts": []}
+        with patch("deerflow.agents.memory.get_memory_manager", return_value=mock_mgr):
+            named_client.confirm_memory_fact("fact_123")
+        assert mock_mgr.confirm_fact.call_args.kwargs["agent_name"] == "buyer"
 
     def test_backend_that_ignores_agent_scope_refuses_the_call(self, named_client):
         """Noop-style backends accept ``agent_name`` and return normally while
@@ -6053,6 +6084,43 @@ class TestGatewayConformance:
         assert parsed.config.enabled is True
         assert parsed.config.manager_class == "deermem"
         assert parsed.data.version == "1.0"
+
+    def test_confirm_memory_fact(self, client):
+        memory_data = {
+            "version": "1.0",
+            "lastUpdated": "2026-08-13T12:00:00Z",
+            "user": {
+                "workContext": {"summary": "", "updatedAt": ""},
+                "personalContext": {"summary": "", "updatedAt": ""},
+                "topOfMind": {"summary": "", "updatedAt": ""},
+            },
+            "history": {
+                "recentMonths": {"summary": "", "updatedAt": ""},
+                "earlierContext": {"summary": "", "updatedAt": ""},
+                "longTermBackground": {"summary": "", "updatedAt": ""},
+            },
+            "facts": [
+                {
+                    "id": "fact_123",
+                    "content": "User prefers spaces",
+                    "category": "preference",
+                    "confidence": 0.8,
+                    "createdAt": "2026-03-20T00:00:00Z",
+                    "source": "manual",
+                    "lastConfirmedAt": "2026-08-13T12:00:00Z",
+                    "confirmationCount": 1,
+                }
+            ],
+        }
+        mock_mgr = MagicMock()
+        mock_mgr.confirm_fact.return_value = memory_data
+        with patch("deerflow.agents.memory.get_memory_manager", return_value=mock_mgr):
+            result = client.confirm_memory_fact("fact_123")
+
+        parsed = MemoryResponse(**result)
+        assert parsed.facts[0].id == "fact_123"
+        assert parsed.facts[0].lastConfirmedAt == "2026-08-13T12:00:00Z"
+        assert parsed.facts[0].confirmationCount == 1
 
 
 # ===========================================================================

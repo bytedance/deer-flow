@@ -100,6 +100,96 @@ describe("extractCitationSources", () => {
     });
   });
 
+  it("keeps sources whose titles contain brackets", () => {
+    const markdown = [
+      "Transformers [citation:[1706.03762] Attention Is All You Need](https://arxiv.org/abs/1706.03762).",
+      "Escaped [citation:\\[2005.14165\\] Language Models](https://arxiv.org/abs/2005.14165).",
+      "Trailing [citation:Release Notes [PDF]](https://example.com/notes.pdf).",
+    ].join("\n");
+
+    expect(
+      extractCitationSources(markdown).map(({ title, url }) => [title, url]),
+    ).toEqual([
+      [
+        "[1706.03762] Attention Is All You Need",
+        "https://arxiv.org/abs/1706.03762",
+      ],
+      ["[2005.14165] Language Models", "https://arxiv.org/abs/2005.14165"],
+      ["Release Notes [PDF]", "https://example.com/notes.pdf"],
+    ]);
+  });
+
+  it("ignores a citation label that contains another link", () => {
+    // Links cannot nest, so only the inner one renders and there is no badge.
+    const markdown =
+      "[citation:See [paper](https://example.com/paper)](https://example.com/a)";
+
+    expect(extractCitationSources(markdown)).toEqual([]);
+  });
+
+  it.each([
+    ["full", "See [paper][p]"],
+    ["collapsed", "See [p][]"],
+    ["shortcut", "See [P] now"],
+  ])("ignores a citation label with a resolved %s reference", (_, label) => {
+    const markdown = `> [citation:${label}](https://example.com/a)\n>\n> [p]: https://paper.com`;
+
+    expect(extractCitationSources(markdown)).toEqual([]);
+  });
+
+  it("keeps bracket groups that resolve to no reference", () => {
+    const definition = "[p]: https://paper.com";
+    const markdown = [
+      `> [citation:[2024][PDF] Report](https://example.com/adjacent)\n>\n> ${definition}`,
+      `> [citation:See \\[p\\]](https://example.com/escaped)\n>\n> ${definition}`,
+      // A definition cannot interrupt a paragraph.
+      `> [citation:See [p]](https://example.com/paragraph)\n> ${definition}`,
+      // Streamdown renders blocks separately, so this one is out of reach.
+      `[citation:See [p]](https://example.com/other-block)\n\n${definition}`,
+    ].join("\n\ntext\n\n");
+
+    expect(extractCitationSources(markdown).map((s) => s.url)).toEqual([
+      "https://example.com/adjacent",
+      "https://example.com/escaped",
+      "https://example.com/paragraph",
+      "https://example.com/other-block",
+    ]);
+  });
+
+  it("finds the block of a reference in a CRLF document", () => {
+    const markdown = [
+      ...Array.from({ length: 10 }, (_, i) => `Paragraph ${i}.\n`),
+      "> [citation:See [paper][p]](https://example.com/a)",
+      ">",
+      "> [p]: https://paper.com",
+    ]
+      .join("\n")
+      .replaceAll("\n", "\r\n");
+
+    expect(extractCitationSources(markdown)).toEqual([]);
+  });
+
+  it("reads definitions after a break and not from prose", () => {
+    const citation = (id: string) =>
+      `> [citation:See [p]](https://example.com/${id})`;
+    const markdown = [
+      `${citation("prose")}\n>\n> [p]: see the appendix`,
+      `${citation("break")}\n>\n> ***\n> [p]: https://paper.com`,
+    ].join("\n\ntext\n\n");
+
+    expect(extractCitationSources(markdown).map((s) => s.url)).toEqual([
+      "https://example.com/prose",
+    ]);
+  });
+
+  it("keeps sources when nesting is too deep to split into blocks", () => {
+    const markdown = `[citation:[1] A](https://example.com/a)\n\n${"> ".repeat(5000)}[p]: https://paper.com`;
+
+    expect(extractCitationSources(markdown).map((s) => s.url)).toEqual([
+      "https://example.com/a",
+    ]);
+  });
+
   it("ignores citations inside inline code spans", () => {
     const markdown =
       "Example: `[citation:X](https://x.com/inline)` then real [citation:Real](https://example.com/real).";

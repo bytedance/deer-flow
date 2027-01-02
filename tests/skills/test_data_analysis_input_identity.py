@@ -2,6 +2,7 @@
 
 import os
 import runpy
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -115,6 +116,83 @@ def test_relocating_the_same_named_inputs_reuses_cache(analysis, tmp_path):
     legacy_key = "c7c61b7761d92a6173ad13c644ade10132e26384be48da6769d9e56604d6c279"
     assert key != legacy_key
     assert key == analysis["compute_files_hash"]([str(relocated)])
+
+
+def test_csv_integer_columns_named_key_and_value(analysis, tmp_path):
+    path = tmp_path / "pairs.csv"
+    path.write_bytes(b"key,value\n1,2\n3,4\n5,6\n")
+    with duckdb.connect() as con:
+        analysis["_load_csv"](con, str(path), {})
+        rows = con.execute('SELECT "key", "value" FROM pairs ORDER BY 1').fetchall()
+    assert rows == [(1, 2), (3, 4), (5, 6)]
+
+
+@pytest.mark.parametrize("literal", ["0xff", "0b110"])
+def test_late_csv_fraction_keeps_incompatible_values_as_text(analysis, tmp_path, literal):
+    path = tmp_path / "sales.csv"
+    path.write_bytes(
+        b"mixed,amount\n" + b"10,10\n" * 21000 + f"{literal},\n1.25,1.25\n".encode()
+    )
+    with duckdb.connect() as con:
+        analysis["_load_csv"](con, str(path), {})
+        rows = con.execute(
+            "SELECT mixed, amount, count(*) FROM sales GROUP BY ALL"
+        ).fetchall()
+    assert set(rows) == {("10", 10.0, 21000), (literal, None, 1), ("1.25", 1.25, 1)}
+
+
+def test_late_csv_fractions_survive_import_and_cache_reuse(analysis, tmp_path):
+    path = tmp_path / "sales.csv"
+    path.write_bytes(b"amount\n" + b"10\n" * 21000 + b"0.49\n")
+    files = [str(path)]
+    scope = analysis["main"].__globals__
+    scope["CACHE_DIR"] = str(tmp_path / "cache")
+    for _ in range(2):
+        with analysis["open_analysis_cache"](files) as (con, _, _):
+            total = con.execute("SELECT sum(amount) FROM sales").fetchone()[0]
+            assert total == pytest.approx(210000.49, abs=1e-6)
+        scope["load_files"] = lambda *_: pytest.fail("expected a cache hit")
+    # The old loader cached 210000 for these exact bytes.
+    legacy_key = "1cebf99c5b6aec72a0f3399203257494bf6311ebe0c32247beb8a991b3d88b75"
+    assert analysis["compute_files_hash"](files) != legacy_key
+
+
+def test_late_csv_decimals_keep_large_integers_and_other_types(analysis, tmp_path):
+    directory = tmp_path / "year=2025"
+    directory.mkdir()
+    path = directory / "sales[1].csv"
+    path.write_bytes(
+        b'year,"net""amount",rate,active,wide,shifted\n'
+        + b"1999,9007199254740993,12,true,9007199254740993,10\n" * 21000
+        + b"1999,9007199254740992,1e2,0,1e18,9007199253e9\n"
+        + b"1999,1.25e-9,0.00000000000000000001,false,1e-21,1.0_1\n"
+    )
+    with duckdb.connect() as con:
+        tables, _ = analysis["load_files"](con, [str(path)])
+        table = tables[path.stem]
+        result = con.execute(
+            f'''SELECT min(year), sum(active), count(distinct "net""amount"),
+                       max("net""amount"), min("net""amount"), min(rate), max(rate),
+                       min(shifted), max(shifted)
+                FROM "{table}"'''
+        ).fetchone()
+        # 19 integer digits plus 21 fractional digits exceed DuckDB's limit.
+        assert set(con.execute(f'SELECT DISTINCT wide FROM "{table}"').fetchall()) == {
+            ("9007199254740993",),
+            ("1e18",),
+            ("1e-21",),
+        }
+    assert result == (
+        1999,
+        21000,
+        3,
+        9007199254740993,
+        Decimal("1.25e-9"),
+        Decimal("1e-20"),
+        100,
+        Decimal("1.01"),
+        9007199253000000000,
+    )
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX surrogateescaped filenames")

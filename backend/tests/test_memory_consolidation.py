@@ -340,7 +340,8 @@ class TestNormalizeFactsToConsolidate:
 
 
 class TestApplyUpdatesConsolidation:
-    def test_consolidation_removes_sources_adds_merged(self):
+    @pytest.mark.parametrize("merged_content", ["Full-stack: React frontend, Python backend, PostgreSQL", "USER USES REACT", "User uses React"])
+    def test_consolidation_removes_sources_adds_merged(self, merged_content):
         updater = _make_updater(
             max_facts=100,
             consolidation_enabled=True,
@@ -356,6 +357,8 @@ class TestApplyUpdatesConsolidation:
                 _make_fact("fact_keep", "User likes music", "preference", 0.7),
             ]
         )
+        confirmed_at = "2026-03-20T00:00:00Z"
+        current_memory["facts"][0].update(lastConfirmedAt=confirmed_at, confirmationCount=2)
         update_data = {
             "user": {},
             "history": {},
@@ -367,7 +370,7 @@ class TestApplyUpdatesConsolidation:
                     "sourceIds": ["fact_a", "fact_b", "fact_c"],
                     "consolidated": {
                         **_DURABLE_USER_CLASSIFICATION,
-                        "content": "Full-stack: React frontend, Python backend, PostgreSQL",
+                        "content": merged_content,
                         "category": "knowledge",
                         "confidence": 0.9,
                     },
@@ -386,7 +389,13 @@ class TestApplyUpdatesConsolidation:
         assert "fact_c" not in remaining_ids
         consolidated = [f for f in result["facts"] if f.get("source") == "consolidation"]
         assert len(consolidated) == 1
-        assert "Full-stack" in consolidated[0]["content"]
+        assert consolidated[0]["content"] == merged_content
+        if merged_content == "User uses React":
+            assert consolidated[0]["lastConfirmedAt"] == confirmed_at
+            assert consolidated[0]["confirmationCount"] == 2
+        else:
+            assert "lastConfirmedAt" not in consolidated[0]
+            assert "confirmationCount" not in consolidated[0]
         assert consolidated[0]["consolidatedFrom"] == ["fact_a", "fact_b", "fact_c"]
 
     def test_max_groups_cap(self):

@@ -43,8 +43,11 @@ export async function WorkspaceContent({
   );
 
   return (
-    <QueryClientProvider>
-      <UserPreferencesBoundary>
+    // The preferences boundary sits above the query client: the query client
+    // returns null for a confirmed logout, and unmounting the boundary there
+    // would skip resetting the account layout cookie.
+    <UserPreferencesBoundary initialNavLayout={initialNavLayout}>
+      <QueryClientProvider>
         <ExtensionPageBootstrap />
         <SidebarProvider className="h-screen" defaultOpen={initialSidebarOpen}>
           <WorkspaceSidebarScheduleProvider>
@@ -60,7 +63,7 @@ export async function WorkspaceContent({
         <SettingsDialogHost />
         <WorkspaceSettingsDeepLink />
         <Toaster position="top-center" />
-      </UserPreferencesBoundary>
-    </QueryClientProvider>
+      </QueryClientProvider>
+    </UserPreferencesBoundary>
   );
 }

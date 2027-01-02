@@ -30,7 +30,7 @@ def loop_pool(monkeypatch):
             assert asyncio.current_task() is owner
             closed.append(session)
 
-    monkeypatch.setattr("langchain_mcp_adapters.sessions.create_session", create_session)
+    monkeypatch.setattr("deerflow.mcp.session.create_session", create_session)
     for thread in threads:
         thread.start()
 
@@ -191,7 +191,7 @@ def test_cleanup_cancels_inflight_owners_on_both_loops(loop_pool, monkeypatch, o
             assert asyncio.current_task() is owner
             exited[index].set()
 
-    monkeypatch.setattr("langchain_mcp_adapters.sessions.create_session", create_session)
+    monkeypatch.setattr("deerflow.mcp.session.create_session", create_session)
 
     async def start(index):
         return asyncio.create_task(pool.get_session("s", "u:t", {"index": index}))

@@ -22,7 +22,9 @@ import sys
 import threading
 import time
 import types
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
@@ -315,7 +317,63 @@ def test_wait_policy_preserves_the_legacy_soft_cap(monkeypatch: pytest.MonkeyPat
         provider.shutdown()
 
 
+def _record_manager_kills(monkeypatch: pytest.MonkeyPatch, *, live: str | None = None) -> list[str]:
+    killed: list[str] = []
+
+    def info(remote_id: str):
+        state = "Running" if remote_id == live and remote_id not in killed else "Terminated"
+        return types.SimpleNamespace(status=types.SimpleNamespace(state=state))
+
+    manager = types.SimpleNamespace(kill_sandbox=killed.append, get_sandbox_info=info, close=lambda: None)
+    monkeypatch.setattr("deerflow.community.opensandbox.provider._import_manager", lambda: (types.SimpleNamespace(create=lambda config: manager), object))
+    return killed
+
+
+@pytest.mark.parametrize(("elapsed", "expected_evictions"), [(59, 1), (60, 0)])
+def test_wait_policy_counts_failed_eviction_until_remote_expiry(monkeypatch: pytest.MonkeyPatch, elapsed: int, expected_evictions: int) -> None:
+    killed = _record_manager_kills(monkeypatch)
+    now = 100.0
+    monkeypatch.setattr("deerflow.community.opensandbox.provider.time", types.SimpleNamespace(monotonic=lambda: now))
+    provider, sdk = _install(monkeypatch, config={"replicas": 2, "overflow_policy": "wait", "sandbox_timeout": 60})
+    try:
+        provider.release(provider.acquire("first"))
+        provider.acquire("busy")
+        sdk.remotes[0].destroy_error = RuntimeError("synthetic deletion timeout")
+        replacement = provider.acquire("replacement")
+        assert sdk.remotes[0].destroy_calls == 1
+
+        # Leave one warm remote beside the unconfirmed deletion. Only after
+        # expiry can another thread start without evicting the warm remote.
+        provider.delete_thread_storage("busy", user_id=None)
+        provider.release(replacement)
+        now += elapsed
+        provider.acquire("next")
+        assert sdk.remotes[2].destroy_calls == expected_evictions
+    finally:
+        provider.shutdown()
+    assert killed == ([sdk.remotes[0].id] if elapsed < 60 else [])
+
+
+def test_wait_policy_keeps_a_failed_eviction_when_the_same_thread_is_evicted_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    killed = _record_manager_kills(monkeypatch)
+    provider, sdk = _install(monkeypatch, config={"replicas": 1, "overflow_policy": "wait", "sandbox_timeout": 0})
+    try:
+        provider.release(provider.acquire("first"))
+        sdk.remotes[0].destroy_error = RuntimeError("synthetic deletion timeout")
+        provider.release(provider.acquire("other"))
+        provider.release(provider.acquire("first"))
+        provider.acquire("last")
+
+        assert [remote.destroy_calls for remote in sdk.remotes] == [1, 1, 1, 0]
+        # Deleting the new remote for "first" cannot settle the original timeout.
+        assert provider._replica_count() == (1, 2)
+    finally:
+        provider.shutdown()
+    assert killed == [sdk.remotes[0].id]
+
+
 def test_reject_policy_enforces_capacity_and_transfers_warm_slots(monkeypatch: pytest.MonkeyPatch) -> None:
+    killed = _record_manager_kills(monkeypatch)
     provider, sdk = _install(monkeypatch, config={"replicas": 1, "overflow_policy": "reject"})
     try:
         first_id = provider.acquire("thread-1")
@@ -331,6 +389,7 @@ def test_reject_policy_enforces_capacity_and_transfers_warm_slots(monkeypatch: p
         provider.release(first_id)
         second_id = provider.acquire("thread-2")
         assert sdk.remotes[0].destroy_calls == 1
+        assert killed == []
         assert len(sdk.create_calls) == 2
         with pytest.raises(SandboxCapacityExceededError):
             provider.acquire("thread-3")
@@ -443,6 +502,7 @@ def test_reject_policy_keeps_a_reclaimed_warm_slot_counted_until_registration(mo
 
 
 def test_reject_policy_counts_an_idle_sandbox_until_its_deletion_finishes(monkeypatch: pytest.MonkeyPatch) -> None:
+    _record_manager_kills(monkeypatch)
     provider, sdk = _install(monkeypatch, config={"replicas": 1, "overflow_policy": "reject"})
     deleting, finish = threading.Event(), threading.Event()
     try:
@@ -472,22 +532,30 @@ def test_reject_policy_counts_an_idle_sandbox_until_its_deletion_finishes(monkey
 
 
 def test_reject_policy_refuses_a_replacement_when_eviction_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    provider, sdk = _install(monkeypatch, config={"replicas": 1, "overflow_policy": "reject"})
+    provider, sdk = _install(monkeypatch, config={"replicas": 2, "overflow_policy": "reject"})
     try:
+        provider.acquire("busy")
         provider.release(provider.acquire("thread-1"))
-
-        def failing_destroy() -> None:
-            raise RuntimeError("synthetic deletion timeout")
-
-        sdk.remotes[0].destroy = failing_destroy
+        killed = _record_manager_kills(monkeypatch, live=sdk.remotes[1].id)
+        sdk.remotes[1].destroy_error = RuntimeError("synthetic deletion timeout")
         for thread_id in ("thread-2", "thread-3"):
             with pytest.raises(SandboxCapacityExceededError) as caught:
                 provider.acquire(thread_id)
             assert caught.value.details["transitioning"] == 1
-        assert len(sdk.create_calls) == 1
+        assert len(sdk.create_calls) == 2
         assert provider._reserved_creates == set()
+
+        # A free slot permits another remote for thread-1, but its successful
+        # eviction must not release the slot held by the original remote.
+        provider.delete_thread_storage("busy", user_id=None)
+        provider.release(provider.acquire("thread-1"))
+        provider.acquire("thread-2")
+        with pytest.raises(SandboxCapacityExceededError) as caught:
+            provider.acquire("thread-3")
+        assert caught.value.details["transitioning"] == 1
     finally:
         provider.shutdown()
+    assert killed == [sdk.remotes[1].id]
 
 
 def test_reject_policy_hands_a_failed_reclaim_back_to_the_pool_atomically(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -718,6 +786,8 @@ class _FakeOpenSandboxServer:
         self.commands: list[str] = []
         # Polls a killed sandbox answers "Stopping" before it is gone (None: never).
         self.stopping_polls: int | None = 0
+        self.unlisted: set[str] = set()
+        self.fail_status_once: set[str] = set()
         self.transport = httpx.MockTransport(self._handle)
         self._count = 0
 
@@ -754,24 +824,38 @@ class _FakeOpenSandboxServer:
             return httpx.Response(202, json=self._sandbox_json(sandbox_id, self.sandboxes[sandbox_id]))
         if request.method == "GET" and path == "/v1/sandboxes":
             wanted = dict(item.split("=", 1) for item in request.url.params.get("metadata", "").split("&") if item)
-            items = [self._sandbox_json(key, value) for key, value in self.sandboxes.items() if all(value["metadata"].get(k) == v for k, v in wanted.items())]
+            items = [self._sandbox_json(key, value) for key, value in self.sandboxes.items() if key not in self.unlisted and all(value["metadata"].get(k) == v for k, v in wanted.items())]
             return httpx.Response(200, json={"items": items, "pagination": {"page": 1, "pageSize": 50, "totalItems": len(items), "totalPages": 1, "hasNextPage": False}})
         if len(parts) >= 4 and parts[4:5] == ["endpoints"]:
             return httpx.Response(200, json={"endpoint": "execd.test", "headers": {"x-test-sandbox": parts[3]}})
         sandbox_id = parts[3] if len(parts) > 3 else ""
+        if request.method == "GET" and sandbox_id in self.fail_status_once:
+            self.fail_status_once.remove(sandbox_id)
+            return httpx.Response(503, json={"code": "UNAVAILABLE", "message": "status unavailable"})
         sandbox = self.sandboxes.get(sandbox_id)
         if sandbox is None:
             return httpx.Response(404, json={"code": "NOT_FOUND", "message": "sandbox not found"})
         if request.method == "POST" and parts[4:] == ["renew-expiration"]:
             return httpx.Response(200, json={"expiresAt": "2026-11-30T00:00:00Z"})
         if request.method == "DELETE":
+            if sandbox.pop("timeout_delete", False):
+                raise httpx.ReadTimeout("sandbox deletion timed out", request=request)
+            if sandbox.get("terminate_on_delete"):
+                sandbox["state"] = "Terminated"
+                return httpx.Response(204)
             if sandbox.get("owns_claim"):
                 shutil.rmtree(sandbox["data"])
             sandbox["state"] = "Stopping"
             if self.stopping_polls == 0:
                 del self.sandboxes[sandbox_id]
+            if sandbox.pop("lose_delete_response", False):
+                raise httpx.ReadTimeout("sandbox deletion response lost", request=request)
             return httpx.Response(204)
         if request.method == "GET" and len(parts) == 4:
+            if sandbox.get("status_error"):
+                return httpx.Response(503, json={"code": "UNAVAILABLE", "message": "status unavailable"})
+            if sandbox.pop("status_timeout", False):
+                raise httpx.ReadTimeout("status timed out", request=request)
             if sandbox["state"] == "Stopping" and self.stopping_polls is not None:
                 sandbox["polls"] += 1
                 if sandbox["polls"] > self.stopping_polls:
@@ -788,6 +872,12 @@ class _FakeOpenSandboxServer:
             return httpx.Response(404, json={"code": "UNEXPECTED", "message": request.url.path})
         command = json.loads(request.read())["command"]
         self.commands.append(command)
+        if command == "true" and sandbox.pop("fail_ping", False):
+            raise httpx.ReadTimeout("health check failed", request=request)
+        if command == "true" and sandbox.pop("missing_execd", False):
+            return httpx.Response(404, json={"code": "NOT_FOUND", "message": "command endpoint missing"})
+        if command.startswith("rm ") and sandbox.pop("fail_rm", False):
+            raise httpx.ReadTimeout("upload removal failed", request=request)
         completed = subprocess.run(["sh", "-c", command.replace("/mnt/user-data", str(sandbox["data"]))], capture_output=True, text=True, timeout=30)
         events = [{"type": "stdout", "text": completed.stdout, "timestamp": 1}] if completed.stdout else []
         if completed.returncode == 0:
@@ -896,6 +986,788 @@ def test_thread_workspace_hands_off_the_claim_from_an_earlier_process(opensandbo
     assert stale not in server.sandboxes
     # A sandbox holding another scope's claim is left alone.
     assert server.sandboxes[other]["state"] == "Running"
+
+
+def _evict_with_delete_timeout(provider: OpenSandboxProvider, server: _FakeOpenSandboxServer, thread_id: str = "thread-1") -> str:
+    sandbox_id = provider.acquire(thread_id, user_id="user-1")
+    remote_id = provider._sandboxes[sandbox_id].remote_id
+    provider.release(sandbox_id)
+    server.sandboxes[remote_id]["timeout_delete"] = True
+
+    assert provider._evict_oldest_warm() == sandbox_id
+    assert server.requests.count(("DELETE", f"/v1/sandboxes/{remote_id}")) == 1
+    assert remote_id in provider._pending_deletions[sandbox_id].values()
+    return remote_id
+
+
+@pytest.mark.parametrize("confirmation", ["poll-404", "poll-terminated", "list-terminated"])
+def test_thread_workspace_handoff_frees_the_evicted_slot(opensandbox_server, confirmation: str) -> None:
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}, "replicas": 2, "sandbox_timeout": 0})
+    old = _evict_with_delete_timeout(provider, server)
+    assert provider._replica_count() == (2, 1)
+    if confirmation == "list-terminated":
+        server.sandboxes[old]["state"] = "Terminated"
+    elif confirmation == "poll-terminated":
+        server.sandboxes[old]["terminate_on_delete"] = True
+
+    server.requests.clear()
+    sandbox_id = provider.acquire("thread-1", user_id="user-1")
+    replacement = provider._sandboxes[sandbox_id].remote_id
+    if confirmation == "list-terminated":
+        assert ("DELETE", f"/v1/sandboxes/{old}") not in server.requests
+    else:
+        assert ("GET", f"/v1/sandboxes/{old}") in server.requests
+    if confirmation == "poll-404":
+        assert old not in server.sandboxes
+    else:
+        assert server.sandboxes[old]["state"] == "Terminated"
+    assert {key for key, sandbox in server.sandboxes.items() if sandbox["state"] == "Running"} == {replacement}
+    after_handoff = provider._replica_count()
+
+    provider.release(sandbox_id)
+    provider.acquire("thread-2", user_id="user-1")
+    assert replacement in server.sandboxes
+    assert after_handoff == (2, 1)
+    assert provider._retiring == {} and provider._pending_deletions == {}
+    assert provider._replica_count() == (2, 2)
+
+
+@contextmanager
+def _paused_warm_eviction(provider: OpenSandboxProvider, server: _FakeOpenSandboxServer, remote_id: str, *, idle: bool = False, timeout: bool = False, replace: Callable[[], None] | None = None):
+    """Hold only the first DELETE so a concurrent handoff can reach the same remote."""
+    path = f"/v1/sandboxes/{remote_id}"
+    started, resume, timed_out = threading.Event(), threading.Event(), threading.Event()
+    responses: list[tuple[str, int]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path != path:
+            return server._handle(request)
+        if request.method == "DELETE" and not started.is_set():
+            started.set()
+            assert resume.wait(timeout=10)
+            if timeout:
+                timed_out.set()
+                raise httpx.ReadTimeout("late eviction timeout", request=request)
+        response = server._handle(request)
+        responses.append((request.method, response.status_code))
+        return response
+
+    with pytest.MonkeyPatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+        patch.setattr(server.transport, "handler", handle)
+        if replace is not None:
+            eviction = pool.submit(replace)
+        elif idle:
+            now = time.monotonic() + 10
+            patch.setattr("deerflow.sandbox.warm_pool.time", types.SimpleNamespace(monotonic=lambda: now))
+            eviction = pool.submit(provider._reap_expired_warm, idle_timeout=5)
+        else:
+            eviction = pool.submit(provider._evict_oldest_warm)
+        try:
+            assert started.wait(timeout=5)
+            yield responses
+            assert not eviction.done() and not timed_out.is_set()
+        finally:
+            resume.set()
+            eviction.result(timeout=5)
+        assert timed_out.is_set() == timeout
+
+
+@pytest.mark.parametrize("policy", ["wait", "reject"])
+def test_thread_workspace_handoff_precedes_eviction_timeout(opensandbox_server, policy: str, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO, logger=OpenSandboxProvider.__module__)
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}, "replicas": 2, "sandbox_timeout": 0, "overflow_policy": policy})
+    sandbox_id = provider.acquire("thread-1", user_id="user-1")
+    old = provider._sandboxes[sandbox_id].remote_id
+    provider.release(sandbox_id)
+
+    with _paused_warm_eviction(provider, server, old, idle=policy == "reject", timeout=True) as responses:
+        assert provider._replica_count() == (2, 1)
+        (key,) = provider._retiring
+        in_flight = provider._pending_deletions.get(sandbox_id, {}).copy()
+        assert provider.acquire("thread-1", user_id="user-1") == sandbox_id
+        assert responses == [("DELETE", 204), ("GET", 404)]
+        replacement = provider._sandboxes[sandbox_id].remote_id
+        assert set(server.sandboxes) == {replacement}
+        after_handoff = provider._replica_count()
+
+    after_timeout = provider._replica_count()
+    if policy == "wait":
+        provider.release(sandbox_id)
+    other = provider.acquire("thread-2", user_id="user-1")
+    assert set(server.sandboxes) == {replacement, provider._sandboxes[other].remote_id}
+    assert in_flight == {key: old}
+    assert after_handoff == after_timeout == (2, 1)
+    logs = [record.getMessage() for record in caplog.records if record.name == OpenSandboxProvider.__module__ and "SandboxTimeoutException" in record.getMessage()]
+    assert len(logs) == 1 and sandbox_id in logs[0] and "late eviction timeout" not in logs[0]
+    assert provider._retiring == {} and provider._pending_deletions == {}
+    assert provider._replica_count() == (2, 2)
+    if policy == "reject":
+        with pytest.raises(SandboxCapacityExceededError) as caught:
+            provider.acquire("thread-3", user_id="user-1")
+        assert caught.value.active == 2 and caught.value.transitioning == 0
+        assert len(server.create_bodies) == 3
+
+
+@pytest.mark.parametrize("policy", ["wait", "reject"])
+@pytest.mark.parametrize("timeout", [False, True])
+def test_shutdown_during_eviction_prevents_replacement(opensandbox_server, policy: str, timeout: bool) -> None:
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"replicas": 1, "overflow_policy": policy, "sandbox_timeout": 0})
+    sandbox_id = provider.acquire("thread-1", user_id="user-1")
+    old = provider._sandboxes[sandbox_id].remote_id
+    provider.release(sandbox_id)
+
+    def replace() -> None:
+        with pytest.raises(RuntimeError, match="shut down"):
+            provider.acquire("thread-2", user_id="user-1")
+
+    with _paused_warm_eviction(provider, server, old, timeout=timeout, replace=replace) as responses:
+        provider.shutdown()
+        assert responses == []
+        assert list(provider._pending_deletions[sandbox_id].values()) == [old]
+        assert bool(provider._reserved_creates) == (policy == "reject")
+
+    provider.shutdown()
+    assert len(server.create_bodies) == 1
+    assert [status for method, status in responses if method == "DELETE"] == [204]
+    assert not server.sandboxes and not provider._reserved_creates
+    assert provider._replica_count() == (1, 0)
+    assert provider._retiring == {} and provider._pending_deletions == {}
+
+
+def _thread_delete_client(paths: Paths, provider: OpenSandboxProvider, monkeypatch: pytest.MonkeyPatch):
+    from _router_auth_helpers import make_authed_test_app
+    from fastapi.testclient import TestClient
+
+    from app.gateway.auth.models import User
+    from app.gateway.routers import threads
+    from deerflow.runtime import RunManager
+
+    owner = User(email="thread-owner@example.com", password_hash="x")
+    user_id = str(owner.id)
+    app = make_authed_test_app(user_factory=lambda: owner, bind_current_user=True)
+    app.state.run_manager = RunManager()
+    app.include_router(threads.router)
+    monkeypatch.setattr(threads, "get_paths", lambda: paths)
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_initialized_sandbox_provider", lambda: provider)
+    note = paths.sandbox_work_dir("thread-1", user_id=user_id) / "notes.txt"
+    note.parent.mkdir(parents=True, exist_ok=True)
+    note.write_text("keep until purged", encoding="utf-8")
+    return TestClient(app), user_id, note
+
+
+@pytest.mark.parametrize("policy", ["wait", "reject"])
+@pytest.mark.parametrize("timeout", [False, True])
+def test_thread_delete_retries_after_in_flight_eviction(opensandbox_server, monkeypatch: pytest.MonkeyPatch, policy: str, timeout: bool) -> None:
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"replicas": 1, "overflow_policy": policy, "sandbox_timeout": 0})
+    client, user_id, note = _thread_delete_client(opensandbox_server.paths, provider, monkeypatch)
+    sandbox_id = provider.acquire("thread-1", user_id=user_id)
+    old = provider._sandboxes[sandbox_id].remote_id
+    provider.release(sandbox_id)
+
+    def replace() -> None:
+        if timeout and policy == "reject":
+            with pytest.raises(SandboxCapacityExceededError):
+                provider.acquire("thread-2", user_id=user_id)
+        else:
+            provider.acquire("thread-2", user_id=user_id)
+
+    with client:
+        with _paused_warm_eviction(provider, server, old, timeout=timeout, replace=replace) as responses:
+            response = client.delete("/api/threads/thread-1")
+            assert response.status_code == 503, response.text
+            assert note.read_text(encoding="utf-8") == "keep until purged"
+            assert responses == [] and server.sandboxes[old]["state"] == "Running"
+        assert (old in server.sandboxes) == timeout
+        assert (sandbox_id in provider._pending_deletions) == timeout
+        assert client.delete("/api/threads/thread-1").status_code == 200
+    assert not note.exists() and old not in server.sandboxes
+    assert [status for method, status in responses if method == "DELETE"] == ([] if timeout else [204])
+    assert server.requests.count(("DELETE", f"/v1/sandboxes/{old}")) == 1
+    assert provider._retiring == {} and provider._pending_deletions == {}
+
+
+@pytest.mark.parametrize("operation", ["thread-deletion", "warm-eviction", "manager-retry"])
+@pytest.mark.parametrize(
+    ("outcome", "expected"),
+    [
+        ("success", ["DELETE", 204]),
+        ("not-found", ["DELETE", 404]),
+        ("timeout", ["DELETE", "timeout", "DELETE", 204]),
+        ("lost-response", ["DELETE", "timeout", "DELETE", 404]),
+    ],
+)
+def test_shutdown_during_remote_deletion(opensandbox_server, monkeypatch: pytest.MonkeyPatch, operation: str, outcome: str, expected: list[str | int]) -> None:
+    from opensandbox.exceptions import SandboxTimeoutException
+
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"sandbox_timeout": 0})
+    sandbox_id = provider.acquire("thread-1", user_id="user-1")
+    remote_id = provider._sandboxes[sandbox_id].remote_id
+    if operation == "manager-retry":
+        server.sandboxes[remote_id]["timeout_delete"] = True
+        with pytest.raises(SandboxTimeoutException):
+            provider.delete_thread_storage("thread-1", user_id="user-1")
+        assert server.requests.count(("DELETE", f"/v1/sandboxes/{remote_id}")) == 1
+
+    started, resume = threading.Event(), threading.Event()
+    events: list[str | int] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.method != "DELETE" or request.url.path != f"/v1/sandboxes/{remote_id}":
+            return server._handle(request)
+        events.append("DELETE")
+        if not started.is_set():
+            started.set()
+            assert resume.wait(timeout=10)
+            if outcome == "not-found":
+                del server.sandboxes[remote_id]
+            if outcome in ("timeout", "lost-response"):
+                if outcome == "lost-response":
+                    server._handle(request)
+                events.append("timeout")
+                raise httpx.ReadTimeout("initial DELETE timed out", request=request)
+        response = server._handle(request)
+        events.append(response.status_code)
+        return response
+
+    monkeypatch.setattr(server.transport, "handler", handle)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        if operation != "warm-eviction":
+            deletion = pool.submit(provider.delete_thread_storage, "thread-1", user_id="user-1")
+        else:
+            provider.release(sandbox_id)
+            deletion = pool.submit(provider._evict_oldest_warm)
+        try:
+            assert started.wait(timeout=5)
+            pool.submit(provider.shutdown).result(timeout=5)
+            assert not deletion.done() and events == ["DELETE"]
+            pending = provider._pending_deletions.get(sandbox_id, {}).copy()
+        finally:
+            resume.set()
+        if operation != "warm-eviction" and outcome in ("timeout", "lost-response"):
+            with pytest.raises(SandboxTimeoutException):
+                deletion.result(timeout=5)
+        else:
+            deletion.result(timeout=5)
+
+    assert remote_id not in server.sandboxes
+    assert events == expected
+    assert list(pending.values()) == [remote_id]
+    assert provider._retiring == {} and provider._pending_deletions == {}
+    assert provider._replica_count()[1] == 0
+    provider.shutdown()
+    assert events == expected
+
+
+@pytest.mark.parametrize("lifetime", [0, 14400])
+@pytest.mark.parametrize("terminal", ["404", "Terminated"])
+def test_full_capacity_rechecks_failed_confirmation_on_retry(opensandbox_server, lifetime: int, terminal: str) -> None:
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"replicas": 1, "overflow_policy": "reject", "sandbox_timeout": lifetime})
+    a = provider.acquire("a", user_id="u")
+    old = provider._sandboxes[a].remote_id
+    provider.release(a)
+    server.sandboxes[old]["terminate_on_delete"] = terminal == "Terminated"
+    server.fail_status_once.add(old)
+    server.requests.clear()
+    with pytest.raises(SandboxCapacityExceededError):
+        provider.acquire("b", user_id="u")
+    assert not server.fail_status_once and not provider._reserved_creates
+    assert server.sandboxes.get(old, {}).get("state", "404") == terminal
+    assert list(provider._pending_deletions[a].values()) == [old]
+    assert provider._replica_count() == (1, 1)
+
+    provider.acquire("b", user_id="u")
+    path = f"/v1/sandboxes/{old}"
+    assert server.requests[:4] == [("DELETE", path), ("GET", path), ("GET", path), ("POST", "/v1/sandboxes")]
+    assert not provider._retiring and not provider._pending_deletions
+    assert provider._replica_count() == (1, 1)
+
+
+@pytest.mark.parametrize("race", ["last-slot", "expired-generation", "shutdown"])
+def test_late_capacity_probe_rechecks_current_generation(opensandbox_server, monkeypatch: pytest.MonkeyPatch, race: str) -> None:
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"replicas": 1, "overflow_policy": "reject", "sandbox_timeout": 60 if race == "expired-generation" else 0})
+    now = 100.0
+    monkeypatch.setattr("deerflow.community.opensandbox.provider.time", types.SimpleNamespace(monotonic=lambda: now))
+    old = _evict_with_delete_timeout(provider, server)
+    del server.sandboxes[old]
+    started, resume = threading.Event(), threading.Event()
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        response = server._handle(request)
+        if request.method == "GET" and request.url.path == f"/v1/sandboxes/{old}" and not started.is_set():
+            assert response.status_code == 404
+            started.set()
+            assert resume.wait(timeout=10)
+        return response
+
+    monkeypatch.setattr(server.transport, "handler", handle)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        late = pool.submit(provider.acquire, "late", user_id="user-1")
+        try:
+            assert started.wait(timeout=5)
+            if race == "shutdown":
+                pool.submit(provider.shutdown).result(timeout=5)
+            elif race == "expired-generation":
+                now += 61
+                replacement = pool.submit(_evict_with_delete_timeout, provider, server).result(timeout=5)
+            else:
+                winner = pool.submit(provider.acquire, "winner", user_id="user-1").result(timeout=5)
+            assert not late.done()
+        finally:
+            resume.set()
+        if race == "shutdown":
+            with pytest.raises(RuntimeError, match="shut down"):
+                late.result(timeout=5)
+            assert len(server.create_bodies) == 1 and not server.sandboxes
+        else:
+            with pytest.raises(SandboxCapacityExceededError):
+                late.result(timeout=5)
+            assert len(server.create_bodies) == 2 and provider._replica_count() == (1, 1)
+            if race == "expired-generation":
+                scope = provider._sandbox_id("thread-1", "user-1")
+                assert list(provider._pending_deletions[scope].values()) == [replacement]
+                assert list(provider._retiring.values()) == [now + 60]
+            else:
+                assert set(server.sandboxes) == {provider._sandboxes[winner].remote_id}
+                assert not provider._pending_deletions and not provider._retiring
+        assert not provider._reserved_creates
+
+
+@pytest.mark.parametrize("stage", ["bootstrap", "bootstrap-503", "projection"])
+@pytest.mark.parametrize("workspace", [False, True])
+def test_failed_setup_keeps_the_hard_cap_until_cleanup(opensandbox_server, monkeypatch: pytest.MonkeyPatch, stage: str, workspace: bool) -> None:
+    from opensandbox.exceptions import SandboxTimeoutException
+
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"replicas": 1, "overflow_policy": "reject", "sandbox_timeout": 0, "thread_workspace": {"size": "2Gi"} if workspace else None})
+    server.stopping_polls = 0 if stage == "bootstrap-503" else 2
+    failed = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/command" and not failed:
+            failed.append(request.headers["x-test-sandbox"])
+            if stage == "bootstrap-503":
+                server.fail_status_once.add(failed[0])
+            raise httpx.ReadTimeout("bootstrap command timed out", request=request)
+        return server._handle(request)
+
+    def prepare(sandbox, **kwargs) -> None:
+        if not failed:
+            failed.append(sandbox.remote_id)
+            raise _SkillUploadError("skill projection failed")
+
+    if stage != "projection":
+        monkeypatch.setattr(server.transport, "handler", handle)
+    else:
+        monkeypatch.setattr(provider, "_prepare_new_skill_view", prepare)
+    with pytest.raises(_SkillUploadError if stage == "projection" else SandboxTimeoutException):
+        provider.acquire("a", user_id="u")
+    (old,) = failed
+    assert not provider._reserved_creates and not server.fail_status_once
+    assert provider._replica_count() == (1, int(stage == "bootstrap-503"))
+    b = provider.acquire("b", user_id="u")
+    assert set(server.sandboxes) == {provider._sandboxes[b].remote_id}
+    before_create = server.requests[: server.requests.index(("POST", "/v1/sandboxes"), server.requests.index(("DELETE", f"/v1/sandboxes/{old}")))]
+    assert [method for method, target in before_create if target == f"/v1/sandboxes/{old}"] == ["DELETE"] + ["GET"] * (2 if stage == "bootstrap-503" else 3)
+
+
+@pytest.mark.parametrize("entry", ["direct", "idle", "health", "terminal-ping", "upload", "thread-deletion"])
+@pytest.mark.parametrize("workspace", [False, True])
+def test_reject_policy_confirms_all_warm_retirements(opensandbox_server, monkeypatch: pytest.MonkeyPatch, entry: str, workspace: bool) -> None:
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"replicas": 1, "overflow_policy": "reject", "sandbox_timeout": 0, "thread_workspace": {"size": "2Gi"} if workspace else None})
+    a = provider.acquire("a", user_id="u")
+    old = provider._sandboxes[a].remote_id
+    provider.release(a)
+    server.requests.clear()
+    server.stopping_polls = 2
+    if entry == "idle":
+        now = time.monotonic() + 10
+        monkeypatch.setattr("deerflow.sandbox.warm_pool.time", types.SimpleNamespace(monotonic=lambda: now))
+        provider._reap_expired_warm(idle_timeout=5)
+        assert a not in provider._warm_pool
+    elif entry == "health":
+        server.sandboxes[old]["fail_ping"] = True
+    elif entry == "terminal-ping":
+        server.sandboxes[old]["missing_execd"] = True
+    elif entry == "upload":
+        server.sandboxes[old]["fail_rm"] = True
+        provider.delete_thread_upload("a", "file.txt", user_id="u")
+        assert a not in provider._warm_pool
+    elif entry == "thread-deletion":
+        provider.delete_thread_storage("a", user_id="u")
+
+    replacement = provider.acquire("a" if entry in ("health", "terminal-ping") else "b", user_id="u")
+    assert set(server.sandboxes) == {provider._sandboxes[replacement].remote_id}
+    path = f"/v1/sandboxes/{old}"
+    before_create = server.requests[: server.requests.index(("POST", "/v1/sandboxes"))]
+    assert [method for method, target in before_create if target == path] == ["DELETE", "GET", "GET", "GET"]
+    assert provider._replica_count() == (1, 1)
+    assert not provider._retiring and not provider._pending_deletions
+
+
+def test_reject_policy_waits_for_direct_eviction_before_create(opensandbox_server, monkeypatch: pytest.MonkeyPatch) -> None:
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"replicas": 1, "overflow_policy": "reject", "sandbox_timeout": 0})
+    a = provider.acquire("a", user_id="u")
+    old = provider._sandboxes[a].remote_id
+    provider.release(a)
+    server.stopping_polls = 2
+    server.requests.clear()
+    path = f"/v1/sandboxes/{old}"
+    stopping, resume = threading.Event(), threading.Event()
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        response = server._handle(request)
+        if request.method == "GET" and request.url.path == path and response.status_code == 200:
+            stopping.set()
+            assert resume.wait(timeout=10)
+        return response
+
+    monkeypatch.setattr(server.transport, "handler", handle)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        replacement = pool.submit(provider.acquire, "b", user_id="u")
+        try:
+            assert stopping.wait(timeout=5), server.requests
+            assert not replacement.done() and len(server.create_bodies) == 1
+            assert server.sandboxes[old]["state"] == "Stopping"
+            assert list(provider._pending_deletions[a].values()) == [old]
+            with pytest.raises(SandboxCapacityExceededError) as busy:
+                provider.acquire("c", user_id="u")
+            assert busy.value.transitioning == busy.value.reserved == 1
+        finally:
+            resume.set()
+        b = replacement.result(timeout=5)
+
+    assert server.requests[:5] == [("DELETE", path), ("GET", path), ("GET", path), ("GET", path), ("POST", "/v1/sandboxes")]
+    assert set(server.sandboxes) == {provider._sandboxes[b].remote_id}
+    assert not provider._reserved_creates and not provider._retiring and not provider._pending_deletions
+    assert provider._replica_count() == (1, 1)
+
+
+@pytest.mark.parametrize("outcome", ["stopping", "timeout", "503"])
+def test_reject_policy_retains_unconfirmed_direct_eviction(opensandbox_server, monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"replicas": 1, "overflow_policy": "reject", "sandbox_timeout": 0, "ready_timeout": 1})
+    a = provider.acquire("a", user_id="u")
+    old = provider._sandboxes[a].remote_id
+    provider.release(a)
+    server.stopping_polls = None
+    server.sandboxes[old].update(status_error=outcome == "503", status_timeout=outcome == "timeout")
+    now = 100.0
+
+    def advance(seconds: float) -> None:
+        nonlocal now
+        assert now == 100.0
+        now += seconds
+
+    monkeypatch.setattr("deerflow.community.opensandbox.provider.time", types.SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    monkeypatch.setattr("deerflow.community.opensandbox.provider._HANDOFF_POLL_SECONDS", 1.0)
+    server.requests.clear()
+    for thread_id in ("b", "c"):
+        with pytest.raises(SandboxCapacityExceededError) as busy:
+            provider.acquire(thread_id, user_id="u")
+        assert busy.value.transitioning == 1 and not provider._reserved_creates
+    path = f"/v1/sandboxes/{old}"
+    # The second acquire probes once more, without repeating the DELETE.
+    assert server.requests == [("DELETE", path)] + [("GET", path)] * (3 if outcome == "stopping" else 2)
+    assert server.sandboxes[old]["state"] == "Stopping"
+    assert list(provider._pending_deletions[a].values()) == [old]
+    assert provider._replica_count() == (1, 1)
+    server.stopping_polls = 0
+    provider.delete_thread_storage("a", user_id="u")
+    assert provider._replica_count() == (1, 0) and not provider._pending_deletions
+
+
+@pytest.mark.parametrize("operation", ["wait", "thread-deletion"])
+def test_direct_delete_does_not_poll_outside_hard_cap_eviction(opensandbox_server, operation: str) -> None:
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"replicas": 1, "overflow_policy": "wait", "sandbox_timeout": 0})
+    a = provider.acquire("a", user_id="u")
+    old = provider._sandboxes[a].remote_id
+    provider.release(a)
+    server.requests.clear()
+    if operation == "wait":
+        provider.acquire("b", user_id="u")
+    else:
+        provider.delete_thread_storage("a", user_id="u")
+    assert [(method, path) for method, path in server.requests if path == f"/v1/sandboxes/{old}"] == [("DELETE", f"/v1/sandboxes/{old}")]
+
+
+@pytest.mark.parametrize("workspace", [False, True])
+@pytest.mark.parametrize(("method", "error", "expected"), [("GET", 503, 503), ("GET", "timeout", 503), ("GET", 401, 500), ("DELETE", 503, 500), ("DELETE", "timeout", 500)])
+def test_gateway_distinguishes_pending_confirmation_from_failed_delete(opensandbox_server, monkeypatch: pytest.MonkeyPatch, workspace: bool, method: str, error: int | str, expected: int) -> None:
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"replicas": 1, "overflow_policy": "reject", "sandbox_timeout": 0, "thread_workspace": {"size": "2Gi"} if workspace else None})
+    client, user_id, note = _thread_delete_client(opensandbox_server.paths, provider, monkeypatch)
+    a = provider.acquire("thread-1", user_id=user_id)
+    old = provider._sandboxes[a].remote_id
+    provider.release(a)
+    injected = False
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal injected
+        if not injected and request.method == method and request.url.path == f"/v1/sandboxes/{old}":
+            injected = True
+            if error == "timeout":
+                raise httpx.ReadTimeout("lost response", request=request)
+            return httpx.Response(error, json={"code": "ERROR", "message": "request failed"})
+        return server._handle(request)
+
+    monkeypatch.setattr(server.transport, "handler", handle)
+    with client:
+        response = client.delete("/api/threads/thread-1")
+        assert injected and response.status_code == expected
+        assert note.exists() and (old in server.sandboxes) == (method == "DELETE")
+        assert provider._replica_count() == (1, 1) and list(provider._pending_deletions[a].values()) == [old]
+        assert client.delete("/api/threads/thread-1").status_code == 200
+    assert not note.exists() and not server.sandboxes and not provider._pending_deletions
+
+
+@pytest.mark.parametrize("mode", ["no-workspace", "workspace", "cold-workspace"])
+def test_thread_delete_keeps_local_files_until_hard_cap_purge_is_confirmed(opensandbox_server, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"replicas": 1, "overflow_policy": "reject", "sandbox_timeout": 0, "ready_timeout": 1, "thread_workspace": {"size": "2Gi"} if mode != "no-workspace" else None})
+    client, user_id, note = _thread_delete_client(opensandbox_server.paths, provider, monkeypatch)
+    if mode != "cold-workspace":
+        provider.release(provider.acquire("thread-1", user_id=user_id))
+    server.stopping_polls = None
+    now = 100.0
+
+    def advance(seconds: float) -> None:
+        nonlocal now
+        assert now == 100.0
+        now += seconds
+
+    monkeypatch.setattr("deerflow.community.opensandbox.provider.time", types.SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    monkeypatch.setattr("deerflow.community.opensandbox.provider._HANDOFF_POLL_SECONDS", 1.0)
+    with client:
+        response = client.delete("/api/threads/thread-1")
+        assert response.status_code == 503, response.text
+        (old,) = server.sandboxes
+        a = provider._sandbox_id("thread-1", user_id)
+        assert now == 101.0 and server.sandboxes[old]["state"] == "Stopping"
+        assert note.exists() and list(provider._pending_deletions[a].values()) == [old]
+        with pytest.raises(SandboxCapacityExceededError):
+            provider.acquire("b", user_id=user_id)
+        assert len(server.create_bodies) == 1
+        server.stopping_polls = 0
+        assert client.delete("/api/threads/thread-1").status_code == 200
+    assert not note.exists() and not server.sandboxes
+    if mode != "no-workspace":
+        assert server.requests.count(("DELETE", f"/v1/sandboxes/{old}")) == 1
+    assert provider._replica_count() == (1, 0) and not provider._pending_deletions
+
+
+@pytest.mark.parametrize("unlisted", [False, True])
+def test_full_capacity_allows_only_matching_workspace_handoff(opensandbox_server, unlisted: bool) -> None:
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"replicas": 1, "overflow_policy": "reject", "sandbox_timeout": 0, "thread_workspace": {"size": "2Gi"}})
+    old = _evict_with_delete_timeout(provider, server)
+    if unlisted:
+        server.unlisted.add(old)
+    path = f"/v1/sandboxes/{old}"
+    server.requests.clear()
+    with pytest.raises(SandboxCapacityExceededError):
+        provider.acquire("thread-1", user_id="other-user")
+    assert server.requests == [("GET", path)]
+    assert server.sandboxes[old]["state"] == "Running"
+    server.stopping_polls = 2
+    a = provider.acquire("thread-1", user_id="user-1")
+    assert set(server.sandboxes) == {provider._sandboxes[a].remote_id}
+    before_create = server.requests[: server.requests.index(("POST", "/v1/sandboxes"))]
+    assert before_create.count(("DELETE", path)) == 1
+    assert before_create.count(("GET", path)) >= 4
+    assert not provider._reserved_creates and not provider._retiring and not provider._pending_deletions
+
+
+@pytest.mark.parametrize("outcome", ["stopping", "timeout", "503", "terminated", "404"])
+def test_manager_retry_requires_confirmed_termination(opensandbox_server, monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
+    from opensandbox.exceptions import SandboxApiException, SandboxTimeoutException
+
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"replicas": 1, "overflow_policy": "reject", "sandbox_timeout": 0 if outcome == "stopping" else 60, "ready_timeout": 3})
+    now = 100.0
+
+    def advance(seconds: float) -> None:
+        nonlocal now
+        assert seconds > 0 and now < 113
+        now += seconds
+
+    monkeypatch.setattr("deerflow.community.opensandbox.provider.time", types.SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    monkeypatch.setattr("deerflow.community.opensandbox.provider._HANDOFF_POLL_SECONDS", 1.0)
+    old = _evict_with_delete_timeout(provider, server)
+    expiry = provider._retiring.copy()
+    now = 110.0
+    server.stopping_polls = 2 if outcome == "404" else None
+    if outcome == "terminated":
+        server.sandboxes[old]["terminate_on_delete"] = True
+    elif outcome == "timeout":
+        server.sandboxes[old]["status_timeout"] = True
+    elif outcome == "503":
+        server.sandboxes[old]["status_error"] = True
+
+    server.requests.clear()
+    path = f"/v1/sandboxes/{old}"
+    if outcome in ("terminated", "404"):
+        provider.delete_thread_storage("thread-1", user_id="user-1")
+        assert server.requests == [("DELETE", path)] + [("GET", path)] * (3 if outcome == "404" else 1)
+    else:
+        with pytest.raises(SandboxCapacityExceededError) as pending:
+            provider.delete_thread_storage("thread-1", user_id="user-1")
+        assert server.requests[:2] == [("DELETE", path), ("GET", path)]
+        if outcome == "stopping":
+            assert now == 113.0
+        else:
+            assert isinstance(pending.value.__cause__, SandboxTimeoutException if outcome == "timeout" else SandboxApiException)
+        assert server.sandboxes[old]["state"] == "Stopping"
+        assert provider._retiring == expiry
+        assert list(provider._pending_deletions[provider._sandbox_id("thread-1", "user-1")].values()) == [old]
+        with pytest.raises(SandboxCapacityExceededError) as caught:
+            provider.acquire("thread-2", user_id="user-1")
+        assert caught.value.transitioning == 1 and len(server.create_bodies) == 1
+        server.stopping_polls = 0
+        provider.delete_thread_storage("thread-1", user_id="user-1")
+        assert old not in server.sandboxes
+
+    assert provider._retiring == {} and provider._pending_deletions == {}
+    assert provider._replica_count() == (1, 0)
+    provider.acquire("thread-2", user_id="user-1")
+    assert len(server.create_bodies) == 2
+
+
+def test_failed_manager_retry_keeps_original_expiry(opensandbox_server, monkeypatch: pytest.MonkeyPatch) -> None:
+    from opensandbox.exceptions import SandboxTimeoutException
+
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"sandbox_timeout": 60})
+    sandbox_id = provider.acquire("thread-1", user_id="user-1")
+    remote_id = provider._sandboxes[sandbox_id].remote_id
+    now = 100.0
+    monkeypatch.setattr("deerflow.community.opensandbox.provider.time", types.SimpleNamespace(monotonic=lambda: now))
+    for now in (100, 130):
+        server.sandboxes[remote_id]["timeout_delete"] = True
+        with pytest.raises(SandboxTimeoutException):
+            provider.delete_thread_storage("thread-1", user_id="user-1")
+        assert provider._replica_count()[1] == 1
+    assert server.requests.count(("DELETE", f"/v1/sandboxes/{remote_id}")) == 2
+    now = 160
+    assert provider._replica_count()[1] == 0
+    assert provider._pending_deletions == {}
+
+
+@pytest.mark.parametrize("failure", ["timeout_delete", "lose_delete_response"])
+def test_workspace_handoff_precedes_soft_cap_eviction(opensandbox_server, failure: str) -> None:
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}, "replicas": 2, "sandbox_timeout": 0})
+    a = provider.acquire("a", user_id="user-1")
+    b = provider.acquire("b", user_id="user-1")
+    old_a = provider._sandboxes[a].remote_id
+    healthy_b = provider._sandboxes[b].remote_id
+    provider.release(a)
+    server.sandboxes[old_a][failure] = True
+    provider.acquire("c", user_id="user-1")
+    assert (old_a in server.sandboxes) == (failure == "timeout_delete")
+    assert server.requests.count(("DELETE", f"/v1/sandboxes/{old_a}")) == 1
+    assert list(provider._pending_deletions[a].values()) == [old_a]
+
+    provider.delete_thread_storage("c", user_id="user-1")
+    provider.release(b)
+    assert b in provider._warm_pool and provider._replica_count() == (2, 2)
+    server.requests.clear()
+    assert provider.acquire("a", user_id="user-1") == a
+    new_a = provider._sandboxes[a].remote_id
+    assert set(server.sandboxes) == {healthy_b, new_a}
+    assert ("GET", f"/v1/sandboxes/{old_a}") in server.requests
+    if failure == "lose_delete_response":
+        assert ("DELETE", f"/v1/sandboxes/{old_a}") not in server.requests
+    assert ("DELETE", f"/v1/sandboxes/{healthy_b}") not in server.requests
+    assert provider._retiring == {} and provider._pending_deletions == {}
+    assert provider._replica_count() == (2, 2)
+    assert provider.acquire("b", user_id="user-1") == b
+    assert provider._sandboxes[b].remote_id == healthy_b
+    assert len(server.create_bodies) == 4
+
+
+def test_transient_claim_poll_failure_blocks_create_until_retry(opensandbox_server) -> None:
+    from opensandbox.exceptions import SandboxApiException
+
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}, "sandbox_timeout": 0})
+    old = _evict_with_delete_timeout(provider, server)
+    server.fail_status_once.add(old)
+    server.stopping_polls = 2
+    with pytest.raises(SandboxCapacityExceededError) as pending:
+        provider.acquire("thread-1", user_id="user-1")
+    assert isinstance(pending.value.__cause__, SandboxApiException)
+    assert not server.fail_status_once and server.sandboxes[old]["state"] == "Stopping"
+    assert len(server.create_bodies) == 1 and len(provider._retiring) == 1
+    server.requests.clear()
+    a = provider.acquire("thread-1", user_id="user-1")
+    assert ("DELETE", f"/v1/sandboxes/{old}") not in server.requests
+    assert set(server.sandboxes) == {provider._sandboxes[a].remote_id}
+    assert not provider._retiring and not provider._pending_deletions
+
+
+@pytest.mark.parametrize("status", ["Running", "503", "Unknown"])
+def test_workspace_handoff_blocks_unlisted_holder_until_confirmed(opensandbox_server, status: str) -> None:
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}, "replicas": 2, "sandbox_timeout": 0})
+    old = _evict_with_delete_timeout(provider, server)
+    server.unlisted.add(old)
+    path = f"/v1/sandboxes/{old}"
+    server.requests.clear()
+    if status != "Running":
+        if status == "503":
+            server.fail_status_once.add(old)
+        else:
+            server.sandboxes[old]["state"] = status
+        with pytest.raises(SandboxCapacityExceededError):
+            provider.acquire("thread-1", user_id="user-1")
+        assert server.requests == [("GET", "/v1/sandboxes"), ("GET", path)]
+        assert len(server.create_bodies) == 1 and provider._replica_count() == (2, 1)
+        assert not provider._reserved_creates and not server.fail_status_once
+        server.sandboxes[old]["state"] = "Running"
+        server.requests.clear()
+
+    server.stopping_polls = 2
+    a = provider.acquire("thread-1", user_id="user-1")
+    assert set(server.sandboxes) == {provider._sandboxes[a].remote_id}
+    assert server.requests[:7] == [("GET", "/v1/sandboxes"), ("GET", path), ("DELETE", path), ("GET", path), ("GET", path), ("GET", path), ("POST", "/v1/sandboxes")]
+    assert not provider._retiring and not provider._pending_deletions
+
+
+def test_thread_workspace_handoff_keeps_unconfirmed_generation_for_retry(opensandbox_server) -> None:
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}, "replicas": 3, "sandbox_timeout": 0})
+    unconfirmed = _evict_with_delete_timeout(provider, server)
+    # A live ID with a different claim must not be killed by this handoff.
+    server.sandboxes[unconfirmed]["metadata"]["deer_flow_workspace"] = _claim("other-user", "thread-1")
+    confirmed = _evict_with_delete_timeout(provider, server)
+    other = _evict_with_delete_timeout(provider, server, "other")
+    del server.sandboxes[other]
+    assert provider._replica_count() == (3, 3)
+
+    server.requests.clear()
+    sandbox_id = provider.acquire("thread-1", user_id="user-1")
+    assert ("GET", f"/v1/sandboxes/{unconfirmed}") in server.requests
+    assert ("DELETE", f"/v1/sandboxes/{unconfirmed}") not in server.requests
+    assert ("GET", f"/v1/sandboxes/{other}") not in server.requests
+    assert confirmed not in server.sandboxes
+    assert list(provider._pending_deletions[sandbox_id].values()) == [unconfirmed]
+    assert provider._replica_count() == (3, 3)
+
+    server.requests.clear()
+    provider.shutdown()
+    assert ("DELETE", f"/v1/sandboxes/{other}") in server.requests
+    assert ("DELETE", f"/v1/sandboxes/{unconfirmed}") in server.requests
+    assert ("DELETE", f"/v1/sandboxes/{confirmed}") not in server.requests
 
 
 def test_thread_workspace_does_not_create_beside_a_claim_that_stays_held(opensandbox_server) -> None:
@@ -1050,7 +1922,10 @@ def test_thread_deletion_keeps_the_slot_counted_until_the_remote_is_gone(opensan
     if destroy_fails:
         monkeypatch.setattr(OpenSandboxSandbox, "destroy", lambda self: (_ for _ in ()).throw(RuntimeError("server unavailable")))
 
-    provider.delete_thread_storage("thread-1", user_id="user-1")
+        with pytest.raises(RuntimeError, match="server unavailable"):
+            provider.delete_thread_storage("thread-1", user_id="user-1")
+    else:
+        provider.delete_thread_storage("thread-1", user_id="user-1")
 
     assert len(blocked) == 1
     assert provider._sandboxes == {} and provider._warm_pool == {} and provider._reserved_creates == set()
@@ -1203,6 +2078,11 @@ def test_thread_deletion_without_workspace_retries_failed_remote_termination(mon
             if self.fail_kill:
                 raise manager_error
 
+        def get_sandbox_info(self, remote_id: str):
+            if self.fail_kill:
+                return types.SimpleNamespace(status=types.SimpleNamespace(state="Running"))
+            raise _TerminalApiError("gone", 404)
+
         def close(self) -> None:
             self.closed = True
 
@@ -1225,6 +2105,8 @@ def test_thread_deletion_without_workspace_retries_failed_remote_termination(mon
         assert len(provider._retiring) == 1 and len(provider._pending_deletions[sandbox_id]) == 1
         with pytest.raises(SandboxCapacityExceededError):
             provider.acquire("thread-2", user_id="user-1")
+        probe = _FakeManager.instances.pop()
+        assert probe.closed and not probe.kill_calls
 
         if not_found:
             provider.delete_thread_storage("thread-1", user_id="user-1")
@@ -1245,6 +2127,8 @@ def test_thread_deletion_without_workspace_retries_failed_remote_termination(mon
         with pytest.raises(SandboxCapacityExceededError):
             provider.acquire("thread-2", user_id="user-1")
 
+        probe = _FakeManager.instances.pop()
+        assert probe.closed and not probe.kill_calls
         _FakeManager.fail_kill = False
         provider.delete_thread_storage("thread-1", user_id="user-1")
 

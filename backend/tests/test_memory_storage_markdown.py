@@ -559,13 +559,14 @@ def test_first_agent_load_removes_legacy_per_agent_memory_json(storage: FileMemo
     assert "facts" not in json.loads(user_memory_path.read_text(encoding="utf-8"))
 
 
-def test_lazy_agent_migration_notifies_retrieval_adapter(tmp_path: Path) -> None:
+@pytest.mark.parametrize("first_read", ["load", "get_fact"])
+def test_lazy_agent_migration_notifies_retrieval_adapter(tmp_path: Path, first_read: str) -> None:
     class RecordingRetrieval:
         def __init__(self) -> None:
-            self.upserts: list[str] = []
+            self.upserts: list[tuple[str, str]] = []
 
         def upsert(self, fact, *, scope, path):
-            self.upserts.append(fact["id"])
+            self.upserts.append((scope["agentName"], fact["content"]))
 
         def remove(self, fact_id, *, scope):
             pass
@@ -578,10 +579,19 @@ def test_lazy_agent_migration_notifies_retrieval_adapter(tmp_path: Path) -> None
     memory_path = scoped._get_memory_file_path("agent-a", user_id="alice")
     legacy_path = memory_path.parent / "agents" / "agent-a" / "memory.json"
     legacy_path.parent.mkdir(parents=True)
-    legacy_path.write_text(json.dumps(_memory_with_fact("lazy indexed fact")), encoding="utf-8")
+    # The same ID is valid in both buckets. A first point lookup must preserve both.
+    shared = _memory_with_fact("global fact")
+    original = json.dumps(shared).encode("utf-8")
+    memory_path.write_bytes(original)
+    legacy_path.write_text(json.dumps(_memory_with_fact("agent fact")), encoding="utf-8")
 
-    assert scoped.load("agent-a", user_id="alice")["facts"][0]["content"] == "lazy indexed fact"
-    assert retrieval.upserts == ["fact_01HZZZZZZZZZZZZZZZZZZZZZZZ"]
+    if first_read == "get_fact":
+        fact = scoped.get_fact(shared["facts"][0]["id"], user_id="alice", agent_name="agent-a")
+        assert fact["content"] == "agent fact"
+    assert scoped.load("agent-a", user_id="alice")["facts"][0]["content"] == "agent fact"
+    assert [fact["content"] for fact in scoped.load("__default__", user_id="alice")["facts"]] == ["global fact"]
+    assert memory_path.with_name("memory.json.v1.bak").read_bytes() == original
+    assert retrieval.upserts == [("__default__", "global fact"), ("agent-a", "agent fact")]
 
 
 def test_clear_all_migrates_and_then_removes_unread_legacy_agent_facts(storage: FileMemoryStorage) -> None:

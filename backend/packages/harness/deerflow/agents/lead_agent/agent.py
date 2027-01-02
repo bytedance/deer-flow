@@ -34,6 +34,7 @@ from typing import Any
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import BaseTool
 
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.agents.lead_agent.prompt import apply_prompt_template, has_bash_tool
@@ -51,7 +52,7 @@ from deerflow.agents.middlewares.terminal_response_middleware import TerminalRes
 from deerflow.agents.middlewares.title_middleware import TitleMiddleware
 from deerflow.agents.middlewares.todo_middleware import TodoMiddleware
 from deerflow.agents.middlewares.token_usage_middleware import CompletedSubagentUsageMiddleware, TokenUsageMiddleware
-from deerflow.agents.middlewares.tool_declarations import layer_one_outcome, narrow_declared_tools, verify_declared_tool_view
+from deerflow.agents.middlewares.tool_declarations import collect_declared_tools, layer_one_outcome, narrow_declared_tools, verify_declared_tool_view
 from deerflow.agents.middlewares.tool_error_handling_middleware import build_lead_runtime_middlewares
 from deerflow.agents.middlewares.view_image_middleware import ViewImageMiddleware
 from deerflow.agents.task_continuity.tools import append_task_continuity_tools
@@ -207,11 +208,12 @@ def _append_named_tools_without_conflicts(tools: list, new_tools: list, *, kind:
         existing_names.add(new_tool.name)
 
 
-def _append_memory_tools_without_name_conflicts(tools: list) -> None:
+def _append_memory_tools_without_name_conflicts(tools: list, *, extensions=None) -> None:
     """Append memory tools without dropping unrelated duplicate-named tools."""
     from deerflow.agents.memory.tools import get_memory_tools
 
-    _append_named_tools_without_conflicts(tools, get_memory_tools(), kind="Memory")
+    memory_tools = get_memory_tools(extensions=extensions) if extensions is not None else get_memory_tools()
+    _append_named_tools_without_conflicts(tools, memory_tools, kind="Memory")
 
 
 def _append_project_document_tools_if_pinned(tools: list, cfg: dict) -> None:
@@ -568,9 +570,10 @@ def build_middlewares(
         List of middleware instances.
     """
     resolved_app_config = app_config or get_app_config()
-    from deerflow.extensions import get_agent_build_extensions
+    from deerflow.extensions import get_bound_agent_build_extensions, get_loaded_extensions, resolve_run_extensions
 
-    resolved_extensions = extensions if extensions is not None else get_agent_build_extensions()
+    bound_extensions = extensions if extensions is not None else (resolve_run_extensions((config or {}).get("context")) or get_bound_agent_build_extensions())
+    resolved_extensions = bound_extensions if bound_extensions is not None else get_loaded_extensions()
     runtime_middleware_kwargs = {
         "app_config": resolved_app_config,
         "lazy_init": True,
@@ -612,6 +615,7 @@ def build_middlewares(
             agent_name=agent_name,
             app_config=resolved_app_config,
             memory_enabled=memory_enabled,
+            **({"extensions": bound_extensions} if bound_extensions is not None else {}),
         )
     )
 
@@ -696,12 +700,13 @@ def build_middlewares(
         if should_use_memory_tools(resolved_app_config.memory):
             from deerflow.agents.memory.manager import backend_requires_passive_writes_in_tool_mode
 
-            if backend_requires_passive_writes_in_tool_mode(resolved_app_config.memory.manager_class):
+            if backend_requires_passive_writes_in_tool_mode(resolved_app_config.memory.manager_class, extensions=resolved_extensions):
                 middlewares.append(
                     MemoryMiddleware(
                         agent_name=agent_name,
                         memory_config=resolved_app_config.memory,
                         pii_redaction_config=getattr(resolved_app_config, "pii_redaction", None),
+                        **({"extensions": bound_extensions} if bound_extensions is not None else {}),
                     )
                 )
         else:
@@ -712,6 +717,7 @@ def build_middlewares(
                     agent_name=agent_name,
                     memory_config=resolved_app_config.memory,
                     pii_redaction_config=getattr(resolved_app_config, "pii_redaction", None),
+                    **({"extensions": bound_extensions} if bound_extensions is not None else {}),
                 )
             )
 
@@ -1006,6 +1012,7 @@ def assemble_lead_agent(
     *,
     app_config: AppConfig | None = None,
     skill_storage: SkillStorage | None = None,
+    prerequisite_tool: BaseTool | None = None,
 ) -> LeadAgentAssembly:
     """Return the compiled lead graph together with its assembly descriptor.
 
@@ -1045,6 +1052,8 @@ def assemble_lead_agent(
     # configurable key must not recompile the channel table either).
     freeze_checkpoint_snapshot_frequency(runtime_app_config.database.checkpoint_delta.snapshot_frequency)
     inject_checkpoint_mode(config, mode)
+    if prerequisite_tool is not None:
+        return _assemble_lead_agent(config, app_config=runtime_app_config, skill_storage=skill_storage, prerequisite_tool=prerequisite_tool)
     return _assemble_lead_agent(config, app_config=runtime_app_config, skill_storage=skill_storage)
 
 
@@ -1195,6 +1204,7 @@ def _assemble_lead_agent(
     *,
     app_config: AppConfig,
     skill_storage: SkillStorage | None = None,
+    prerequisite_tool: BaseTool | None = None,
 ) -> LeadAgentAssembly:
     # Lazy import to avoid circular dependency
     from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
@@ -1205,6 +1215,7 @@ def _assemble_lead_agent(
     from deerflow.tools import get_available_tools
     from deerflow.tools.builtins import setup_agent, update_agent
     from deerflow.tools.builtins.batch_task_tool import restrict_batch_continuation
+    from deerflow.tools.builtins.list_tool_artifacts_tool import make_list_tool_artifacts_tool
     from deerflow.tools.builtins.tool_search import assemble_deferred_tools, build_mcp_routing_middleware, get_mcp_routing_hints_prompt_section
     from deerflow.tools.conversation import CONVERSATION_READER_CONTEXT_KEY
 
@@ -1239,6 +1250,8 @@ def _assemble_lead_agent(
     )
     max_total_subagents = effective_total_subagents_per_run(cfg.get("max_total_subagents"), resolved_app_config)
     is_bootstrap = cfg.get("is_bootstrap", False)
+    if prerequisite_tool is not None and (not is_coordination_worker_context(runtime_context) or cfg.get("is_subagent") or is_bootstrap):
+        raise PermissionError("Artifact handoff requires a coordination worker")
     interaction_policy = resolve_run_interaction_policy(config)
     non_interactive = not interaction_policy.allows_clarification
     # The live host capability never comes from checkpoint-configurable data.
@@ -1458,7 +1471,13 @@ def _assemble_lead_agent(
         if skill_setup.describe_skill_tool:
             authorization_candidates.append(skill_setup.describe_skill_tool)
         if memory_enabled and should_use_memory_tools(resolved_app_config.memory):
-            _append_memory_tools_without_name_conflicts(authorization_candidates)
+            from deerflow.extensions import get_bound_agent_build_extensions, resolve_run_extensions
+
+            memory_tool_extensions = resolve_run_extensions(runtime_context) or get_bound_agent_build_extensions()
+            if memory_tool_extensions is not None:
+                _append_memory_tools_without_name_conflicts(authorization_candidates, extensions=memory_tool_extensions)
+            else:
+                _append_memory_tools_without_name_conflicts(authorization_candidates)
         _append_project_document_tools_if_pinned(authorization_candidates, cfg)
         append_task_continuity_tools(authorization_candidates, resolved_app_config)
         configured_tool_ids = {id(tool) for tool in configured_tools}
@@ -1636,21 +1655,36 @@ def _assemble_lead_agent(
     if background_tools:
         raw_tools = [tool for tool in raw_tools if tool.name != "cancel_background_task"]
         extra_tools.extend(background_tools)
+    if prerequisite_tool is not None:
+        extra_tools.append(prerequisite_tool)
     configured_tools = restrict_batch_continuation(raw_tools, available=batch_continuation_available) + extra_tools
     configured_tools = [tool for tool in configured_tools if tool.name not in interaction_policy.disabled_tool_names]
     authorization_candidates = [*configured_tools]
     if skill_setup.describe_skill_tool:
         authorization_candidates.append(skill_setup.describe_skill_tool)
     if memory_enabled and should_use_memory_tools(resolved_app_config.memory):
-        _append_memory_tools_without_name_conflicts(authorization_candidates)
+        from deerflow.extensions import get_bound_agent_build_extensions, resolve_run_extensions
+
+        memory_tool_extensions = resolve_run_extensions(runtime_context) or get_bound_agent_build_extensions()
+        if memory_tool_extensions is not None:
+            _append_memory_tools_without_name_conflicts(authorization_candidates, extensions=memory_tool_extensions)
+        else:
+            _append_memory_tools_without_name_conflicts(authorization_candidates)
     _append_project_document_tools_if_pinned(authorization_candidates, cfg)
     append_task_continuity_tools(authorization_candidates, resolved_app_config)
+    artifact_config = resolved_app_config.tool_artifacts
+    artifact_listing = None
+    if not cfg.get("is_subagent") and artifact_config.enabled and artifact_config.inject_model_context and artifact_config.resolve_handles_in_args:
+        artifact_listing = make_list_tool_artifacts_tool(resolved_app_config.pii_redaction, tool_output=getattr(resolved_app_config, "tool_output", None))
+        _append_named_tools_without_conflicts(authorization_candidates, [artifact_listing], kind="Built-in")
     configured_tool_ids = {id(tool) for tool in configured_tools}
     authorized_tools, _authz_provider = apply_tool_authorization(
         authorization_candidates,
         context=cfg,
         app_config=resolved_app_config,
     )
+    if prerequisite_tool is not None and not any(tool is prerequisite_tool for tool in authorized_tools):
+        raise PermissionError("Artifact handoff tool is not authorized")
     layer_one = layer_one_outcome(authorization_candidates, authorized_tools)
     configured_tools = [tool for tool in authorized_tools if id(tool) in configured_tool_ids]
     late_tools = [tool for tool in authorized_tools if id(tool) not in configured_tool_ids]
@@ -1720,6 +1754,15 @@ def _assemble_lead_agent(
     )
     bound_middlewares = normalize_middleware_state_schemas(middlewares, mode)
     verify_declared_tool_view(bound_middlewares, authorized_names=declared_authorized)
+    if prerequisite_tool is not None:
+        candidates = [*authorization_candidates, *collect_declared_tools(bound_middlewares)]
+        if any(tool is not prerequisite_tool and tool.name == prerequisite_tool.name for tool in candidates):
+            raise ValueError(f"Conflicting tool name: {prerequisite_tool.name}")
+    if artifact_listing is not None and any(tool is artifact_listing for tool in final_tools):
+        # LangChain gives explicit tools precedence. Yield only the built-in
+        # fallback to a declaration covered by the same name-based verdict.
+        if any(getattr(tool, "name", getattr(tool, "__name__", None)) == artifact_listing.name for middleware in bound_middlewares for tool in getattr(middleware, "tools", ())):
+            final_tools = [tool for tool in final_tools if tool is not artifact_listing]
     lead_recursion_limit = _resolve_lead_recursion_limit(resolved_app_config, bound_middlewares, config)
     graph = create_agent(
         model=chat_model,

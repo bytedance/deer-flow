@@ -26,10 +26,10 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 import pytest_asyncio
-from langgraph_sdk.errors import ConflictError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.channels.dedupe_store import MemoryInboundDedupeStore
+from app.channels.gateway_client import ChannelGatewayClient, GatewayConflictError
 from app.channels.manager import ALREADY_ADMITTED_MESSAGE, THREAD_BUSY_MESSAGE, ChannelManager
 from app.channels.message_bus import InboundMessage, MessageBus, OutboundMessage
 from app.channels.store import JsonChannelStore, SqlChannelStore
@@ -53,6 +53,7 @@ def _manager(*, dedupe: MemoryInboundDedupeStore | None = None, store=None, get_
 
 def _client(thread_id: str = "thread-1") -> MagicMock:
     client = MagicMock()
+    client.aclose = AsyncMock()
     client.threads.create = AsyncMock(return_value={"thread_id": thread_id})
     client.threads.update = AsyncMock(return_value={"thread_id": thread_id})
     client.threads.get = AsyncMock(return_value={"thread_id": thread_id})
@@ -358,47 +359,32 @@ async def test_reused_stream_with_a_replay_gap_replies_from_thread_state():
 
 
 @pytest.mark.parametrize(
-    "detail",
+    "detail,admitted",
     [
-        "Idempotency-Key already used with a different request",
-        "Run 3f2a is not active on this worker and cannot be streamed",
+        ("Idempotency-Key already used with a different request", True),
+        ("Run 3f2a is not active on this worker and cannot be streamed", True),
+        ("Thread thread-1 already has an active run", False),
     ],
-    ids=["input-mismatch", "foreign-active-run"],
+    ids=["input-mismatch", "foreign-active-run", "busy-thread"],
 )
-async def test_conflict_from_an_admitted_keyed_run_is_not_reported_as_a_busy_thread(detail):
-    """A 409 that names the keyed run (re-ingested attachments changed the
-    input; the run is live on a peer) means the message was already admitted:
-    keep the key and do not tell the user to retry."""
+async def test_wait_conflict_keeps_the_key_only_for_an_already_admitted_run(detail, admitted):
     msg = _slack()
     dedupe = MemoryInboundDedupeStore()
     manager = _manager(dedupe=dedupe)
-    manager._client = client = _client()
-    request = httpx.Request("POST", "http://gateway/api/threads/thread-1/runs/wait")
-    client.runs.wait = AsyncMock(side_effect=ConflictError(detail, response=httpx.Response(409, request=request), body={"detail": detail}))
     sent = _outbounds(manager)
     assert await manager._is_duplicate_inbound(msg) is False
 
-    await manager._handle_message(msg)
+    def respond(request):
+        if request.url.path == "/api/threads/thread-1/runs/wait":
+            return httpx.Response(409, json={"detail": detail})
+        return httpx.Response(200, json={"thread_id": "thread-1"})
 
-    assert [out.text for out in sent] == [ALREADY_ADMITTED_MESSAGE]
-    assert ChannelManager._inbound_dedupe_key(msg) in dedupe._store
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="http://gateway/api") as http:
+        manager._client = ChannelGatewayClient(http)
+        await manager._handle_message(msg)
 
-
-async def test_busy_thread_conflict_keeps_its_reply_and_releases_the_key():
-    msg = _slack()
-    dedupe = MemoryInboundDedupeStore()
-    manager = _manager(dedupe=dedupe)
-    manager._client = client = _client()
-    request = httpx.Request("POST", "http://gateway/api/threads/thread-1/runs/wait")
-    detail = "Thread thread-1 already has an active run"
-    client.runs.wait = AsyncMock(side_effect=ConflictError(detail, response=httpx.Response(409, request=request), body={"detail": detail}))
-    sent = _outbounds(manager)
-    assert await manager._is_duplicate_inbound(msg) is False
-
-    await manager._handle_message(msg)
-
-    assert [out.text for out in sent] == [THREAD_BUSY_MESSAGE]
-    assert ChannelManager._inbound_dedupe_key(msg) not in dedupe._store
+    assert [out.text for out in sent] == [ALREADY_ADMITTED_MESSAGE if admitted else THREAD_BUSY_MESSAGE]
+    assert (ChannelManager._inbound_dedupe_key(msg) in dedupe._store) is admitted
 
 
 @pytest.mark.parametrize(("status", "watched"), [("pending", True), ("running", True), ("success", False), ("error", False)])
@@ -436,9 +422,8 @@ async def test_redelivery_after_new_rebinds_the_conversation_meets_the_admitted_
         dedupe = MemoryInboundDedupeStore()  # the dedupe window expired
         redelivery = _manager(dedupe=dedupe, store=store)
         redelivery._client = client = _client("thread-unused")
-        request = httpx.Request("POST", "http://gateway/api/threads/thread-new/runs/wait")
         detail = "Idempotency-Key already used with a different request"
-        client.runs.wait = AsyncMock(side_effect=ConflictError(detail, response=httpx.Response(409, request=request), body={"detail": detail}))
+        client.runs.wait = AsyncMock(side_effect=GatewayConflictError(httpx.Response(409, json={"detail": detail})))
         sent = _outbounds(redelivery)
         assert await redelivery._is_duplicate_inbound(msg) is False
 

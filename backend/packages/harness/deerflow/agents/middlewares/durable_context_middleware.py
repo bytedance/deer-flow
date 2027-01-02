@@ -40,6 +40,7 @@ import posixpath
 import re
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import replace
+from functools import partial
 from html import escape, unescape
 from itertools import chain
 from typing import TypeGuard, override
@@ -57,13 +58,12 @@ from deerflow.agents.middlewares.delegation_ledger import extract_delegations
 from deerflow.agents.middlewares.message_utils import insert_after_leading_system_messages, is_genuine_user_message
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_content, redact_text
 from deerflow.agents.middlewares.skill_context import extract_skills, render_skill_context_entry
-from deerflow.agents.middlewares.tool_call_args import pair_tool_call_results, without_response_chain_id
+from deerflow.agents.middlewares.tool_call_args import pair_tool_call_results, response_chain_id, without_response_chain_id
 from deerflow.agents.task_continuity.state import normalize_task_history, normalize_task_notes
 from deerflow.agents.thread_state import _DELEGATION_LEDGER_MAX_ENTRIES, TERMINAL_STATUSES, delegation_key, find_delegation_key
 from deerflow.config.pii_redaction_config import PiiRedactionConfig
 from deerflow.config.summarization_config import DEFAULT_SKILL_FILE_READ_TOOL_NAMES
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH
-from deerflow.models.response_errors import STREAM_TRUNCATED_METADATA_KEY
 from deerflow.runtime.context_keys import CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY
 from deerflow.tools import artifact_registry
 
@@ -432,25 +432,6 @@ def _recorded_wire_digest(message: object) -> str | None:
     return raw if isinstance(raw, str) else None
 
 
-def _response_chain_id(message: object) -> str | None:
-    """The OpenAI response id a message can chain to, if any.
-
-    A streamed reply that was cut before completion still carries its response
-    id, but the length guard removes that id before the message is persisted.
-    Treat it as unusable here so a replay does not persist a digest against a
-    chain id that will not survive into the next request.
-    """
-    if not isinstance(message, AIMessage):
-        return None
-    metadata = message.response_metadata
-    if not isinstance(metadata, Mapping):
-        return None
-    if metadata.get(STREAM_TRUNCATED_METADATA_KEY) is True:
-        return None
-    response_id = metadata.get("id")
-    return response_id if isinstance(response_id, str) and response_id.startswith("resp_") else None
-
-
 def _has_response_chain(messages: list[AnyMessage]) -> bool:
     """True when a message still carries an OpenAI ``resp_`` response id.
 
@@ -458,7 +439,7 @@ def _has_response_chain(messages: list[AnyMessage]) -> bool:
     that follow it. Anything inserted before the chained reply (the frozen
     anchor after the system prompt) is therefore never sent on that request.
     """
-    return any(_response_chain_id(message) is not None for message in messages)
+    return any(response_chain_id(message) is not None for message in messages)
 
 
 def _has_stale_response_chain(messages: list[AnyMessage]) -> bool:
@@ -481,15 +462,15 @@ def _response_establishes_chain(response: object) -> bool:
     if isinstance(response, ExtendedModelResponse):
         return _response_establishes_chain(response.model_response)
     if isinstance(response, AIMessage):
-        return _response_chain_id(response) is not None
+        return response_chain_id(response) is not None
     result = getattr(response, "result", None)
-    return isinstance(result, (list, tuple)) and any(_response_chain_id(message) is not None for message in result)
+    return isinstance(result, (list, tuple)) and any(response_chain_id(message) is not None for message in result)
 
 
 def _mark_response_chain_stale(response: object) -> object:
     """Mark a reply that established no chain so the next request replays."""
     if isinstance(response, AIMessage):
-        if _response_chain_id(response) is not None:
+        if response_chain_id(response) is not None:
             return response
         metadata = dict(response.response_metadata) if isinstance(response.response_metadata, Mapping) else {}
         metadata[_DURABLE_CONTEXT_CHAIN_STALE_KEY] = True
@@ -1021,16 +1002,8 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             active_result_refs = {ref for message in messages if isinstance(message, ToolMessage) for ref in (message.id, message.tool_call_id) if ref}
         artifacts = []
         if self._inject_tool_artifacts:
-            for entry in state.get("tool_artifacts") or []:
-                if not isinstance(entry, dict):
-                    continue
-                # Redact raw labels before HTML escaping; state and real_ref
-                # remain intact for server-side resolution. Handles are generated.
-                projected = dict(entry)
-                for field in ("display_name", "artifact_type", "tool_name", "mime_type"):
-                    if isinstance(projected.get(field), str):
-                        projected[field] = redact_text(projected[field], self._pii_redaction_config)
-                artifacts.append(projected)
+            redact = partial(redact_text, config=self._pii_redaction_config)
+            artifacts = [artifact_registry.project_artifact_labels(entry, redact) for entry in state.get("tool_artifacts") or [] if isinstance(entry, dict)]
         return _render_durable_sections(
             redact_text(state.get("summary_text"), self._pii_redaction_config),
             state.get("delegations") or [],

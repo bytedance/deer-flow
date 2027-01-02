@@ -7,12 +7,8 @@ import json
 import logging
 import math
 import os
-import subprocess
-import sys
-import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from deerflow_extension_api import (
@@ -32,6 +28,7 @@ from deerflow.models import create_chat_model
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.trace_context import ensure_trace_context
 from deerflow.tracing import inject_langfuse_metadata
+from deerflow.utils.model_schema import validate_model_schema
 
 logger = logging.getLogger(__name__)
 _MESSAGE_TYPES = {"system": SystemMessage, "user": HumanMessage, "assistant": AIMessage}
@@ -45,64 +42,14 @@ class _Invocation:
 
 
 async def _schema_validator(schema_json, content=None):
-    """Run CPU-bound JSON Schema work outside the Gateway process/GIL.
-
-    A dedicated pipe-I/O thread also works with Windows' selector loop and cannot
-    be starved by sync providers occupying asyncio's default executor. Admission
-    bounds both these threads and child processes. Cancellation kills and reaps
-    the child before this call releases its slot.
-    """
-    loop = asyncio.get_running_loop()
-    finished = loop.create_future()
-    cancelled = threading.Event()
-    payload = schema_json + "\n"
-    if content is not None:
-        payload += json.dumps(content) + "\n"
-
-    def work():
-        status = b""
-        try:
-            options = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
-            with subprocess.Popen(
-                [sys.executable, "-I", str(Path(__file__).with_name("model_schema_worker.py"))],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                **options,
-            ) as process:
-                try:
-                    data = payload.encode("utf-8")
-                    while not cancelled.is_set():
-                        try:
-                            status, _ = process.communicate(data, timeout=0.05)
-                            break
-                        except subprocess.TimeoutExpired:
-                            data = None  # communicate retains pending input for the next poll.
-                finally:
-                    if process.poll() is None:
-                        process.kill()
-                    process.communicate()
-        except Exception:
-            pass  # Only fixed validation status crosses the public error boundary.
-        finally:
-            loop.call_soon_threadsafe(finished.set_result, status.split())
-
-    threading.Thread(target=work, name="extension-schema-validation", daemon=True).start()
-    interrupted = False
-    while not finished.done():
-        try:
-            await asyncio.shield(finished)
-        except asyncio.CancelledError:
-            interrupted = True
-            cancelled.set()
-    if interrupted:
-        raise asyncio.CancelledError
-    status = finished.result()
+    try:
+        if await validate_model_schema(schema_json, content):
+            return
+    except RuntimeError:
+        pass
     if content is None:
-        if status != [b"ready"]:
-            raise ModelInvocationFailed("response_schema must be a valid inline Draft 2020-12 object schema")
-    elif status != [b"ready", b"valid"]:
-        raise ModelOutputValidationError("Model output did not match response_schema")
+        raise ModelInvocationFailed("response_schema must be a valid inline Draft 2020-12 object schema")
+    raise ModelOutputValidationError("Model output did not match response_schema")
 
 
 def _usage(metadata):

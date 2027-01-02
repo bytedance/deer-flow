@@ -556,7 +556,7 @@ def test_config_change_during_initialization_reconciles_in_place_for_same_server
 
     # The pool must stay real (its binding epochs are reconciled in place), so
     # replace only the transport that would spawn ``npx``.
-    monkeypatch.setattr("langchain_mcp_adapters.sessions.create_session", FakeSessionCm)
+    monkeypatch.setattr("deerflow.mcp.session.create_session", FakeSessionCm)
 
     real_reset_session_pool = session_pool_module.reset_session_pool
     real_reset_session_pool()

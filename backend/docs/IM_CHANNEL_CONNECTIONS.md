@@ -119,7 +119,7 @@ sequenceDiagram
     participant Worker as Provider worker
     participant Bus as MessageBus<br/>bounded admission + queue
     participant Mgr as ChannelManager<br/>fixed worker pool
-    participant Client as langgraph_sdk<br/>async client
+    participant Client as ChannelGatewayClient
     participant Gateway as Gateway<br/>/api/* routers
 
     Platform->>Worker: inbound chat message<br/>(resolved to connection_id + owner_user_id)
