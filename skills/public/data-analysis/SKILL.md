@@ -73,6 +73,10 @@ This returns:
 - Row count per sheet/file
 - Sample data (first 5 rows)
 
+If duplicate headers prevent an `.xlsx` sheet from loading, repeated names
+receive numeric suffixes. For example, `Amount`, `Amount`, `Amount_1` become
+`Amount`, `Amount_2`, `Amount_1`. Use the column names shown by `inspect`.
+
 CSV columns that look like integers in the initial sample are checked for
 fractions in later rows. If fractions appear, the column stays as text when
 large integers and fractions together need more than DuckDB's 38 decimal

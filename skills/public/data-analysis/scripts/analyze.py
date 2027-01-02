@@ -20,7 +20,7 @@ import tempfile
 import uuid
 from collections import Counter
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from decimal import Decimal
 from pathlib import Path
 
@@ -43,7 +43,7 @@ except ImportError:
     ) from None
 
 try:
-    import openpyxl  # noqa: F401
+    import openpyxl
 except ImportError:
     raise SystemExit(
         "Missing openpyxl. Prepare this Python environment with: python -m pip install duckdb openpyxl"
@@ -294,6 +294,47 @@ def load_files(
     return table_map, complete
 
 
+def _xlsx_column_aliases(sheet) -> str:
+    """Name duplicate fields by position while leaving type inference to st_read."""
+    from openpyxl.xml.constants import MAX_COLUMN
+
+    # Incorrect worksheet dimensions can truncate the header.
+    sheet.reset_dimensions()
+    with closing(sheet.iter_rows(max_row=1, values_only=True)) as rows:
+        header = next(rows, ())
+
+    # The spatial reader prepends a row id. Give explicit headers priority over
+    # both that id and the FieldN names it generates for blank cells.
+    labels = [""] + ["" if value is None else str(value) for value in header]
+    # DuckDB compares identifiers without case only for ASCII letters.
+    fold = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+    reserved = {label.translate(fold) for label in labels if label}
+
+    # Trailing empty cells can be absent from the XML. Alias through the last
+    # possible FieldN collision. DuckDB ignores aliases past the actual fields.
+    for key in reserved:
+        if match := re.fullmatch(r"field([1-9][0-9]{0,4})", key):
+            index = int(match[1])
+            if len(labels) <= index <= MAX_COLUMN:
+                labels.extend([""] * (index + 1 - len(labels)))
+
+    used = set()
+    next_suffix = {}
+    aliases = []
+    for index, label in enumerate(labels):
+        name = label or (f"Field{index}" if index else "OGC_FID")
+        key = name.translate(fold)
+        if key in used or (not label and key in reserved):
+            suffix = next_suffix.get(key, 1)
+            while f"{key}_{suffix}" in reserved or f"{key}_{suffix}" in used:
+                suffix += 1
+            next_suffix[key] = suffix + 1
+            name = f"{name}_{suffix}"
+        used.add(name.translate(fold))
+        aliases.append(_quote_identifier(name))
+    return ", ".join(aliases)
+
+
 def _load_excel(
     con: duckdb.DuckDBPyConnection, file_path: str, table_map: dict[str, str]
 ) -> bool:
@@ -302,28 +343,35 @@ def _load_excel(
         return _load_legacy_excel(con, file_path, table_map)
 
     con.execute("INSTALL spatial; LOAD spatial;")
-    import openpyxl
+    with closing(
+        openpyxl.load_workbook(file_path, read_only=True, data_only=True)
+    ) as wb:
+        return _load_xlsx_sheets(con, file_path, table_map, wb)
 
-    wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
-    sheet_names = wb.sheetnames
-    wb.close()
 
+def _load_xlsx_sheets(
+    con: duckdb.DuckDBPyConnection, file_path: str, table_map: dict[str, str], wb
+) -> bool:
     complete = True
-    for sheet_name in sheet_names:
+    for sheet_name in wb.sheetnames:
         alias, table_name = _allocate_table_names(sheet_name, table_map)
 
         try:
-            con.execute(
-                f"""
+            sql = f"""
                 CREATE TABLE {_quote_identifier(table_name)} AS
                 SELECT * FROM st_read(
                     ?,
                     layer = ?,
                     open_options = ['HEADERS=FORCE', 'FIELD_TYPES=AUTO']
                 )
-            """,
-                [file_path, sheet_name],
-            )
+            """
+            try:
+                con.execute(sql, [file_path, sheet_name])
+            except duckdb.BinderException as exc:
+                if 'table "st_read" has duplicate column name' not in str(exc):
+                    raise
+                aliases = _xlsx_column_aliases(wb[sheet_name])
+                con.execute(f"{sql} AS sheet({aliases})", [file_path, sheet_name])
             table_map[alias] = table_name
             row_count = con.execute(
                 f"SELECT COUNT(*) FROM {_quote_identifier(table_name)}"

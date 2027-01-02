@@ -235,6 +235,35 @@ def test_excel_duplicate_sheet_names_keep_their_data(analysis, tmp_path):
         assert output.splitlines()[2].replace(" ", "") == "1|2"
 
 
+def test_excel_duplicate_headers_keep_values_under_their_own_names(analysis, tmp_path):
+    extension_dir = os.environ.get("DEERFLOW_TEST_SPATIAL_DIRECTORY")
+    if not extension_dir:
+        pytest.skip("set DEERFLOW_TEST_SPATIAL_DIRECTORY for real Excel integration")
+    import openpyxl
+
+    path = tmp_path / "sales.xlsx"
+    # Streaming writers can omit both trailing empty cells and sheet dimensions.
+    workbook = openpyxl.Workbook(write_only=True)
+    sheet = workbook.create_sheet("Codes")
+    sheet.append(["OGC_FID", None, "Field2", "É", "é", "Field7", None])
+    sheet.append([101, 102, 103, 104, 105, 106, 107])
+    sheet = workbook.create_sheet("Sales")
+    sheet.append(["Amount", "amount", "Amount_1", 'Tax "A"', 'Tax "A"'])
+    sheet.append([10, 20, 30, 40, 50])
+    workbook.save(path)
+    workbook.close()
+
+    with duckdb.connect(config={"extension_directory": extension_dir}) as con:
+        con.execute("LOAD spatial")
+        assert analysis["_load_excel"](con, str(path), {})
+        assert con.execute(
+            'SELECT Amount, amount_2, Amount_1, "Tax ""A""", "Tax ""A""_1" FROM Sales'
+        ).fetchall() == [(10, 20, 30, 40, 50)]
+        assert con.execute(
+            'SELECT OGC_FID_1, OGC_FID, Field2_1, Field2, "É", "é", Field7, Field7_1 FROM Codes'
+        ).fetchall() == [(2, 101, 102, 103, 104, 105, 106, 107)]
+
+
 def test_cli_cache_reopen_and_reorder_select_the_requested_sources(
     analysis, tmp_path, monkeypatch, capsys, caplog
 ):
