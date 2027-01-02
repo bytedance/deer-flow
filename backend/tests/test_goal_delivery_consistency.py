@@ -34,6 +34,7 @@ async def _run_goal_delivery(
     *,
     produce=True,
     present_on_turn=None,
+    present_path=OUTPUT_PATH,
     verdicts=(True,),
     fail_receipt=False,
     during_evaluation=None,
@@ -157,12 +158,12 @@ async def _run_goal_delivery(
         if present_on_turn == turn:
             tool_id = f"present-{turn}"
             tool_name = "present_shared_artifact" if shared_handoff else "present_files"
-            ai = AIMessage(content="", tool_calls=[{"id": tool_id, "name": tool_name, "args": {"filepaths": [OUTPUT_PATH]}}])
+            ai = AIMessage(content="", tool_calls=[{"id": tool_id, "name": tool_name, "args": {"filepaths": [present_path]}}])
             runtime = SimpleNamespace(state={**state, "thread_data": {"outputs_path": str(output_dir)}}, context=context, config=config)
             if shared_handoff:
                 command = handoff_module.present_shared_artifact.func(runtime=runtime, origin_thread_id="worker", path=OUTPUT_PATH, sha256=handoff_digest, tool_call_id=tool_id)
             else:
-                command = present_file_tool.func(runtime=runtime, filepaths=[OUTPUT_PATH], tool_call_id=tool_id)
+                command = present_file_tool.func(runtime=runtime, filepaths=[present_path], tool_call_id=tool_id)
             journal = context["__run_journal"]
             journal._remember_current_run_tool_calls(ai, caller="lead_agent")
             journal.on_tool_end(command, run_id=uuid4())
@@ -244,9 +245,12 @@ async def test_delivery_failure_preserves_satisfied_goal_without_continuing(tmp_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("produce,present_on_turn", [(True, 1), (False, None)])
-async def test_successful_delivery_clears_satisfied_goal(tmp_path, monkeypatch, produce, present_on_turn):
-    result = await _run_goal_delivery(tmp_path, monkeypatch, produce=produce, present_on_turn=present_on_turn)
+@pytest.mark.parametrize(
+    "produce,present_on_turn,present_path",
+    [(True, 1, OUTPUT_PATH), (True, 1, "/mnt/user-data/outputs"), (True, 1, "/mnt/user-data/outputs/"), (False, None, None)],
+)
+async def test_successful_delivery_clears_satisfied_goal(tmp_path, monkeypatch, produce, present_on_turn, present_path):
+    result = await _run_goal_delivery(tmp_path, monkeypatch, produce=produce, present_on_turn=present_on_turn, present_path=present_path)
 
     assert result.model_calls == [True]
     assert result.turns == [1]
