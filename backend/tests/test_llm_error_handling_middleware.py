@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import json
+import logging
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -4492,11 +4493,13 @@ def test_graph_async_run_continues_on_the_fallback_model() -> None:
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
-def test_standalone_sticky_fallback_call_2_enforces_fallback_budget(mode: str) -> None:
+def test_standalone_sticky_fallback_call_2_enforces_fallback_budget(mode: str, caplog: pytest.LogCaptureFixture) -> None:
     from langchain_core.messages import ToolMessage
 
+    from deerflow.agents.middlewares import context_budget_middleware
     from deerflow.models.fallbacks import ModelFallback
 
+    caplog.set_level(logging.DEBUG, logger=context_budget_middleware.__name__)
     middleware = _build_middleware(retry_max_attempts=1)
     middleware.primary_model_name = "primary"
     small_fb = ModelFallback("backup", _FallbackModel("backup"), context_window=1_200, output_cap=200)
@@ -4539,18 +4542,22 @@ def test_standalone_sticky_fallback_call_2_enforces_fallback_budget(mode: str) -
     # Both Call 1 and sticky Call 2+ enforce the fallback's context window.
     assert [m.content for m in delivered_by_call[0][1]] == ["turn 2 question"]
     assert delivered_by_call[1][1] == [turn_2_q, tool_call, tool_result]
+    trim_levels = [record.levelno for record in caplog.records if record.name == context_budget_middleware.__name__ and record.getMessage().startswith("Request trimmed to fit the model context window")]
+    assert trim_levels == [logging.WARNING, logging.DEBUG]
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
-def test_inner_budget_ignores_unpromoted_deferred_tools_and_enforces_sticky_fallback_calls(mode: str) -> None:
+def test_inner_budget_ignores_unpromoted_deferred_tools_and_enforces_sticky_fallback_calls(mode: str, caplog: pytest.LogCaptureFixture) -> None:
     from langchain_core.messages import ToolMessage
     from langchain_core.tools import StructuredTool
 
+    from deerflow.agents.middlewares import context_budget_middleware
     from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
     from deerflow.agents.middlewares.deferred_tool_filter_middleware import DeferredToolFilterMiddleware
     from deerflow.agents.middlewares.system_message_coalescing_middleware import SystemMessageCoalescingMiddleware
     from deerflow.models.fallbacks import ModelFallback
 
+    caplog.set_level(logging.DEBUG, logger=context_budget_middleware.__name__)
     primary_model = _FallbackModel("primary")
     small_model = _FallbackModel("small-backup")
     small_fb = ModelFallback("small-backup", small_model, context_window=1_800, output_cap=200)
@@ -4664,6 +4671,8 @@ def test_inner_budget_ignores_unpromoted_deferred_tools_and_enforces_sticky_fall
         assert old_q.content not in contents
         assert "keepable turn" in contents
         assert "latest question" in contents
+    trim_levels = [record.levelno for record in caplog.records if record.name == context_budget_middleware.__name__ and record.getMessage().startswith("Request trimmed to fit the model context window")]
+    assert trim_levels == [logging.WARNING, logging.DEBUG]
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
