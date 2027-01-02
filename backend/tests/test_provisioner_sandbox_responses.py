@@ -230,6 +230,43 @@ def test_status_and_list_preserve_service_creation_proof(sandbox_response_state,
     ]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/api/sandboxes/test", "/api/sandboxes"])
+async def test_existing_service_after_cluster_domain_change(sandbox_response_state, path):
+    state = sandbox_response_state
+    mod = state.module
+    mod.PROVISIONER_API_KEY = "test-secret"
+    mod.SANDBOX_SERVICE_TYPE = "ClusterIP"
+    mod.K8S_CLUSTER_DOMAIN = "cluster.local"
+    state.service = mod._build_service("test", pod_uid=state.pod.metadata.uid)
+    prefix = f"{state.service.metadata.name}.{mod.K8S_NAMESPACE}.svc."
+    domain = ("a" * 63 + ".") * 3
+    domain += "b" * (253 - len(prefix) - len(domain))
+
+    transport = httpx.ASGITransport(app=mod.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver", headers={"X-API-Key": "test-secret"}) as client:
+        assert (await client.get(path)).status_code == 200
+        mod.K8S_CLUSTER_DOMAIN = domain + "b"
+        response = await client.get(path)
+        assert response.status_code == 500
+        assert "K8S_CLUSTER_DOMAIN" in response.json()["detail"]
+        if path == "/api/sandboxes":
+            assert response.json()["error_code"] == "service_without_endpoint"
+            assert response.json()["sandbox_id"] == "test"
+            assert "sandboxes" not in response.json()
+        else:
+            state.errors[state.service_path] = 404
+            assert (await client.get(path)).status_code == 404
+            del state.errors[state.service_path]
+
+        mod.K8S_CLUSTER_DOMAIN = domain
+        restored = await client.get(path)
+        assert restored.status_code == 200
+        item = restored.json()["sandboxes"][0] if path == "/api/sandboxes" else restored.json()
+        assert item["sandbox_url"] == f"http://{prefix}{domain}:{mod.SANDBOX_CONTAINER_PORT}"
+        assert item["service_pod_uid"] == state.pod.metadata.uid
+
+
 @pytest.mark.parametrize("resource", ["service", "pod"])
 @pytest.mark.parametrize("status", [404, 403, 429, 500])
 def test_status_only_maps_missing_resources_to_not_found(sandbox_response_state, resource, status):
