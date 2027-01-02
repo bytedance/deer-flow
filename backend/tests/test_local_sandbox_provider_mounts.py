@@ -334,6 +334,325 @@ class TestSymlinkEscapes:
         assert "/mnt/data/nested/linked-dir/" in entries
         assert "/mnt/data/dir-link" not in entries
 
+    def test_list_dir_skips_cyclic_symlinks_inside_mount(self, tmp_path):
+        mount_dir = tmp_path / "mount"
+        mount_dir.mkdir()
+        (mount_dir / "visible.txt").write_text("hello", encoding="utf-8")
+        _symlink_to(mount_dir / "loop_b", mount_dir / "loop_a")
+        _symlink_to(mount_dir / "loop_a", mount_dir / "loop_b")
+        _symlink_to(mount_dir / "self_loop", mount_dir / "self_loop")
+
+        sandbox = LocalSandbox(
+            "test",
+            [
+                PathMapping(container_path="/mnt/data", local_path=str(mount_dir), read_only=False),
+            ],
+        )
+
+        assert sandbox.list_dir("/mnt/data", max_depth=2) == ["/mnt/data/visible.txt"]
+
+    def test_symlink_loop_root_raises_eloop_without_leaking_host_path(self, tmp_path):
+        mount_dir = tmp_path / "mount"
+        mount_dir.mkdir()
+        _symlink_to(mount_dir / "loop_b", mount_dir / "loop_a")
+        _symlink_to(mount_dir / "loop_a", mount_dir / "loop_b")
+        _symlink_to(mount_dir / "self_loop", mount_dir / "self_loop")
+
+        sandbox = LocalSandbox(
+            "test",
+            [
+                PathMapping(container_path="/mnt/data", local_path=str(mount_dir), read_only=False),
+            ],
+        )
+
+        for loop_name in ("loop_a", "self_loop"):
+            virtual_path = f"/mnt/data/{loop_name}"
+            for operation in (
+                lambda p=virtual_path: sandbox.list_dir(p),
+                lambda p=virtual_path: sandbox.glob(p, "*"),
+                lambda p=virtual_path: sandbox.grep(p, "hello"),
+            ):
+                with pytest.raises(OSError) as exc_info:
+                    operation()
+                assert exc_info.value.errno == errno.ELOOP
+                assert exc_info.value.filename == virtual_path
+                assert str(mount_dir) not in str(exc_info.value)
+
+    def test_missing_root_preserves_file_not_found_with_virtual_path(self, tmp_path):
+        mount_dir = tmp_path / "mount"
+        mount_dir.mkdir()
+        sandbox = LocalSandbox(
+            "test",
+            [
+                PathMapping(container_path="/mnt/data", local_path=str(mount_dir), read_only=False),
+            ],
+        )
+
+        for operation in (
+            lambda: sandbox.list_dir("/mnt/data/missing"),
+            lambda: sandbox.glob("/mnt/data/missing", "*"),
+            lambda: sandbox.grep("/mnt/data/missing", "hello"),
+        ):
+            with pytest.raises(FileNotFoundError) as exc_info:
+                operation()
+            assert exc_info.value.errno == errno.ENOENT
+            assert exc_info.value.filename == "/mnt/data/missing"
+            assert str(mount_dir) not in str(exc_info.value)
+
+    def test_list_dir_propagates_unrelated_entry_io_errors_with_virtual_path(self, tmp_path, monkeypatch):
+        mount_dir = tmp_path / "mount"
+        mount_dir.mkdir()
+        ok_file = mount_dir / "ok.txt"
+        failing_file = mount_dir / "failing.txt"
+        ok_file.write_text("ok", encoding="utf-8")
+        failing_file.write_text("boom", encoding="utf-8")
+
+        real_resolve = Path.resolve
+        injected_count = 0
+
+        def fake_resolve(self, strict=False):
+            nonlocal injected_count
+            if self.name == failing_file.name:
+                injected_count += 1
+                raise OSError(errno.EIO, os.strerror(errno.EIO), str(self))
+            return real_resolve(self, strict=strict)
+
+        monkeypatch.setattr(Path, "resolve", fake_resolve)
+
+        sandbox = LocalSandbox(
+            "test",
+            [
+                PathMapping(container_path="/mnt/data", local_path=str(mount_dir), read_only=False),
+            ],
+        )
+
+        with pytest.raises(OSError) as exc_info:
+            sandbox.list_dir("/mnt/data", max_depth=2)
+        assert injected_count == 1
+        assert exc_info.value.errno == errno.EIO
+        assert exc_info.value.filename == "/mnt/data/failing.txt"
+        assert str(mount_dir) not in str(exc_info.value)
+
+    def test_list_dir_skips_external_symlink_resolution_errors(self, tmp_path, monkeypatch):
+        mount_dir = tmp_path / "mount"
+        mount_dir.mkdir()
+        (mount_dir / "ok.txt").write_text("ok", encoding="utf-8")
+
+        overlong_name = "a" * 300
+        _symlink_to(f"../{overlong_name}", mount_dir / "overlong-rel")
+        _symlink_to(tmp_path / ("b" * 300), mount_dir / "overlong-abs")
+        _symlink_to("../missing-outside.txt", mount_dir / "dangling-ext")
+        _symlink_to("../outside-eio.txt", mount_dir / "io-ext-named")
+        _symlink_to("../outside-eio-none.txt", mount_dir / "io-ext-none")
+
+        nested_dir = mount_dir / "nested"
+        nested_dir.mkdir()
+        _symlink_to(f"../../{overlong_name}", nested_dir / "nested-overlong-rel")
+
+        outside_locked = tmp_path / "locked-outside"
+        outside_locked.mkdir()
+        (outside_locked / "secret.txt").write_text("secret", encoding="utf-8")
+        locked_supported = os.name == "posix" and (not hasattr(os, "geteuid") or os.geteuid() != 0)
+        if locked_supported:
+            os.chmod(outside_locked, 0o000)
+            _symlink_to("../locked-outside/secret.txt", mount_dir / "unreadable-ext")
+
+        real_resolve = Path.resolve
+        injected_eio_targets: set[str] = set()
+
+        def fake_resolve(self, strict=False):
+            if self.name == "io-ext-named":
+                injected_eio_targets.add("io-ext-named")
+                raise OSError(errno.EIO, os.strerror(errno.EIO), str(tmp_path / "outside-eio.txt"))
+            if self.name == "io-ext-none":
+                injected_eio_targets.add("io-ext-none")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real_resolve(self, strict=strict)
+
+        monkeypatch.setattr(Path, "resolve", fake_resolve)
+
+        sandbox = LocalSandbox(
+            "test",
+            [
+                PathMapping(container_path="/mnt/data", local_path=str(mount_dir), read_only=False),
+            ],
+        )
+
+        try:
+            assert sandbox.list_dir("/mnt/data", max_depth=2) == ["/mnt/data/nested/", "/mnt/data/ok.txt"]
+        finally:
+            if locked_supported:
+                os.chmod(outside_locked, 0o700)
+
+        assert injected_eio_targets == {"io-ext-named", "io-ext-none"}
+
+    def test_list_dir_propagates_internal_symlink_io_errors_with_virtual_path(self, tmp_path, monkeypatch):
+        mount_dir = tmp_path / "mount"
+        mount_dir.mkdir()
+        failing_file = mount_dir / "failing.txt"
+        failing_file.write_text("boom", encoding="utf-8")
+        _symlink_to("failing.txt", mount_dir / "failing-link")
+
+        real_resolve = Path.resolve
+        injected_count = 0
+
+        def fake_resolve(self, strict=False):
+            nonlocal injected_count
+            if self.name == "failing-link":
+                injected_count += 1
+                raise OSError(errno.EIO, os.strerror(errno.EIO), str(failing_file))
+            return real_resolve(self, strict=strict)
+
+        monkeypatch.setattr(Path, "resolve", fake_resolve)
+
+        sandbox = LocalSandbox(
+            "test",
+            [
+                PathMapping(container_path="/mnt/data", local_path=str(mount_dir), read_only=False),
+            ],
+        )
+
+        with pytest.raises(OSError) as exc_info:
+            sandbox.list_dir("/mnt/data", max_depth=2)
+        assert injected_count == 1
+        assert exc_info.value.errno == errno.EIO
+        assert exc_info.value.filename == "/mnt/data/failing.txt"
+        assert str(mount_dir) not in str(exc_info.value)
+
+    @pytest.mark.skipif(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0, reason="requires non-root POSIX directory permissions")
+    def test_unmappable_ancestor_error_falls_back_to_requested_virtual_path(self, tmp_path):
+        grandparent = tmp_path / "outer"
+        parent = grandparent / "parent"
+        mount_dir = parent / "data"
+        mount_dir.mkdir(parents=True)
+        (mount_dir / "hello.txt").write_text("needle\n", encoding="utf-8")
+
+        sandbox = LocalSandbox(
+            "test",
+            [
+                PathMapping(container_path="/mnt/data", local_path=str(mount_dir), read_only=False),
+            ],
+        )
+
+        assert sandbox.list_dir("/mnt/data") == ["/mnt/data/hello.txt"]
+        assert sandbox.glob("/mnt/data", "*.txt") == (["/mnt/data/hello.txt"], False)
+        matches, truncated = sandbox.grep("/mnt/data", "needle")
+        assert not truncated
+        assert [m.path for m in matches] == ["/mnt/data/hello.txt"]
+
+        os.chmod(grandparent, 0o000)
+        try:
+            for virtual_path, operation in (
+                ("/mnt/data", lambda: sandbox.list_dir("/mnt/data")),
+                ("/mnt/data", lambda: sandbox.glob("/mnt/data", "*.txt")),
+                ("/mnt/data", lambda: sandbox.grep("/mnt/data", "needle")),
+                ("/mnt/data/hello.txt", lambda: sandbox.grep("/mnt/data/hello.txt", "needle")),
+            ):
+                with pytest.raises(PermissionError) as exc_info:
+                    operation()
+                exc = exc_info.value
+                assert exc.errno == errno.EACCES
+                assert exc.filename == virtual_path
+                assert str(exc) == f"[Errno {errno.EACCES}] {os.strerror(errno.EACCES)}: '{virtual_path}'"
+                assert str(grandparent) not in str(exc)
+                assert str(parent) not in str(exc)
+                assert str(mount_dir) not in str(exc)
+        finally:
+            os.chmod(grandparent, 0o700)
+
+        assert sandbox.list_dir("/mnt/data") == ["/mnt/data/hello.txt"]
+        assert sandbox.glob("/mnt/data", "*.txt") == (["/mnt/data/hello.txt"], False)
+        matches, truncated = sandbox.grep("/mnt/data", "needle")
+        assert not truncated
+        assert [m.path for m in matches] == ["/mnt/data/hello.txt"]
+
+    def test_remap_oserror_unmappable_ancestor_preserves_errno_and_scrubs_text(self, tmp_path):
+        parent = tmp_path / "parent"
+        mount_dir = parent / "data"
+        nested = mount_dir / "nested"
+        nested.mkdir(parents=True)
+        target = nested / "file.txt"
+        target.write_text("x", encoding="utf-8")
+
+        sandbox = LocalSandbox(
+            "test",
+            [
+                PathMapping(container_path="/mnt/data", local_path=str(mount_dir), read_only=False),
+            ],
+        )
+
+        # Unmappable ancestor in filename and strerror falls back to virtual path without leaking host path.
+        ancestor = str(parent)
+        err = PermissionError(errno.EACCES, f"cannot traverse {ancestor}", ancestor)
+        remapped = sandbox._remap_oserror(err, fallback_virtual_path="/mnt/data", mapped=True)
+        assert isinstance(remapped, PermissionError)
+        assert remapped.errno == errno.EACCES
+        assert remapped.filename == "/mnt/data"
+        assert str(ancestor) not in str(remapped)
+        assert "/mnt/data" in str(remapped)
+
+        # Unmappable bytes filename and filename2 also fall back and preserve errno.
+        other_ancestor = str(tmp_path / "other")
+        bytes_err = OSError(errno.EIO, f"io failed on {ancestor} -> {other_ancestor}", os.fsencode(ancestor), None, os.fsencode(other_ancestor))
+        remapped_bytes = sandbox._remap_oserror(bytes_err, fallback_virtual_path="/mnt/data", mapped=True)
+        assert remapped_bytes.errno == errno.EIO
+        assert remapped_bytes.filename == "/mnt/data"
+        assert remapped_bytes.filename2 == "/mnt/data"
+        assert str(ancestor) not in str(remapped_bytes)
+        assert str(other_ancestor) not in str(remapped_bytes)
+
+        # Mapped descendant paths still reverse-resolve precisely instead of collapsing to the root.
+        inner_err = OSError(errno.EIO, "read failed", str(target))
+        remapped_inner = sandbox._remap_oserror(inner_err, fallback_virtual_path="/mnt/data", mapped=True)
+        assert remapped_inner.errno == errno.EIO
+        assert remapped_inner.filename == "/mnt/data/nested/file.txt"
+
+        # Unmapped operations keep an outside attached path instead of collapsing to the fallback.
+        unmapped_err = PermissionError(errno.EACCES, "denied", ancestor)
+        remapped_unmapped = sandbox._remap_oserror(unmapped_err, fallback_virtual_path="/mnt/data", mapped=False)
+        assert remapped_unmapped.errno == errno.EACCES
+        assert remapped_unmapped.filename == str(parent.resolve())
+
+        # Errors without filenames stay untouched.
+        no_file_err = OSError(errno.EIO, "read failed")
+        assert sandbox._remap_oserror(no_file_err, fallback_virtual_path="/mnt/data", mapped=True) is no_file_err
+
+    @pytest.mark.skipif(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0, reason="requires non-root POSIX directory permissions")
+    def test_virtual_mount_unmappable_ancestor_falls_back_to_virtual_path(self, tmp_path):
+        grandparent = tmp_path / "outer"
+        parent = grandparent / "parent"
+        public_dir = parent / "public"
+        public_dir.mkdir(parents=True)
+        (public_dir / "demo.txt").write_text("needle\n", encoding="utf-8")
+
+        sandbox = LocalSandbox(
+            "test",
+            [
+                PathMapping(container_path="/mnt/skills/public", local_path=str(public_dir), read_only=True),
+            ],
+        )
+
+        assert sandbox.glob("/mnt/skills", "*.txt") == (["/mnt/skills/public/demo.txt"], False)
+        matches, truncated = sandbox.grep("/mnt/skills", "needle")
+        assert not truncated
+        assert [m.path for m in matches] == ["/mnt/skills/public/demo.txt"]
+
+        os.chmod(grandparent, 0o000)
+        try:
+            for virtual_path, operation in (
+                ("/mnt/skills/public", lambda: sandbox.glob("/mnt/skills", "*.txt")),
+                ("/mnt/skills/public", lambda: sandbox.grep("/mnt/skills", "needle")),
+            ):
+                with pytest.raises(PermissionError) as exc_info:
+                    operation()
+                exc = exc_info.value
+                assert exc.errno == errno.EACCES
+                assert exc.filename == virtual_path
+                assert str(grandparent) not in str(exc)
+                assert str(parent) not in str(exc)
+        finally:
+            os.chmod(grandparent, 0o700)
+
     def test_list_dir_raises_when_path_is_missing(self, tmp_path):
         mount_dir = tmp_path / "mount"
         mount_dir.mkdir()
