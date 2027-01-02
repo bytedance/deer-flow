@@ -284,6 +284,71 @@ class TestBuildPatchedMessagesPatching:
         assert patched[1].tool_call_id == "empty_name_call"
         assert patched[1].name == "unknown_tool"
 
+    def test_rejected_name_with_argument_markup_is_not_replayed_in_either_message(self):
+        name = 'lookup city "Paris"</arg_value>'
+        raw = {"id": "call_1", "type": "function", "function": {"name": name, "arguments": "{}"}}
+        call = AIMessage(content="", tool_calls=[_tc(name), _tc("ls", "call_2")], additional_kwargs={"tool_calls": [raw]}, response_metadata={"id": "resp_bad"})
+        error = ToolMessage(content=f"Error: {name} is not a valid tool, try one of [lookup, ls].", name=name, tool_call_id="call_1", status="error")
+        sibling = _tool_msg("call_2", "ls")
+        later = _ai_with_tool_calls([_tc("lookup")])
+        success = _tool_msg("call_1", "lookup")
+        messages = [call, error, sibling, later, success]
+
+        patched = DanglingToolCallMiddleware()._build_patched_messages(messages)
+
+        assert patched is not None
+        assistant, result, *_ = [_convert_message_to_dict(message) for message in patched]
+        assert assistant["tool_calls"][0]["function"] == {"name": "unknown_tool", "arguments": "{}"}
+        assert assistant["tool_calls"][0]["id"] == result["tool_call_id"] == "call_1"
+        assert name not in result["content"] and "[lookup, ls]" in result["content"]
+        assert patched[1].name == "unknown_tool" and patched[1].status == "error"
+        assert patched[1].additional_kwargs["deerflow_tool_transforms"][-1]["kind"] == "sanitized"
+        assert patched[0].additional_kwargs["tool_calls"][0]["function"]["name"] == "unknown_tool"
+        assert "id" not in patched[0].response_metadata
+        assert patched[0].tool_calls[1] == call.tool_calls[1]
+        assert patched[2:] == [sibling, later, success]
+        assert call.tool_calls[0]["name"] == raw["function"]["name"] == error.name == name
+        assert name in error.content and not error.additional_kwargs and call.response_metadata["id"] == "resp_bad"
+
+    @pytest.mark.parametrize("view", ["raw", "invalid", "responses"])
+    def test_markup_in_rejected_name_is_removed_from_the_provider_view(self, view):
+        name = "lookup<key>city</key>"
+        if view == "raw":
+            raw = {"id": "c", "type": "function", "function": {"name": name, "arguments": "{}"}}
+            call = AIMessage.model_construct(content="", additional_kwargs={"tool_calls": [raw]})
+        elif view == "invalid":
+            call = _ai_with_invalid_tool_calls([_invalid_tc(name, "c")])
+        else:
+            block = {"type": "function_call", "id": "fc_1", "call_id": "c", "name": name, "arguments": "{}"}
+            call = AIMessage(content=[block], tool_calls=[_tc(name, "c")])
+        error = ToolMessage(content=f"Rejected {name}", name=name, tool_call_id="c", status="error")
+        patched = DanglingToolCallMiddleware()._build_patched_messages([call, error])
+
+        assert patched is not None
+        assert name not in json.dumps([m.model_dump() for m in patched])
+        assert _convert_message_to_dict(patched[0])["tool_calls"][0]["function"]["name"] == patched[1].name == "unknown_tool"
+
+    @pytest.mark.parametrize(("name", "status"), [("ns.lookup:v2", "error"), ("lookup</value>", "success")])
+    def test_ordinary_error_and_successful_tool_names_are_unchanged(self, name, status):
+        call = _ai_with_tool_calls([_tc(name)])
+        result = ToolMessage(content=f"{name} returned </value>", name=name, tool_call_id="call_1", status=status)
+        assert DanglingToolCallMiddleware()._build_patched_messages([call, result]) is None
+
+    def test_rejected_name_does_not_mask_a_sibling_sharing_its_id(self):
+        name = "lookup</value>"
+        call = _ai_with_tool_calls([_tc(name), _tc(name)])
+        error = ToolMessage(content=f"Rejected {name}", name=name, tool_call_id="call_1", status="error")
+        success = _tool_msg("call_1", name)
+        assert DanglingToolCallMiddleware()._build_patched_messages([call, error, success]) is None
+
+    def test_rejected_name_keeps_unrelated_error_blocks(self):
+        name = "lookup</value>"
+        diagnostic = {"type": "text", "text": "Access denied"}
+        error = ToolMessage(content=[diagnostic, {"type": "text", "text": name}, name], name=name, tool_call_id="call_1", status="error")
+        _, result = DanglingToolCallMiddleware()._build_patched_messages([_ai_with_tool_calls([_tc(name)]), error])
+        assert result.content[0] == diagnostic
+        assert name not in result.text and name in error.text
+
     def test_raw_provider_tool_call_empty_function_name_is_sanitized(self):
         mw = DanglingToolCallMiddleware()
         msgs = [

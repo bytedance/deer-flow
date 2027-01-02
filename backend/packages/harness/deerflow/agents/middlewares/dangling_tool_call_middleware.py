@@ -20,6 +20,7 @@ to the end of the message list as before_model + add_messages reducer would do.
 
 import json
 import logging
+import re
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -34,6 +35,8 @@ from langgraph.runtime import Runtime
 
 from deerflow.agents.middlewares.model_response import append_visible_text, has_visible_content
 from deerflow.agents.middlewares.tool_call_args import sanitize_response_metadata
+from deerflow.agents.middlewares.tool_call_metadata import mask_rejected_tool_names
+from deerflow.agents.middlewares.tool_transform_meta import append_tool_transform
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +45,7 @@ logger = logging.getLogger(__name__)
 # synthetic ToolMessage does not echo large or malformed content back to the model.
 _MAX_RECOVERY_ERROR_DETAIL_LEN = 500
 _UNKNOWN_TOOL_NAME = "unknown_tool"
+_CLOSING_TAG = re.compile(r"</[\w.:-]+>")
 _EMPTY_TOOL_NAME_ERROR = "Tool call could not be executed because its name was missing or empty."
 _INVALID_CALL_ERROR = "The model returned a malformed tool call that could not be executed. Please try again."
 _SYNTHETIC_TOOL_CALL_ID_PREFIX = "deerflow_synthetic_tool_call_"
@@ -200,6 +204,25 @@ def _normalize_tool_name(name: object) -> str:
 
 def _has_invalid_tool_name(name: object) -> bool:
     return not _valid_tool_name(name)
+
+
+def _mask_rejected_result(result: ToolMessage, name: str) -> ToolMessage:
+    """Replace a name echoed by tool dispatch, preserving unrelated diagnostics."""
+    kwargs = dict(result.additional_kwargs or {})
+    append_tool_transform(kwargs, "sanitized", by="DanglingToolCallMiddleware")
+    content = result.content
+    if isinstance(content, str):
+        content = content.replace(name, _UNKNOWN_TOOL_NAME)
+    elif isinstance(content, list):
+        blocks = []
+        for block in content:
+            if isinstance(block, str):
+                block = block.replace(name, _UNKNOWN_TOOL_NAME)
+            elif isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                block = {**block, "text": block["text"].replace(name, _UNKNOWN_TOOL_NAME)}
+            blocks.append(block)
+        content = blocks
+    return result.model_copy(update={"name": _UNKNOWN_TOOL_NAME, "content": content, "additional_kwargs": kwargs})
 
 
 def _parse_json_object(value: object) -> dict | None:
@@ -726,14 +749,16 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
                 drop_count += 1
                 continue
 
-            sanitized_msg = self._sanitize_ai_message_tool_calls(msg)
-            patched.append(sanitized_msg)
+            assistant_index = len(patched)
+            patched.append(self._sanitize_ai_message_tool_calls(msg))
             if getattr(msg, "type", None) != "ai":
                 continue
 
-            # Intentionally inspect the original message so empty names can be
-            # classified before the sanitized message replaces them.
-            for position, tc in enumerate(self._message_tool_calls(msg)):
+            # Pair by the original names before masking any rejected calls for replay.
+            calls = self._message_tool_calls(msg)
+            rejected_names: dict[str, str] = {}
+            id_counts = None
+            for position, tc in enumerate(calls):
                 tc_id = tc.get("id")
                 if not tc_id:
                     continue
@@ -742,6 +767,14 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
                 if existing_tool_msg is not None:
                     if tc.get("invalid_tool_name") and _has_invalid_tool_name(existing_tool_msg.name):
                         existing_tool_msg = existing_tool_msg.model_copy(update={"name": tc["name"]})
+                    elif existing_tool_msg.status == "error" and _CLOSING_TAG.search(tc["name"]):
+                        # A provider can put argument markup in the name. Replaying it in
+                        # both the call and the rejection can prompt the same bad call.
+                        if id_counts is None:
+                            id_counts = Counter(call.get("id") for call in calls)
+                        if id_counts[tc_id] == 1:
+                            rejected_names[tc_id] = tc["name"]
+                            existing_tool_msg = _mask_rejected_result(existing_tool_msg, tc["name"])
                     patched.append(existing_tool_msg)
                 else:
                     patched.append(
@@ -753,6 +786,8 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
                         )
                     )
                     patch_count += 1
+            if rejected_names:
+                patched[assistant_index] = mask_rejected_tool_names(patched[assistant_index], rejected_names, _UNKNOWN_TOOL_NAME)
 
         if patched == messages and not drop_count:
             return None
