@@ -1420,6 +1420,7 @@ class DeerFlowClient:
                         continue
                     seen_messages[msg_id] = msg
                     if isinstance(msg, AIMessage):
+                        _account_usage(msg_id, getattr(msg, "usage_metadata", None))
                         # Replaced after it was sent. Emit text appended to what
                         # was already sent, plus any new metadata.
                         text = self._extract_text(msg.content)
