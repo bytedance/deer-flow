@@ -120,9 +120,10 @@ _is_deerflow_pid() {
     # Daemon children inherit DEERFLOW_DAEMON_ROOT from run_service. Checking
     # it (Linux only — macOS has no /proc) identifies processes like
     # next-server that lsof misses, so the name/port reaps in stop_all can
-    # claim them.
+    # claim them. Redirect stderr before opening environ: a process that has
+    # just exited can pass -r and still fail to open.
     if [ -r "/proc/$pid/environ" ] &&
-        tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -Fxq "DEERFLOW_DAEMON_ROOT=$REPO_ROOT"; then
+        tr '\0' '\n' 2>/dev/null < "/proc/$pid/environ" | grep -Fxq "DEERFLOW_DAEMON_ROOT=$REPO_ROOT"; then
         return 0
     fi
 
