@@ -218,6 +218,20 @@ async def test_branch_shares_only_artifacts_in_its_workspace(share_app, monkeypa
             assert (checkpoint.values.get("artifacts") or []) == [f"/mnt/user-data/outputs/{name}" for name in copied]
 
 
+@pytest.mark.parametrize("byte_range", [pytest.param(None, id="without-range"), "bytes=0-3", "bytes=999-"])
+async def test_shared_artifact_head_ignores_range(share_app, byte_range):
+    ctx = share_app
+    share = await make_share(ctx)
+    url = f"/api/shares/{share['token']}/artifacts/report.html"
+
+    response = await ctx.client.head(url, headers={"Range": byte_range} if byte_range is not None else None)
+
+    assert response.status_code == 200
+    assert response.headers["content-length"] == str(len(ctx.output.read_bytes()))
+    assert "content-range" not in response.headers
+    assert response.content == b""
+
+
 async def test_share_mutations_require_owner_and_csrf(share_app):
     ctx = share_app
     assert (await ctx.client.post("/api/threads/source/shares", json={}, headers=headers("bob"))).status_code == 404
