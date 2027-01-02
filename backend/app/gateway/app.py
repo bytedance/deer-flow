@@ -1,5 +1,7 @@
 import asyncio
 import logging
+import math
+import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import ExitStack, asynccontextmanager, suppress
 from typing import Any
@@ -121,6 +123,7 @@ def _has_loaded_extension_contributions(loaded: Any) -> bool:
         or loaded.workspace_search_providers
         or loaded.run_event_store_factories
         or loaded.document_converters
+        or loaded.memory_backends
         or loaded.documentation
     )
 
@@ -346,34 +349,89 @@ async def _shutdown_runs_and_memory(*, drain_runs: Callable[[], Awaitable[None]]
 async def _shutdown_memory_backend(*, retrieval_warm_finished: bool) -> None:
     """Resolve, drain, and close memory within the caller's cancellation shield.
 
-    Backend ``close()`` overrides must be quick or internally bounded: unlike
+    Drains and closes both the active process-wide singleton and any cached
+    isolated-snapshot managers within the shared ``shutdown_flush`` budget.
+    Isolated managers are atomically detached before flushing so concurrent GC
+    finalizers cannot close them mid-flush or double-close them. Backend
+    ``close()`` overrides must be quick or internally bounded: unlike
     ``shutdown_flush``, close has no host timeout and is drained even on cancellation.
     """
     manager = None
+    isolated_managers: list[Any] = []
     try:
         app_cfg: AppConfig = await asyncio.to_thread(get_app_config)
         if app_cfg.memory.enabled:
             from deerflow.agents.memory import get_memory_manager
+            from deerflow.agents.memory.manager import detach_isolated_memory_managers
 
-            manager = await asyncio.to_thread(get_memory_manager)
             flush_timeout = app_cfg.memory.shutdown_flush_timeout_seconds
-            completed = await asyncio.to_thread(manager.shutdown_flush, flush_timeout)
-            if completed:
-                logger.info("Memory queue flush completed within %.1fs", flush_timeout)
-            else:
-                logger.warning(
-                    "Memory queue flush did not finish (budget %.1fs); remaining updates may be lost",
-                    flush_timeout,
-                )
+            budget = float(flush_timeout) if isinstance(flush_timeout, (int, float)) and not isinstance(flush_timeout, bool) and math.isfinite(flush_timeout) else None
+            deadline = (time.monotonic() + max(0.0, budget)) if budget is not None else None
+            try:
+                manager = await asyncio.to_thread(get_memory_manager)
+            except Exception:
+                logger.exception("Failed to flush memory queue on shutdown")
+
+            # Atomically claim exclusive ownership of any isolated-snapshot
+            # managers BEFORE the primary flush begins so snapshot GC during the
+            # flush window cannot close them out from under shutdown.
+            isolated_managers = await asyncio.to_thread(detach_isolated_memory_managers, exclude=manager)
+
+            if manager is not None:
+                try:
+                    completed = await asyncio.to_thread(manager.shutdown_flush, flush_timeout)
+                    if completed:
+                        logger.info("Memory queue flush completed within %.1fs", flush_timeout)
+                    else:
+                        logger.warning(
+                            "Memory queue flush did not finish (budget %.1fs); remaining updates may be lost",
+                            flush_timeout,
+                        )
+                except Exception:
+                    logger.exception("Failed to flush memory queue on shutdown")
+
+            for iso_manager in isolated_managers:
+                remaining = max(0.0, deadline - time.monotonic()) if deadline is not None else 0.0
+                if remaining <= 0.0:
+                    logger.warning(
+                        "Memory queue flush budget exhausted before flushing isolated backend %s; remaining updates may be lost",
+                        type(iso_manager).__name__,
+                    )
+                    continue
+                try:
+                    completed = await asyncio.to_thread(iso_manager.shutdown_flush, remaining)
+                    if not completed:
+                        logger.warning(
+                            "Isolated memory backend %s queue flush did not finish (budget %.1fs); remaining updates may be lost",
+                            type(iso_manager).__name__,
+                            remaining,
+                        )
+                except Exception:
+                    logger.exception("Failed to flush isolated memory backend %s on shutdown", type(iso_manager).__name__)
     except Exception:
         logger.exception("Failed to flush memory queue on shutdown")
     finally:
         close = getattr(manager, "close", None)
         if callable(close) and retrieval_warm_finished:
+            from deerflow.agents.memory import detach_memory_manager
+
+            def _detach_and_close() -> None:
+                detach_memory_manager(manager)
+                close()
+
             try:
-                await asyncio.to_thread(close)
+                await asyncio.to_thread(_detach_and_close)
             except Exception:
                 logger.exception("Failed to close memory backend on shutdown")
+
+        for iso_manager in isolated_managers:
+            iso_close = getattr(iso_manager, "close", None)
+            if not callable(iso_close):
+                continue
+            try:
+                await asyncio.to_thread(iso_close)
+            except Exception:
+                logger.exception("Failed to close isolated memory backend %s on shutdown", type(iso_manager).__name__)
 
 
 async def _run_startup_trash_sweep(app: FastAPI, startup_config) -> None:
@@ -697,24 +755,73 @@ def _commit_gateway_startup(app: FastAPI, bind_state: _GatewaySandboxBindState) 
     bind_state.startup_committed = True
 
 
-async def _warm_gateway_memory(startup_config: AppConfig) -> asyncio.Task[None] | None:
+async def _warm_gateway_memory(startup_config: AppConfig, *, app: FastAPI | None = None) -> asyncio.Task[None] | None:
     """Kick off background retrieval warm-up and tiktoken warm-up."""
     retrieval_warm_task: asyncio.Task[None] | None = None
-    try:
-        from deerflow.agents.memory import get_memory_manager
+    startup_memory_manager = None
+    memory_cfg = getattr(startup_config, "memory", None)
+    memory_enabled = getattr(memory_cfg, "enabled", False)
+    pending_extensions = None
+    if app is not None and getattr(app.state, "_extensions_pending_publish", False):
+        from deerflow.extensions import LoadedExtensions
 
-        if startup_config.memory.enabled:
-            manager = await asyncio.to_thread(get_memory_manager)
-            warm_retrieval = getattr(manager, "warm_retrieval", None)
+        candidate = getattr(app.state, "extensions", None)
+        manager_class = getattr(memory_cfg, "manager_class", None)
+        if isinstance(candidate, LoadedExtensions) and isinstance(manager_class, str) and any(name == manager_class for _, (name, _, _) in candidate.memory_backends):
+            pending_extensions = candidate
+
+    if memory_enabled is True:
+        from deerflow.agents.memory import (
+            MemoryBackendFactoryError,
+            MemoryBackendResolutionError,
+            get_memory_manager,
+        )
+
+        # An explicit, unresolvable memory backend (or a failing/misconfigured
+        # backend factory or from_config) stops startup: memory is persistent
+        # state, so booting with a broken backend selector would only fail
+        # mid-conversation. Operational warm-up errors below stay non-fatal warnings.
+        try:
+            if pending_extensions is not None:
+                startup_memory_manager = await asyncio.to_thread(get_memory_manager, extensions=pending_extensions)
+            else:
+                startup_memory_manager = await asyncio.to_thread(get_memory_manager)
+        except (MemoryBackendResolutionError, MemoryBackendFactoryError, TypeError, ValueError) as exc:
+            app_state = getattr(app, "state", None)
+            failed = sorted({d.source for d in getattr(app_state, "extension_diagnostics", None) or () if d.level == "error"})
+            detail = f"; extensions that failed to load: {', '.join(failed)}" if failed and "extensions that failed to load:" not in str(exc) else ""
+            raise RuntimeError(f"Gateway startup stopped: {exc}{detail}") from exc
+        except Exception:
+            startup_memory_manager = None
+            logger.warning("Memory retrieval index rebuild skipped", exc_info=True)
+
+        if startup_memory_manager is not None:
+            try:
+                warm_retrieval = getattr(startup_memory_manager, "warm_retrieval", None)
+                if callable(warm_retrieval):
+                    retrieval_warm_task = asyncio.create_task(
+                        _warm_memory_retrieval(startup_memory_manager),
+                        name="memory-retrieval-warm-up",
+                    )
+            except Exception:
+                logger.warning("Memory retrieval index rebuild skipped", exc_info=True)
+    elif memory_enabled:
+        # Preserve non-fatal behavior for minimal test stubs (e.g. MagicMock
+        # startup_config whose .memory.enabled is truthy rather than True).
+        try:
+            from deerflow.agents.memory import get_memory_manager
+
+            startup_memory_manager = await asyncio.to_thread(get_memory_manager)
+            warm_retrieval = getattr(startup_memory_manager, "warm_retrieval", None)
             if callable(warm_retrieval):
                 retrieval_warm_task = asyncio.create_task(
-                    _warm_memory_retrieval(manager),
+                    _warm_memory_retrieval(startup_memory_manager),
                     name="memory-retrieval-warm-up",
                 )
-        else:
-            logger.info("Memory is disabled; skipping retrieval index rebuild")
-    except Exception:
-        logger.warning("Memory retrieval index rebuild skipped", exc_info=True)
+        except Exception:
+            logger.warning("Memory retrieval index rebuild skipped", exc_info=True)
+    else:
+        logger.info("Memory is disabled; skipping retrieval index rebuild")
 
     # Pre-warm tiktoken encoding cache so the first memory-injection request
     # never blocks on the BPE data download (which hits an OpenAI/Azure URL
@@ -725,30 +832,28 @@ async def _warm_gateway_memory(startup_config: AppConfig) -> asyncio.Task[None] 
     # issue #3429). A backend with nothing to warm (e.g. noop) returns None from
     # the base default -- log "skipping" instead of the misleading "warmed
     # successfully" so the log reflects what actually happened.
-    try:
-        from deerflow.agents.memory import get_memory_manager
-
-        manager = await asyncio.to_thread(get_memory_manager)
-        warmed = await asyncio.wait_for(
-            asyncio.to_thread(manager.warm),
-            timeout=5,
-        )
-        if warmed is None:
-            logger.info("Memory backend %s has nothing to warm; skipping tiktoken warm-up", type(manager).__name__)
-        elif warmed:
-            logger.info("tiktoken encoding cache warmed successfully")
-        else:
-            logger.warning("tiktoken encoding cache warm-up failed; token counting will use character-based fallback until tiktoken loads successfully")
-    except TimeoutError:
-        logger.warning("tiktoken encoding cache warm-up timed out; token counting will use character-based fallback until tiktoken loads successfully")
-    except Exception:
-        logger.warning("tiktoken warm-up skipped", exc_info=True)
-    except BaseException:
-        if retrieval_warm_task is not None and not retrieval_warm_task.done():
-            retrieval_warm_task.cancel()
-            with suppress(BaseException):
-                await retrieval_warm_task
-        raise
+    if memory_enabled and startup_memory_manager is not None:
+        try:
+            warmed = await asyncio.wait_for(
+                asyncio.to_thread(startup_memory_manager.warm),
+                timeout=5,
+            )
+            if warmed is None:
+                logger.info("Memory backend %s has nothing to warm; skipping tiktoken warm-up", type(startup_memory_manager).__name__)
+            elif warmed:
+                logger.info("tiktoken encoding cache warmed successfully")
+            else:
+                logger.warning("tiktoken encoding cache warm-up failed; token counting will use character-based fallback until tiktoken loads successfully")
+        except TimeoutError:
+            logger.warning("tiktoken encoding cache warm-up timed out; token counting will use character-based fallback until tiktoken loads successfully")
+        except Exception:
+            logger.warning("tiktoken warm-up skipped", exc_info=True)
+        except BaseException:
+            if retrieval_warm_task is not None and not retrieval_warm_task.done():
+                retrieval_warm_task.cancel()
+                with suppress(BaseException):
+                    await retrieval_warm_task
+            raise
 
     return retrieval_warm_task
 
@@ -980,7 +1085,7 @@ async def _gateway_lifespan(
     # never leaves started services unstopped. LangfuseMemoryCallbacks reads
     # get_loaded_extensions() dynamically, so both new and pre-existing cached
     # managers observe deferred extensions immediately once startup commits.
-    retrieval_warm_task = await _warm_gateway_memory(startup_config)
+    retrieval_warm_task = await _warm_gateway_memory(startup_config, app=app)
 
     try:
         removed_upload_staging_files = await asyncio.to_thread(cleanup_stale_upload_staging_files)

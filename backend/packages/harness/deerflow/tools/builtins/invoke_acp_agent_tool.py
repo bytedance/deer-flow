@@ -18,6 +18,10 @@ logger = logging.getLogger(__name__)
 # responses still buffered in the stdout pipe before the call is declared failed.
 _EXIT_DRAIN_SECONDS = 2.0
 
+# asyncio's default StreamReader limit (64 KiB) breaks newline-delimited
+# JSON-RPC responses or session updates that carry large tool results.
+_ACP_STREAM_READER_LIMIT = 50 * 1024 * 1024
+
 
 class _InvokeACPAgentInput(BaseModel):
     agent: str = Field(description="Name of the ACP agent to invoke")
@@ -390,7 +394,14 @@ def build_invoke_acp_agent_tool(agents: dict) -> BaseTool:
             from acp import spawn_agent_process
 
             cmd = await asyncio.to_thread(_resolve_agent_command, agent_config.command, _agent_path(agent_env))
-            async with spawn_agent_process(client, cmd, *args, env=agent_env, cwd=physical_cwd) as (conn, proc):
+            async with spawn_agent_process(
+                client,
+                cmd,
+                *args,
+                env=agent_env,
+                cwd=physical_cwd,
+                transport_kwargs={"limit": _ACP_STREAM_READER_LIMIT},
+            ) as (conn, proc):
                 if proc.stderr is not None:
                     stderr_drain = asyncio.create_task(_drain_agent_stderr(proc.stderr))
                 try:

@@ -17,12 +17,20 @@ This guide tells you **which files to touch** when you change, swap, or add a me
 
 ## Table of Contents
 
+- [External Extension Backends](#external-extension-backends)
+
 - [Add a New Backend](#add-a-new-backend)
 - [Switch the Active Backend](#switch-the-active-backend)
 - [Backend Contract](#backend-contract)
 - [Do Not Modify](#do-not-modify)
 - [Common Pitfalls](#common-pitfalls)
 - [Reference](#reference)
+
+## External Extension Backends
+
+Third-party memory backends should ship as standalone Python extension packages rather than adding new folders under `backends/`. During `install(registry, config)`, look up `MemoryBackendRegistry` from `deerflow-extension-api>=0.2.17,<0.3` and call `memory_backend("<name>", YourMemoryManager, factory=...)`; operators then select it with `memory.manager_class: <name>` in `config.yaml` without core code changes.
+
+The host owns the active singleton and any cached isolated-snapshot managers: Gateway graceful shutdown drains and closes both (detaching them from the host caches so neither GC finalizers nor later lifespans can race or reuse a closed instance). Non-Gateway disposal paths (active snapshot replacement on the next `get_memory_manager()`, `close_memory_manager()` without `flush_timeout`, `reset_memory_manager()`, and GC finalization of an isolated snapshot) call `close()` directly without `shutdown_flush()` so GC and hot-swap paths never block on synchronous LLM calls; backends that buffer writes should avoid silently discarding committed pending work in `close()`. Callers that pass an explicit non-default snapshot to `get_memory_manager(extensions=snapshot)` can dispose of it deterministically with `close_memory_manager(extensions=snapshot)` (passing `flush_timeout=...` to drain first), and releasing the snapshot also allows its cached manager to be collected and best-effort closed. `MemoryManager` is currently imported from `deerflow.agents.memory`; extracting a standalone provider contract and conformance package is left to follow-up work.
 
 ## Add a New Backend
 
