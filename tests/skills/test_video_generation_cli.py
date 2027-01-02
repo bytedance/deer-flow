@@ -75,10 +75,9 @@ def test_cli_provider_result(monkeypatch, tmp_path, capsys, provider, http_error
     monkeypatch.setenv("BYTEPLUS_AGENTPLAN_API_KEY", "test-key")
     download_urls = {
         "minimax": "https://filecdn.minimax.chat/video.mp4",
-        "gemini": "https://generativelanguage.googleapis.com/video.mp4",
         "byteplus_agentplan": "https://bucket.tos-ap-southeast-1.volces.com/video.mp4",
     }
-    download_url = download_urls[provider]
+    download_url = download_urls.get(provider)
     prompt = tmp_path / "prompt.json"
     prompt.write_text('{"prompt": "A cat runs"}', encoding="utf-8")
     output = tmp_path / "video.mp4"
@@ -99,7 +98,7 @@ def test_cli_provider_result(monkeypatch, tmp_path, capsys, provider, http_error
             return response({"task_id": "task-1"})
         if provider == "byteplus_agentplan":
             return response({"id": "cgt-task-1"})
-        return response({"name": "operations/test"})
+        return response({"id": "v1_test"})
 
     def get(url, **kwargs):
         if url.endswith("/query/video_generation"):
@@ -108,8 +107,8 @@ def test_cli_provider_result(monkeypatch, tmp_path, capsys, provider, http_error
             return response({"file": {"download_url": download_url}})
         if url.endswith("/contents/generations/tasks/cgt-task-1"):
             return response({"id": "cgt-task-1", "status": "succeeded", "content": {"video_url": download_url}})
-        if url.endswith("/operations/test"):
-            return response({"done": True, "response": {"generateVideoResponse": {"generatedSamples": [{"video": {"uri": download_url}}]}}})
+        if url.endswith("/interactions/v1_test"):
+            return response({"status": "completed", "steps": [{"type": "model_output", "content": [{"type": "video", "data": "dGVzdCB2aWRlbw=="}]}]})
         assert url == download_url
         return response(content=b"test video")
 

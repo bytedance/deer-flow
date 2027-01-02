@@ -1,3 +1,4 @@
+import base64
 import json
 import sys
 from pathlib import Path
@@ -12,6 +13,19 @@ vid = load("video-generation")
 GEMINI_VIDEO = "https://generativelanguage.googleapis.com/download/v1beta/files/video"
 MINIMAX_VIDEO = "https://filecdn.minimax.chat/v.mp4"
 BYTEPLUS_VIDEO = "https://bucket.tos-ap-southeast-1.volces.com/generated/v.mp4"
+
+
+def completed_interaction(part):
+    """A finished Gemini interaction: it repeats the input, and its thought step has no content."""
+    return {
+        "id": "v1_test",
+        "status": "completed",
+        "steps": [
+            {"type": "user_input", "content": [{"type": "text", "text": "the prompt"}]},
+            {"type": "thought", "signature": "c2lnbmF0dXJl"},
+            {"type": "model_output", "content": [part]},
+        ],
+    }
 
 
 @pytest.fixture(autouse=True)
@@ -400,13 +414,12 @@ def test_generation_rejects_untrusted_download(monkeypatch, tmp_path, provider, 
 
     def post(url, **kwargs):
         assert kwargs["allow_redirects"] is False
-        return FakeResp({"name": "operations/test"} if provider == "gemini" else {"task_id": "T1"})
+        return FakeResp({"id": "v1_test"} if provider == "gemini" else {"task_id": "T1"})
 
     def get(url, **kwargs):
         assert kwargs["allow_redirects"] is False
-        if url.endswith("/operations/test"):
-            samples = [{"video": {"uri": resource_url}}]
-            return FakeResp({"done": True, "response": {"generateVideoResponse": {"generatedSamples": samples}}})
+        if url.endswith("/interactions/v1_test"):
+            return FakeResp(completed_interaction({"type": "video", "uri": resource_url}))
         if url.endswith("/query/video_generation"):
             return FakeResp({"status": "Success", "file_id": "F1"})
         if url.endswith("/files/retrieve"):
@@ -546,139 +559,106 @@ def test_gemini_post_raises_on_http_error(monkeypatch, tmp_path):
 
 def test_gemini_poll_rejects_redirect_even_with_a_valid_response_body(monkeypatch):
     def get(url, **kwargs):
-        assert url.endswith("/operations/test")
+        assert url.endswith("/interactions/v1_test")
         assert kwargs["allow_redirects"] is False
-        samples = [{"video": {"uri": GEMINI_VIDEO}}]
-        result = FakeResp({"done": True, "response": {"generateVideoResponse": {"generatedSamples": samples}}}, status_code=302)
-        result.headers = {"Location": "/operations/other"}
+        result = FakeResp(completed_interaction({"type": "video", "uri": GEMINI_VIDEO}), status_code=302)
+        result.headers = {"Location": "/interactions/other"}
         return result
 
     monkeypatch.setattr(vid.requests, "get", get)
     with pytest.raises(ValueError):
-        vid._poll_gemini_operation("g", "operations/test", max_attempts=1)
+        vid._poll_gemini_interaction("g", "v1_test", max_attempts=1)
 
 
-def test_gemini_poll_is_bounded(monkeypatch):
-    # The MiniMax path bounds its polling; the Gemini operation path must too.
+@pytest.mark.parametrize("status", ["queued", "in_progress"])
+def test_gemini_poll_is_bounded(monkeypatch, status):
+    # The MiniMax path bounds its polling; the Gemini path must too.
     polls = {"count": 0}
 
     def fake_get(url, headers=None, **kw):
         polls["count"] += 1
-        return FakeResp(json_data={"done": False})
+        return FakeResp(json_data={"status": status})
 
     monkeypatch.setattr(vid.requests, "get", fake_get)
     with pytest.raises(Exception, match="timed out"):
-        vid._poll_gemini_operation("g", "operations/op", max_attempts=3, interval=0)
+        vid._poll_gemini_interaction("g", "v1_test", max_attempts=3, interval=0)
     assert polls["count"] == 3
 
 
-def test_gemini_operation_error_is_reported(monkeypatch, tmp_path):
-    # A finished operation carrying an error must not surface as a KeyError on
-    # the missing "response" field.
+@pytest.mark.parametrize(
+    ("interaction", "message"),
+    [
+        ({"status": "failed", "errors": [{"code": "RESOURCE_EXHAUSTED", "message": "quota exceeded"}]}, "RESOURCE_EXHAUSTED quota exceeded"),
+        ({"status": "cancelled"}, r"failed \(cancelled\)"),
+        ({"status": "incomplete"}, r"failed \(incomplete\)"),
+        ({"status": "budget_exceeded"}, r"failed \(budget_exceeded\)"),
+        ({"status": "requires_action"}, r"failed \(requires_action\)"),
+        ({"status": "requires_continuation"}, r"failed \(requires_continuation\)"),
+        (completed_interaction({"type": "text", "text": "I can't make this video."}), "returned no video: I can't make this video.$"),
+        (completed_interaction({"type": "video", "mime_type": "video/mp4"}), "returned no video$"),
+    ],
+    ids=["failed", "cancelled", "incomplete", "budget-exceeded", "requires-action", "requires-continuation", "refused-in-words", "empty-video"],
+)
+def test_gemini_interaction_without_video_is_reported(monkeypatch, tmp_path, interaction, message):
     monkeypatch.setenv("GEMINI_API_KEY", "g")
-
-    def fake_post(url, headers=None, json=None, **kw):
-        return FakeResp(json_data={"name": "operations/op"})
-
-    def fake_get(url, headers=None, **kw):
-        return FakeResp(json_data={"done": True, "error": {"code": 3, "message": "prompt rejected"}})
-
-    monkeypatch.setattr(vid.requests, "post", fake_post)
-    monkeypatch.setattr(vid.requests, "get", fake_get)
+    monkeypatch.setattr(vid.requests, "post", lambda *a, **kw: FakeResp({"id": "v1_test"}))
+    monkeypatch.setattr(vid.requests, "get", lambda *a, **kw: FakeResp(interaction))
     pf = tmp_path / "p.json"
     pf.write_text("x", encoding="utf-8")
     out = tmp_path / "v.mp4"
-    with pytest.raises(Exception, match="prompt rejected"):
+    with pytest.raises(Exception, match=message):
         vid.generate_video(str(pf), [], str(out), "16:9")
     assert not out.exists()
 
 
-def test_gemini_filtered_sample_reports_reason(monkeypatch, tmp_path):
+@pytest.mark.parametrize("data", ["!!!!", " \n", "==", "TVA0*REFU"], ids=["not-base64", "whitespace", "only-padding", "one-bad-character"])
+def test_unreadable_inline_video_preserves_output(monkeypatch, tmp_path, data):
     monkeypatch.setenv("GEMINI_API_KEY", "g")
-    reason = "The generated video was filtered by the safety system."
-
-    def fake_post(url, headers=None, json=None, **kw):
-        return FakeResp(json_data={"name": "operations/op"})
-
-    def fake_get(url, headers=None, **kw):
-        return FakeResp(
-            json_data={
-                "done": True,
-                "response": {
-                    "generateVideoResponse": {
-                        "raiMediaFilteredCount": 1,
-                        "raiMediaFilteredReasons": [reason],
-                    }
-                },
-            }
-        )
-
-    monkeypatch.setattr(vid.requests, "post", fake_post)
-    monkeypatch.setattr(vid.requests, "get", fake_get)
+    interaction = completed_interaction({"type": "video", "mime_type": "video/mp4", "data": data})
+    monkeypatch.setattr(vid.requests, "post", lambda *a, **kw: FakeResp({"id": "v1_test"}))
+    monkeypatch.setattr(vid.requests, "get", lambda *a, **kw: FakeResp(interaction))
     pf = tmp_path / "p.json"
     pf.write_text("x", encoding="utf-8")
-    with pytest.raises(Exception, match="filtered by the safety system"):
-        vid.generate_video(str(pf), [], str(tmp_path / "v.mp4"), "16:9")
+    out = tmp_path / "v.mp4"
+    out.write_bytes(b"previous video")
+    with pytest.raises(ValueError, match="v1_test returned invalid or empty video data"):
+        vid.generate_video(str(pf), [], str(out), "16:9")
+    assert out.read_bytes() == b"previous video"
 
 
-def test_gemini_sample_without_uri_is_reported(monkeypatch, tmp_path):
-    monkeypatch.setenv("GEMINI_API_KEY", "g")
-
-    def fake_post(url, headers=None, json=None, **kw):
-        return FakeResp(json_data={"name": "operations/op"})
-
-    def fake_get(url, headers=None, **kw):
-        return FakeResp(
-            json_data={
-                "done": True,
-                "response": {"generateVideoResponse": {"generatedSamples": [{"video": {}}]}},
-            }
-        )
-
-    monkeypatch.setattr(vid.requests, "post", fake_post)
-    monkeypatch.setattr(vid.requests, "get", fake_get)
-    pf = tmp_path / "p.json"
-    pf.write_text("x", encoding="utf-8")
-    with pytest.raises(Exception, match="without a video URI"):
-        vid.generate_video(str(pf), [], str(tmp_path / "v.mp4"), "16:9")
-
-
-def test_gemini_forwards_aspect_ratio_to_predict_request(monkeypatch, tmp_path):
+def test_gemini_full_flow(monkeypatch, tmp_path):
     monkeypatch.setenv("GEMINI_API_KEY", "g")
     captured = {}
+    video = {"type": "video", "mime_type": "video/mp4", "data": base64.b64encode(b"MP4DATA").decode()}
+    interactions = [{"id": "v1_test", "status": "in_progress"}, completed_interaction(video)]
 
     def fake_post(url, headers=None, json=None, **kw):
-        captured["url"] = url
-        captured["json"] = json
+        assert url == "https://generativelanguage.googleapis.com/v1beta/interactions"
         assert headers["x-goog-api-key"] == "g"
-        return FakeResp(json_data={"name": "operations/op"})
+        captured["json"] = json
+        return FakeResp(json_data={"id": "v1_test", "status": "in_progress"})
 
     def fake_get(url, headers=None, **kw):
+        assert url == "https://generativelanguage.googleapis.com/v1beta/interactions/v1_test"
         assert headers["x-goog-api-key"] == "g"
-        if url == GEMINI_VIDEO:
-            return FakeResp(content=b"video")
-        return FakeResp(
-            json_data={
-                "done": True,
-                "response": {
-                    "generateVideoResponse": {
-                        "generatedSamples": [
-                            {"video": {"uri": GEMINI_VIDEO}}
-                        ]
-                    }
-                },
-            },
-        )
+        return FakeResp(json_data=interactions.pop(0))
 
     monkeypatch.setattr(vid.requests, "post", fake_post)
     monkeypatch.setattr(vid.requests, "get", fake_get)
     pf = tmp_path / "p.json"
     pf.write_text("a tall cat", encoding="utf-8")
+    out = tmp_path / "nested" / "v.mp4"
 
-    vid.generate_video(str(pf), [], str(tmp_path / "v.mp4"), "9:16")
+    msg = vid.generate_video(str(pf), [], str(out), "9:16")
 
-    assert "predictLongRunning" in captured["url"]
-    assert captured["json"]["parameters"]["aspectRatio"] == "9:16"
+    assert captured["json"] == {
+        "model": "gemini-omni-1.2-flash",
+        "input": [{"type": "text", "text": "a tall cat"}],
+        "background": True,
+        "response_format": {"type": "video", "aspect_ratio": "9:16"},
+    }
+    assert out.read_bytes() == b"MP4DATA"
+    assert "successfully" in msg.lower()
 
 
 def test_resolve_falls_back_to_byteplus_agentplan(monkeypatch):
@@ -792,13 +772,14 @@ def test_byteplus_agentplan_rejects_invalid_duration_before_submission(monkeypat
         vid.generate_video(str(pf), [], str(tmp_path / "v.mp4"), "16:9")
 
 
-def test_byteplus_agentplan_rejects_unsupported_aspect_ratio_before_submission(monkeypatch, tmp_path):
-    monkeypatch.setenv("BYTEPLUS_AGENTPLAN_API_KEY", "bp-key")
+@pytest.mark.parametrize(("key", "ratio"), [("BYTEPLUS_AGENTPLAN_API_KEY", "5:4"), ("GEMINI_API_KEY", "1:1")], ids=["byteplus", "gemini"])
+def test_unsupported_aspect_ratio_rejected_before_submission(monkeypatch, tmp_path, key, ratio):
+    monkeypatch.setenv(key, "test-key")
     monkeypatch.setattr(vid.requests, "post", lambda *a, **kw: pytest.fail("must not submit invalid ratio"))
     pf = tmp_path / "prompt.json"
     pf.write_text("a cat", encoding="utf-8")
     with pytest.raises(ValueError, match="Unsupported aspect ratio"):
-        vid.generate_video(str(pf), [], str(tmp_path / "v.mp4"), "5:4")
+        vid.generate_video(str(pf), [], str(tmp_path / "v.mp4"), ratio)
 
 
 def test_byteplus_agentplan_403_reports_plan_tier_upgrade_hint(monkeypatch, tmp_path):

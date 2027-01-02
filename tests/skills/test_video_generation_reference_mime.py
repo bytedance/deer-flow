@@ -40,15 +40,15 @@ def _mock_provider(monkeypatch, provider):
     def fake_post(url, *, json, **kwargs):
         captured["posts"].append(json)
         if provider == "gemini":
-            return FakeResp({"name": "operations/offline-test"})
+            return FakeResp({"id": "v1_offline-test"})
         if provider == "byteplus_agentplan":
             return FakeResp({"id": "cgt-offline-task"})
         return FakeResp({"task_id": "offline-task", "base_resp": {"status_code": 0}})
 
     def fake_get(url, **kwargs):
         captured["gets"].append(url)
-        if url.endswith("/operations/offline-test"):
-            return FakeResp({"done": True, "response": {"generateVideoResponse": {"generatedSamples": [{"video": {"uri": download_url}}]}}})
+        if url.endswith("/interactions/v1_offline-test"):
+            return FakeResp({"status": "completed", "steps": [{"type": "model_output", "content": [{"type": "video", "uri": download_url}]}]})
         if url.endswith("/v1/query/video_generation"):
             return FakeResp({"status": "Success", "file_id": "offline-file", "base_resp": {"status_code": 0}})
         if url.endswith("/v1/files/retrieve"):
@@ -101,12 +101,13 @@ def test_provider_preserves_reference_image_mime(monkeypatch, tmp_path, provider
     assert len(captured["posts"]) == 1
     request = captured["posts"][0]
     if provider == "gemini":
-        references = request["instances"][0]["referenceImages"]
+        *references, text = request["input"]
+        assert text == {"type": "text", "text": "a cat runs"}
         assert len(references) == len(images)
         for reference, (_, image_bytes, expected_mime) in zip(references, images, strict=True):
-            assert reference["referenceType"] == "asset"
-            assert reference["image"]["mimeType"] == expected_mime
-            assert base64.b64decode(reference["image"]["bytesBase64Encoded"]) == image_bytes
+            assert reference["type"] == "image"
+            assert reference["mime_type"] == expected_mime
+            assert base64.b64decode(reference["data"]) == image_bytes
     elif provider == "byteplus_agentplan":
         references = [item for item in request["content"] if item.get("type") == "image_url"]
         assert len(references) == len(images)

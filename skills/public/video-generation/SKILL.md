@@ -52,9 +52,9 @@ python /mnt/skills/public/video-generation/scripts/generate.py \
 Parameters:
 
 - `--prompt-file`: Absolute path to prompt file (JSON or plain text, required)
-- `--reference-images`: Absolute paths to reference images (optional). Images used by the provider must have a recognized filename extension: `.png`, `.jpg`, `.jpeg`, `.webp`, or `.gif` (case-insensitive). Missing or other extensions are rejected before submission. Filenames must match their contents: the script neither validates image contents nor converts bytes. Recognizing an extension does not guarantee that the selected provider accepts that format.
+- `--reference-images`: Absolute paths to reference images (optional). Images used by the provider must have a recognized filename extension: `.png`, `.jpg`, `.jpeg`, `.webp`, or `.gif` (case-insensitive). Missing or other extensions are rejected before submission. Filenames must match their contents: the script neither validates image contents nor converts bytes. Recognizing an extension does not guarantee that the selected provider accepts that format. Gemini decides from the prompt how to use each image, so say there whether it is the opening frame or a reference for a subject or style.
 - `--output-file`: Absolute path to output video file (required)
-- `--aspect-ratio`: Aspect ratio of the generated video for Gemini and BytePlus Agent Plan (optional, defaults to `16:9`; BytePlus Agent Plan supports `16:9`, `9:16`, `1:1`, `4:3`, `3:4`, `21:9`, `adaptive`).
+- `--aspect-ratio`: Aspect ratio of the generated video for Gemini and BytePlus Agent Plan (optional, defaults to `16:9`; Gemini supports `16:9` and `9:16`; BytePlus Agent Plan supports `16:9`, `9:16`, `1:1`, `4:3`, `3:4`, `21:9`, `adaptive`).
 
 ## Specific Templates
 
@@ -184,7 +184,7 @@ script. Do not put their values in prompt files or command-line arguments.
 
 Auto-selected by environment variables (CLI unchanged):
 
-- `GEMINI_API_KEY` set → Gemini Veo (default, unchanged).
+- `GEMINI_API_KEY` set → Gemini Omni (default; `gemini-omni-1.2-flash` through `/v1beta/interactions`, async poll).
 - Otherwise, `MINIMAX_API_KEY` set → MiniMax video (`/v1/video_generation`, async 3-step poll/download).
 - Otherwise, `BYTEPLUS_AGENTPLAN_API_KEY` set → BytePlus Agent Plan Seedance 2.5 (`/api/plan/v3/contents/generations/tasks`, async poll/download).
 - Force with `VIDEO_GENERATION_PROVIDER=gemini|minimax|byteplus_agentplan` (aliases `byteplus`, `byteplus-agentplan`, and `seedance` are also accepted).
