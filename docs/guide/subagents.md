@@ -242,7 +242,9 @@ ID and the response that issued them, so a later user turn, or a later response
 in the same run, can reuse an ID without replacing earlier work or escaping the
 per-run delegation cap. A `task` call that needs approval keeps its ledger entry
 across the pause: the approved call records its result there, and a rejected or
-denied call is recorded as cancelled.
+denied call is recorded as cancelled. A `task` call blocked by
+`GuardrailMiddleware` (either by policy denial or a fail-closed provider error)
+is recorded as failed.
 
 After summarization, the lead can still see an excerpt of a completed task
 whose original tool message has left the conversation window. The ledger

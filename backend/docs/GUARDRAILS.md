@@ -73,7 +73,7 @@ The `GuardrailMiddleware` implements `wrap_tool_call` / `awrap_tool_call` (the s
 
 1. Builds a `GuardrailRequest` with tool name, arguments, and passport reference
 2. Calls `provider.evaluate(request)` on whatever provider is configured
-3. If **deny**: returns `ToolMessage(status="error")` with the reason -- agent sees the denial and adapts
+3. If **deny**: returns `ToolMessage(status="error")` with the reason -- agent sees the denial and adapts. When the blocked tool is `task`, the message also carries `subagent_status="failed"` metadata (for both policy denials and fail-closed provider errors) so the delegation ledger settles the call instead of leaving it `in_progress`
 4. If **allow**: passes through to the actual tool handler
 5. If **provider error** and `fail_closed=true` (default): blocks the call
 6. `GraphBubbleUp` exceptions (LangGraph control signals) are always propagated, never caught
