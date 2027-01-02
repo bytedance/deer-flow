@@ -1642,3 +1642,654 @@ def test_token_budget_hard_stop_preserves_unsigned_invalid_call_positions():
         assert "extra_content" not in out_tcs[0]
         assert "thought_signature" not in out_tcs[0]
         assert out_tcs[1]["extra_content"] == {"google": {"thought_signature": "sig_second_invalid"}}
+
+
+def test_invalid_args_before_empty_args_duplicate_id_does_not_swap_signatures():
+    """An invalid call before a valid empty-arg call sharing id and name keeps each signature in streaming replay."""
+    import json
+
+    import httpx
+
+    for bad_args in ("]bad", "[1, 2]", "123", '"hello"'):
+        captured: list[dict] = []
+        events = [
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "dup",
+                                    "type": "function",
+                                    "function": {"name": "search", "arguments": bad_args},
+                                    "extra_content": {"google": {"thought_signature": "sig_bad"}},
+                                },
+                                {
+                                    "index": 1,
+                                    "id": "dup",
+                                    "type": "function",
+                                    "function": {"name": "search", "arguments": ""},
+                                    "extra_content": {"google": {"thought_signature": "sig_empty_ok"}},
+                                },
+                            ],
+                        },
+                    }
+                ]
+            },
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+        ]
+        sse_body = "".join(f"data: {json.dumps(ev)}\n\n" for ev in events) + "data: [DONE]\n\n"
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            captured.append(json.loads(req.content.decode("utf-8")))
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body)
+
+        client = httpx.Client(transport=httpx.MockTransport(_handler))
+        try:
+            model = _make_model(http_client=client)
+            merged: AIMessageChunk | None = None
+            for chunk in model.stream([HumanMessage(content="Search")]):
+                merged = chunk if merged is None else merged + chunk
+            assert merged is not None
+            msg = _roundtrip_checkpoint(
+                AIMessage(
+                    content=merged.content,
+                    tool_calls=merged.tool_calls,
+                    invalid_tool_calls=merged.invalid_tool_calls,
+                    additional_kwargs=merged.additional_kwargs,
+                )
+            )
+            list(model.stream([HumanMessage(content="Search"), msg, HumanMessage(content="Continue")]))
+        finally:
+            client.close()
+
+        out_tcs = captured[1]["messages"][1]["tool_calls"]
+        assert len(out_tcs) == 2
+        assert [(tc["function"]["arguments"], tc["extra_content"]["google"]["thought_signature"]) for tc in out_tcs] == [
+            ("{}", "sig_empty_ok"),
+            (bad_args, "sig_bad"),
+        ]
+
+
+def test_invalid_args_before_none_args_duplicate_id_does_not_swap_signatures():
+    """An invalid call before a valid None-arg call sharing id and name keeps each signature in non-streaming replay."""
+    model = _make_model()
+    raw_response = {
+        "id": "chatcmpl-swap-none",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "gemini-2.5-pro",
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "dup",
+                            "type": "function",
+                            "function": {"name": "search", "arguments": "{bad"},
+                            "extra_content": {"google": {"thought_signature": "sig_bad"}},
+                        },
+                        {
+                            "id": "dup",
+                            "type": "function",
+                            "function": {"name": "search", "arguments": None},
+                            "extra_content": {"google": {"thought_signature": "sig_none_ok"}},
+                        },
+                    ],
+                },
+            }
+        ],
+    }
+    msg = _roundtrip_checkpoint(model._create_chat_result(raw_response).generations[0].message)
+    assert [tc["args"] for tc in msg.tool_calls] == [{}]
+    assert [tc["args"] for tc in msg.invalid_tool_calls] == ["{bad"]
+
+    payload = model._get_request_payload([HumanMessage(content="Search"), msg, HumanMessage(content="Continue")])
+    out_tcs = payload["messages"][1]["tool_calls"]
+    assert len(out_tcs) == 2
+    assert [(tc["function"]["arguments"], tc["extra_content"]["google"]["thought_signature"]) for tc in out_tcs] == [
+        ("{}", "sig_none_ok"),
+        ("{bad", "sig_bad"),
+    ]
+
+
+def test_duplicate_unindexed_calls_then_indexed_metadata_delta_has_no_phantom_call():
+    """An indexed metadata-only delta after two unindexed calls sharing an id must not fabricate a tool call."""
+    import json
+
+    import httpx
+
+    events = [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "search", "arguments": '{"q": 1}'}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"id": "a", "type": "function", "function": {"name": "search", "arguments": '{"q": 2}'}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "a", "extra_content": {"google": {"thought_signature": "sig_ambiguous"}}}]}}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+    ]
+    sse_body = "".join(f"data: {json.dumps(ev)}\n\n" for ev in events) + "data: [DONE]\n\n"
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body)
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    try:
+        model = _make_model(http_client=client)
+        merged: AIMessageChunk | None = None
+        for chunk in model.stream([HumanMessage(content="Search")]):
+            merged = chunk if merged is None else merged + chunk
+    finally:
+        client.close()
+
+    assert merged is not None
+    assert [(tc["name"], tc["args"], tc["id"]) for tc in merged.tool_calls] == [
+        ("search", {"q": 1}, "a"),
+        ("search", {"q": 2}, "a"),
+    ]
+    assert merged.invalid_tool_calls == []
+
+
+def test_unmatched_retained_call_does_not_steal_dropped_call_metadata():
+    """A retained call with no original match must not take the id or signature reserved for a dropped call."""
+    orig = AIMessage(
+        content="",
+        tool_calls=[
+            {"id": "call_dropped", "name": "search", "args": {"q": "old"}, "type": "tool_call"},
+            {"id": "call_kept", "name": "search", "args": {"q": "keep"}, "type": "tool_call"},
+        ],
+        additional_kwargs={
+            "__deerflow_openai_tool_signatures__": [
+                {"slot": 0, "id": "call_dropped", "name": "search", "args": '{"q": "old"}', "extra_content": {"google": {"thought_signature": "sig_dropped"}}},
+                {"slot": 1, "id": "call_kept", "name": "search", "args": '{"q": "keep"}', "extra_content": {"google": {"thought_signature": "sig_kept"}}},
+            ]
+        },
+    )
+    cloned = clone_ai_message_with_tool_calls(
+        orig,
+        [
+            {"id": None, "name": "search", "args": {"q": "new"}, "type": "tool_call"},
+            orig.tool_calls[1],
+        ],
+    )
+    synced = cloned.additional_kwargs["__deerflow_openai_tool_signatures__"]
+    assert synced[0].get("id") != "call_dropped"
+    assert "extra_content" not in synced[0]
+    assert "thought_signature" not in synced[0]
+    assert synced[1]["id"] == "call_kept"
+    assert synced[1]["extra_content"] == {"google": {"thought_signature": "sig_kept"}}
+
+
+def test_indexed_metadata_delta_before_later_function_keeps_id_and_signature():
+    """An indexed metadata-only delta for a slot whose function arrives later keeps the call ID and signature."""
+    import json
+
+    import httpx
+
+    events = [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "search", "arguments": '{"q": 1}'}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"id": "a", "type": "function", "function": {"name": "search", "arguments": '{"q": 2}'}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 2, "id": "a", "thought_signature": "sig3"}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 2, "function": {"name": "search", "arguments": '{"q": 3}'}}]}, "finish_reason": "tool_calls"}]},
+    ]
+    sse_body = "".join(f"data: {json.dumps(ev)}\n\n" for ev in events) + "data: [DONE]\n\n"
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body)
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    try:
+        model = _make_model(http_client=client)
+        merged: AIMessageChunk | None = None
+        for chunk in model.stream([HumanMessage(content="Search")]):
+            merged = chunk if merged is None else merged + chunk
+    finally:
+        client.close()
+
+    assert merged is not None
+    assert [(tc["name"], tc["args"], tc["id"]) for tc in merged.tool_calls] == [
+        ("search", {"q": 1}, "a"),
+        ("search", {"q": 2}, "a"),
+        ("search", {"q": 3}, "a"),
+    ]
+    persisted = _roundtrip_checkpoint(AIMessage(content=merged.content, tool_calls=merged.tool_calls, invalid_tool_calls=merged.invalid_tool_calls, additional_kwargs=merged.additional_kwargs))
+    payload = model._get_request_payload([HumanMessage(content="Search"), persisted, HumanMessage(content="Continue")])
+    out_tcs = payload["messages"][1]["tool_calls"]
+    assert [tc["id"] for tc in out_tcs] == ["a", "a", "a"]
+    assert out_tcs[2]["function"]["arguments"] == '{"q": 3}'
+    assert out_tcs[2]["thought_signature"] == "sig3"
+
+
+def test_retained_replacement_does_not_steal_signature_reserved_for_surviving_invalid_call():
+    """A retained valid call that replaces an original call must not take the signature of a surviving invalid call."""
+    orig = AIMessage(
+        content="",
+        tool_calls=[{"id": None, "name": "search", "args": {"q": 1}, "type": "tool_call"}],
+        invalid_tool_calls=[{"id": None, "name": "search", "args": "{bad", "type": "invalid_tool_call", "error": None}],
+        additional_kwargs={
+            "__deerflow_openai_tool_signatures__": [
+                {"slot": 0, "name": "search", "args": '{"q": 1}'},
+                {"slot": 1, "name": "search", "args": "{bad", "extra_content": {"google": {"thought_signature": "sig_invalid"}}},
+            ]
+        },
+    )
+    cloned = clone_ai_message_with_tool_calls(
+        orig,
+        [{"id": "new", "name": "search", "args": {"q": 99}, "type": "tool_call"}],
+    )
+    model = _make_model()
+    payload = model._get_request_payload([HumanMessage(content="Search"), cloned, HumanMessage(content="Continue")])
+    out_tcs = payload["messages"][1]["tool_calls"]
+    assert len(out_tcs) == 2
+    assert out_tcs[0]["id"] == "new"
+    assert out_tcs[0]["function"]["arguments"] == '{"q": 99}'
+    assert "extra_content" not in out_tcs[0] and "thought_signature" not in out_tcs[0]
+    assert out_tcs[1]["function"]["arguments"] == "{bad"
+    assert out_tcs[1]["extra_content"] == {"google": {"thought_signature": "sig_invalid"}}
+
+
+def test_partial_json_repaired_stream_calls_keep_their_own_signatures():
+    """Arguments repaired by LangChain's partial-JSON parser still match their own captured records."""
+    model = _make_model()
+    msg = AIMessage(
+        content="",
+        tool_calls=[
+            {"id": "a", "name": "search", "args": {"q": 1}, "type": "tool_call"},
+            {"id": "a", "name": "search", "args": {"q": 2}, "type": "tool_call"},
+        ],
+        additional_kwargs={
+            "__deerflow_openai_tool_signatures__": [
+                {"slot": 0, "stream": True, "id": "a", "name": "search", "args": '{"q":1', "extra_content": {"google": {"thought_signature": "sig1"}}},
+                {"slot": 1, "stream": True, "id": "a", "name": "search", "args": '{"q": 2}', "extra_content": {"google": {"thought_signature": "sig2"}}},
+            ]
+        },
+    )
+    for candidate in (msg, clone_ai_message_with_tool_calls(msg, msg.tool_calls)):
+        payload = model._get_request_payload([HumanMessage(content="Search"), candidate, HumanMessage(content="Continue")])
+        out_tcs = payload["messages"][1]["tool_calls"]
+        assert [(tc["function"]["arguments"], tc["extra_content"]) for tc in out_tcs] == [
+            ('{"q": 1}', {"google": {"thought_signature": "sig1"}}),
+            ('{"q": 2}', {"google": {"thought_signature": "sig2"}}),
+        ]
+
+
+def test_indexed_metadata_delta_after_function_delta_keeps_id_and_signature():
+    """A metadata-only delta after the slot's function delta still supplies the call ID and signature."""
+    import json
+
+    import httpx
+
+    events = [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "search", "arguments": '{"q": 1}'}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"id": "a", "type": "function", "function": {"name": "search", "arguments": '{"q": 2}'}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 2, "function": {"name": "search", "arguments": '{"q": 3}'}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 2, "id": "a", "thought_signature": "s3"}]}, "finish_reason": "tool_calls"}]},
+    ]
+    sse_body = "".join(f"data: {json.dumps(ev)}\n\n" for ev in events) + "data: [DONE]\n\n"
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body)
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    try:
+        model = _make_model(http_client=client)
+        merged: AIMessageChunk | None = None
+        for chunk in model.stream([HumanMessage(content="Search")]):
+            merged = chunk if merged is None else merged + chunk
+    finally:
+        client.close()
+
+    assert merged is not None
+    assert [(tc["name"], tc["args"], tc["id"]) for tc in merged.tool_calls] == [
+        ("search", {"q": 1}, "a"),
+        ("search", {"q": 2}, "a"),
+        ("search", {"q": 3}, "a"),
+    ]
+    persisted = _roundtrip_checkpoint(AIMessage(content=merged.content, tool_calls=merged.tool_calls, invalid_tool_calls=merged.invalid_tool_calls, additional_kwargs=merged.additional_kwargs))
+    payload = model._get_request_payload([HumanMessage(content="Search"), persisted, HumanMessage(content="Continue")])
+    out_tcs = payload["messages"][1]["tool_calls"]
+    assert [(tc["id"], tc["function"]["arguments"], tc.get("thought_signature")) for tc in out_tcs] == [
+        ("a", '{"q": 1}', None),
+        ("a", '{"q": 2}', None),
+        ("a", '{"q": 3}', "s3"),
+    ]
+
+
+def test_later_slot_completion_preserves_slot_order_for_subagent_limit():
+    """A call whose slot completes first still reaches LangChain after an earlier pending slot."""
+    import json
+
+    import httpx
+
+    from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
+
+    events = [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "search", "arguments": '{"q": 1}'}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"id": "a", "type": "function", "function": {"name": "search", "arguments": '{"q": 2}'}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 2, "id": "a", "thought_signature": "s2"}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 3, "id": "b", "type": "function", "function": {"name": "task", "arguments": '{"prompt": "second"}'}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 2, "id": "a", "type": "function", "function": {"name": "task", "arguments": '{"prompt": "first"}'}}]}}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+    ]
+
+    for drop_finish_reason in (False, True):
+        stream_events = events[:-1] if drop_finish_reason else events
+        sse_body = "".join(f"data: {json.dumps(ev)}\n\n" for ev in stream_events) + "data: [DONE]\n\n"
+
+        def _handler(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body)
+
+        client = httpx.Client(transport=httpx.MockTransport(_handler))
+        try:
+            model = _make_model(http_client=client)
+            merged: AIMessageChunk | None = None
+            for chunk in model.stream([HumanMessage(content="Go")]):
+                merged = chunk if merged is None else merged + chunk
+        finally:
+            client.close()
+
+        assert merged is not None
+        assert [(tc["name"], tc["args"], tc["id"]) for tc in merged.tool_calls] == [
+            ("search", {"q": 1}, "a"),
+            ("search", {"q": 2}, "a"),
+            ("task", {"prompt": "first"}, "a"),
+            ("task", {"prompt": "second"}, "b"),
+        ]
+        persisted = _roundtrip_checkpoint(AIMessage(content=merged.content, tool_calls=merged.tool_calls, invalid_tool_calls=merged.invalid_tool_calls, additional_kwargs=merged.additional_kwargs))
+        payload = model._get_request_payload([HumanMessage(content="Go"), persisted, HumanMessage(content="Continue")])
+        out_tcs = payload["messages"][1]["tool_calls"]
+        assert [(tc["id"], tc["function"]["name"], tc["function"]["arguments"]) for tc in out_tcs] == [
+            ("a", "search", '{"q": 1}'),
+            ("a", "search", '{"q": 2}'),
+            ("a", "task", '{"prompt": "first"}'),
+            ("b", "task", '{"prompt": "second"}'),
+        ]
+        assert out_tcs[2]["thought_signature"] == "s2"
+
+        limited = SubagentLimitMiddleware(max_concurrent=1)._truncate_task_calls({"messages": [persisted]})
+        assert limited is not None
+        kept_tasks = [tc for tc in limited["messages"][0].tool_calls if tc["name"] == "task"]
+        assert [tc["args"]["prompt"] for tc in kept_tasks] == ["first"]
+
+
+def test_orphan_metadata_does_not_take_zero_argument_call_signature():
+    """Unbound metadata never wins over a record with an explicit matching name and arguments."""
+    import json
+
+    import httpx
+
+    events = [
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {"id": "a", "type": "function", "function": {"name": "search", "arguments": '{"q": 1}'}, "thought_signature": "s1"},
+                            {"id": "a", "type": "function", "function": {"name": "search", "arguments": '{"q": 2}'}, "thought_signature": "s2"},
+                        ],
+                    },
+                }
+            ]
+        },
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "a", "thought_signature": "late"}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 2, "id": "a", "type": "function", "function": {"name": "search", "arguments": "{}"}, "thought_signature": "s3"}]}, "finish_reason": "tool_calls"}]},
+    ]
+    sse_body = "".join(f"data: {json.dumps(ev)}\n\n" for ev in events) + "data: [DONE]\n\n"
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body)
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    try:
+        model = _make_model(http_client=client)
+        merged: AIMessageChunk | None = None
+        for chunk in model.stream([HumanMessage(content="Search")]):
+            merged = chunk if merged is None else merged + chunk
+    finally:
+        client.close()
+
+    assert merged is not None
+    assert [(tc["name"], tc["args"], tc["id"]) for tc in merged.tool_calls] == [
+        ("search", {"q": 1}, "a"),
+        ("search", {"q": 2}, "a"),
+        ("search", {}, "a"),
+    ]
+    persisted = _roundtrip_checkpoint(AIMessage(content=merged.content, tool_calls=merged.tool_calls, invalid_tool_calls=merged.invalid_tool_calls, additional_kwargs=merged.additional_kwargs))
+    payload = model._get_request_payload([HumanMessage(content="Search"), persisted, HumanMessage(content="Continue")])
+    out_tcs = payload["messages"][1]["tool_calls"]
+    assert [(tc["function"]["arguments"], tc.get("thought_signature")) for tc in out_tcs] == [
+        ('{"q": 1}', "s1"),
+        ('{"q": 2}', "s2"),
+        ("{}", "s3"),
+    ]
+
+
+def test_non_streaming_literal_control_characters_in_arguments_keep_signatures():
+    """Non-streaming arguments with a literal newline or tab match LangChain's lenient JSON parsing."""
+    model = _make_model()
+    for control_char in ("\n", "\t"):
+        raw_args = '{"q":"line1' + control_char + 'line2"}'
+        raw_response = {
+            "id": "chatcmpl-ctrl",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gemini-2.5-pro",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"id": "a", "type": "function", "function": {"name": "search", "arguments": raw_args}, "extra_content": {"google": {"thought_signature": "s1"}}},
+                            {"id": "a", "type": "function", "function": {"name": "search", "arguments": '{"q":2}'}, "extra_content": {"google": {"thought_signature": "s2"}}},
+                        ],
+                    },
+                }
+            ],
+        }
+        msg = _roundtrip_checkpoint(model._create_chat_result(raw_response).generations[0].message)
+        assert [tc["args"] for tc in msg.tool_calls] == [{"q": f"line1{control_char}line2"}, {"q": 2}]
+        assert msg.invalid_tool_calls == []
+
+        payload = model._get_request_payload([HumanMessage(content="Search"), msg, HumanMessage(content="Continue")])
+        out_tcs = payload["messages"][1]["tool_calls"]
+        assert [tc["extra_content"] for tc in out_tcs] == [
+            {"google": {"thought_signature": "s1"}},
+            {"google": {"thought_signature": "s2"}},
+        ]
+
+
+def test_flushed_tool_calls_at_eof_mark_stream_truncated():
+    """Calls flushed after a stream ends without a finish reason still mark the reply truncated."""
+    import asyncio
+    import json
+
+    import httpx
+
+    events = [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"index": 0, "id": "a", "thought_signature": "s0"}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 1, "id": "b", "type": "function", "function": {"name": "search", "arguments": '{"q": 1}'}}]}}]},
+    ]
+
+    def _drive(stream_events: list[dict], *, async_mode: bool) -> AIMessageChunk:
+        sse_body = "".join(f"data: {json.dumps(ev)}\n\n" for ev in stream_events) + "data: [DONE]\n\n"
+
+        if not async_mode:
+
+            def _handler(_req: httpx.Request) -> httpx.Response:
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body)
+
+            client = httpx.Client(transport=httpx.MockTransport(_handler))
+            try:
+                model = _make_model(http_client=client)
+                merged: AIMessageChunk | None = None
+                for chunk in model.stream([HumanMessage(content="Go")]):
+                    merged = chunk if merged is None else merged + chunk
+            finally:
+                client.close()
+            assert merged is not None
+            return merged
+
+        async def _run() -> AIMessageChunk:
+            async def _async_handler(_req: httpx.Request) -> httpx.Response:
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body)
+
+            aclient = httpx.AsyncClient(transport=httpx.MockTransport(_async_handler))
+            try:
+                model = _make_model(http_async_client=aclient)
+                merged_async: AIMessageChunk | None = None
+                async for chunk in model.astream([HumanMessage(content="Go")]):
+                    merged_async = chunk if merged_async is None else merged_async + chunk
+            finally:
+                await aclient.aclose()
+            assert merged_async is not None
+            return merged_async
+
+        return asyncio.run(_run())
+
+    for async_mode in (False, True):
+        truncated = _drive(events, async_mode=async_mode)
+        assert [(tc["name"], tc["args"], tc["id"]) for tc in truncated.tool_calls] == [("search", {"q": 1}, "b")]
+        assert truncated.response_metadata.get("stream_truncated") is True
+
+        finished = _drive(events + [{"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}], async_mode=async_mode)
+        assert [(tc["name"], tc["args"], tc["id"]) for tc in finished.tool_calls] == [("search", {"q": 1}, "b")]
+        assert finished.response_metadata.get("stream_truncated") is not True
+
+
+def test_buffered_fragments_merge_before_continuation():
+    """A continuation arriving after the earlier-slot barrier clears merges with its buffered fragment."""
+    import json
+
+    import httpx
+
+    events = [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"index": 0, "id": "a", "thought_signature": "s0"}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 1, "id": "b", "type": "function", "function": {"name": "search", "arguments": '{"q":'}}]}}]},
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {"index": 0, "id": "a", "type": "function", "function": {"name": "task", "arguments": '{"prompt":"p"}'}},
+                            {"index": 1, "function": {"arguments": "2}"}},
+                        ]
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ]
+        },
+    ]
+    sse_body = "".join(f"data: {json.dumps(ev)}\n\n" for ev in events) + "data: [DONE]\n\n"
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body)
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    try:
+        model = _make_model(http_client=client)
+        merged: AIMessageChunk | None = None
+        for chunk in model.stream([HumanMessage(content="Go")]):
+            merged = chunk if merged is None else merged + chunk
+    finally:
+        client.close()
+
+    assert merged is not None
+    assert [(tc["name"], tc["args"], tc["id"]) for tc in merged.tool_calls] == [
+        ("task", {"prompt": "p"}, "a"),
+        ("search", {"q": 2}, "b"),
+    ]
+    assert merged.invalid_tool_calls == []
+
+
+def test_null_function_in_metadata_update_keeps_buffered_call():
+    """A metadata-only update carrying ``function: null`` does not erase a held call's function payload."""
+    import json
+
+    import httpx
+
+    events = [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"index": 0, "id": "a", "thought_signature": "s0"}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 1, "id": "b", "type": "function", "function": {"name": "search", "arguments": '{"q": 1}'}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 1, "id": "b", "thought_signature": "s1", "function": None}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "a", "type": "function", "function": {"name": "task", "arguments": '{"prompt":"p"}'}}]}, "finish_reason": "tool_calls"}]},
+    ]
+    sse_body = "".join(f"data: {json.dumps(ev)}\n\n" for ev in events) + "data: [DONE]\n\n"
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body)
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    try:
+        model = _make_model(http_client=client)
+        merged: AIMessageChunk | None = None
+        for chunk in model.stream([HumanMessage(content="Go")]):
+            merged = chunk if merged is None else merged + chunk
+    finally:
+        client.close()
+
+    assert merged is not None
+    assert [(tc["name"], tc["args"], tc["id"]) for tc in merged.tool_calls] == [
+        ("task", {"prompt": "p"}, "a"),
+        ("search", {"q": 1}, "b"),
+    ]
+    persisted = _roundtrip_checkpoint(AIMessage(content=merged.content, tool_calls=merged.tool_calls, invalid_tool_calls=merged.invalid_tool_calls, additional_kwargs=merged.additional_kwargs))
+    payload = model._get_request_payload([HumanMessage(content="Go"), persisted, HumanMessage(content="Continue")])
+    out_tcs = payload["messages"][1]["tool_calls"]
+    assert [(tc["function"]["name"], tc.get("thought_signature")) for tc in out_tcs] == [("task", "s0"), ("search", "s1")]
+
+
+def test_reordered_stream_keeps_signatures_for_retained_task():
+    """Calls drained in slot order still pair each signature record with its own call after truncation."""
+    import json
+
+    import httpx
+
+    from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
+
+    events = [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"index": 0, "id": "x", "thought_signature": "s0"}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 2, "id": "a", "type": "function", "function": {"name": "task", "arguments": '{"prompt": "second"}'}, "thought_signature": "s2"}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 1, "id": "a", "type": "function", "function": {"name": "task", "arguments": '{"prompt": "first"}'}, "thought_signature": "s1"}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "x", "type": "function", "function": {"name": "search", "arguments": '{"q": 0}'}}]}, "finish_reason": "tool_calls"}]},
+    ]
+    sse_body = "".join(f"data: {json.dumps(ev)}\n\n" for ev in events) + "data: [DONE]\n\n"
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body)
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    try:
+        model = _make_model(http_client=client)
+        merged: AIMessageChunk | None = None
+        for chunk in model.stream([HumanMessage(content="Go")]):
+            merged = chunk if merged is None else merged + chunk
+    finally:
+        client.close()
+
+    assert merged is not None
+    assert [(tc["name"], tc["args"], tc["id"]) for tc in merged.tool_calls] == [
+        ("search", {"q": 0}, "x"),
+        ("task", {"prompt": "first"}, "a"),
+        ("task", {"prompt": "second"}, "a"),
+    ]
+    persisted = _roundtrip_checkpoint(AIMessage(content=merged.content, tool_calls=merged.tool_calls, invalid_tool_calls=merged.invalid_tool_calls, additional_kwargs=merged.additional_kwargs))
+    limited = SubagentLimitMiddleware(max_concurrent=1)._truncate_task_calls({"messages": [persisted]})
+    assert limited is not None
+    kept = limited["messages"][0]
+    assert [(tc["name"], tc["args"]) for tc in kept.tool_calls] == [("search", {"q": 0}), ("task", {"prompt": "first"})]
+    payload = model._get_request_payload([HumanMessage(content="Go"), kept, HumanMessage(content="Continue")])
+    out_tcs = payload["messages"][1]["tool_calls"]
+    assert [(tc["function"]["name"], tc["function"]["arguments"], tc.get("thought_signature")) for tc in out_tcs] == [
+        ("search", '{"q": 0}', "s0"),
+        ("task", '{"prompt": "first"}', "s1"),
+    ]
