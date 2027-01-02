@@ -19,6 +19,9 @@ DEFAULT_AGENT_NAME_METADATA_VALUE: Final[str] = "__default__"
 # Clients can never supply it: it is popped from both run-config sections at
 # Gateway admission and refused by the run worker's runtime-context merge.
 PROJECT_CONTEXT_KEY: Final[str] = "__deerflow_project_context"
+# Host-created handle for the verified file reply that started this run. The
+# Gateway binds it at admission; hidden messages and checkpoints never restore it.
+FILE_INPUT_CONTEXT_KEY: Final[str] = "__deerflow_file_input"
 AGENT_AUTH_CONTEXT_KEY: Final[str] = "__deerflow_mcp_agent_authority"
 
 # Server-owned record of the Lead Agent turns a run has spent (``{"used": n}``),

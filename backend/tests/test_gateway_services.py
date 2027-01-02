@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 from contextlib import suppress
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -112,9 +113,11 @@ async def orders_chat(_stub_app_config, tmp_path, monkeypatch):
         config = {"configurable": {"thread_id": thread, "checkpoint_ns": ""}}
         if step > 1:
             config = (await state.checkpointer.aget_tuple(config)).config
+        # Match the saver's own string versions, so a real graph can continue.
+        version = f"{step:032}.0"
         head = empty_checkpoint()
-        head.update(channel_values={"messages": [*messages, *turn]}, channel_versions={"messages": step})
-        await state.checkpointer.aput(config, head, {"step": step, "source": "loop", "parents": {}}, {"messages": step})
+        head.update(channel_values={"messages": [*messages, *turn]}, channel_versions={"messages": version})
+        await state.checkpointer.aput(config, head, {"step": step, "source": "loop", "parents": {}}, {"messages": version})
 
     async def read_orders(_bridge, _manager, record, **kwargs):
         graph = kwargs["graph_input"]
@@ -378,6 +381,325 @@ async def test_file_clarification_regenerates_verified_answer(orders_chat):
     assert meta["hide_from_ui"] is True
     assert meta["files"] == original["kwargs"]["input"]["messages"][0]["additional_kwargs"]["files"]
     assert chat.reads == [[{"order": 42}], [{"order": 42}]]
+
+
+@pytest.fixture
+def file_input_tool(orders_chat, monkeypatch):
+    """Run admitted file replies through the real worker, graph and plugin tool."""
+    from deerflow_extension_api import HostCapabilityError, ModelTool, PluginContribution
+    from langchain_core.messages import AIMessage
+    from langgraph.graph import END, START, MessagesState, StateGraph
+    from langgraph.prebuilt import ToolNode
+
+    from app.gateway import services
+    from deerflow.extensions.plugin_tools import build_plugin_tools
+    from deerflow.extensions.registry import ExtensionRegistry
+    from deerflow.runtime import MemoryStreamBridge
+    from deerflow.runtime.runs.worker import run_agent
+
+    seen = []
+
+    async def read_reply(reply):
+        return await reply.read("orders")
+
+    hooks = SimpleNamespace(act=read_reply, bind=lambda reply: reply, calls=1)
+
+    async def read_orders(_payload, context):
+        reply = context.file_input
+        seen.append(SimpleNamespace(context=context, reply=reply, data=None, error=None))
+        if reply is not None:
+            call = seen[-1]
+            try:
+                call.data = await hooks.act(reply)
+            except HostCapabilityError as exc:
+                call.error = exc.code
+        return "done"
+
+    plugin = PluginContribution(namespace="orders", title="Orders", enabled=True, tools=(ModelTool("read", "Read orders", {"type": "object", "properties": {}}, read_orders),))
+    registry = ExtensionRegistry()
+    with registry.attributed_to("test"):
+        registry.plugin(plugin)
+    (tool,) = build_plugin_tools(registry.build())
+    graph = StateGraph(MessagesState)
+    graph.add_node("model", lambda _: {"messages": [AIMessage(content="", tool_calls=[{"id": f"read-orders-{i}", "name": tool.name, "args": {}} for i in range(hooks.calls)])]})
+    graph.add_node("tools", ToolNode([tool]))
+    graph.add_edge(START, "model")
+    graph.add_edge("model", "tools")
+    graph.add_edge("tools", END)
+
+    async def run(_bridge, manager, record, **kwargs):
+        ctx = replace(kwargs["ctx"], file_input=hooks.bind(kwargs["ctx"].file_input))
+        await run_agent(MemoryStreamBridge(), manager, record, **{**kwargs, "ctx": ctx, "agent_factory": lambda *, config: graph.compile()})
+
+    async def execute(response):
+        assert response.is_success, response.text
+        record = await orders_chat.manager.get(response.json()["run_id"])
+        await record.task
+        assert seen, record.error
+        return seen[-1]
+
+    def install():
+        monkeypatch.setattr(services, "run_agent", run)
+
+    return SimpleNamespace(install=install, execute=execute, seen=seen, hooks=hooks)
+
+
+@pytest.mark.asyncio
+async def test_plugin_tool_reads_verified_file_reply(orders_chat, file_input_tool):
+    import hashlib
+
+    from deerflow_extension_api import AdmittedFile, HostCapabilityError
+
+    chat = orders_chat
+    file_input_tool.install()
+
+    async def read_both(reply):
+        with pytest.raises(HostCapabilityError, match="file_field_not_found"):
+            await reply.read("extra")
+        return await reply.read("orders")
+
+    file_input_tool.hooks.act = read_both
+    (await chat.client.post("orders/uploads", files={"files": ("orders.json", b"[]")})).raise_for_status()
+    ref = _file_reference(await chat.upload())
+    response = await chat.submit({"orders": ref}, message_id="answer")
+    call = await file_input_tool.execute(response)
+
+    reply = call.reply
+    assert call.data == chat.data
+    assert reply.files == (AdmittedFile("orders", "orders_1.json", "/mnt/user-data/uploads/orders_1.json", len(chat.data), hashlib.sha256(chat.data).hexdigest()),)
+    assert (reply.request_id, reply.run_id, reply.message_id, reply.replay) == (chat.card.id, response.json()["run_id"], "answer", False)
+
+    # The card is answered now, so submitting it again never reaches the tool.
+    assert (await chat.submit({"orders": ref}, message_id="answer")).status_code == 409
+    assert len(file_input_tool.seen) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["user_id", "thread_id", "run_id"])
+async def test_plugin_tool_hides_file_reply_of_another_execution(orders_chat, file_input_tool, field):
+    file_input_tool.install()
+    file_input_tool.hooks.bind = lambda reply: replace(reply, **{field: "other"})
+    call = await file_input_tool.execute(await orders_chat.submit({"orders": _file_reference(await orders_chat.upload())}))
+    assert call.reply is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["edit", "grow", "delete", "link"])
+async def test_plugin_tool_rejects_file_changed_after_admission(orders_chat, file_input_tool, tmp_path, change):
+    from support.symlinks import symlink_or_skip
+
+    chat = orders_chat
+    file_input_tool.install()
+    ref = _file_reference(await chat.upload())
+    path = chat.directory / ref["filename"]
+
+    async def tamper(reply):
+        if change == "edit":
+            path.write_bytes(chat.data.replace(b"42", b"43"))
+        elif change == "grow":
+            path.write_bytes(chat.data + b" ")
+        else:
+            path.unlink()
+            if change == "link":
+                target = tmp_path / "same-bytes.json"
+                target.write_bytes(chat.data)
+                symlink_or_skip(path, target)
+        return await reply.read("orders")
+
+    file_input_tool.hooks.act = tamper
+    call = await file_input_tool.execute(await chat.submit({"orders": ref}))
+    assert call.error == "file_input_changed"
+    assert call.data is None
+
+
+@pytest.mark.asyncio
+async def test_plugin_tool_accepts_file_rewritten_with_identical_bytes(orders_chat, file_input_tool):
+    """The guarantee covers content, not the identity of the stored file."""
+    chat = orders_chat
+    file_input_tool.install()
+    ref = _file_reference(await chat.upload())
+
+    async def rewrite(reply):
+        staged = chat.directory / "staged"
+        staged.write_bytes(chat.data)
+        staged.replace(chat.directory / ref["filename"])
+        return await reply.read("orders")
+
+    file_input_tool.hooks.act = rewrite
+    call = await file_input_tool.execute(await chat.submit({"orders": ref}))
+    assert call.data == chat.data
+
+
+async def _assert_expired(reply):
+    from deerflow_extension_api import HostCapabilityError
+
+    with pytest.raises(HostCapabilityError) as expired:
+        await reply.read("orders")
+    assert expired.value.code == "file_input_expired"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["return", "error", "cancel", "timeout"])
+async def test_retained_file_reply_expires_with_its_tool_call(orders_chat, file_input_tool, monkeypatch, ending):
+    from deerflow.extensions import plugin_tools
+
+    chat = orders_chat
+    file_input_tool.install()
+    started = asyncio.Event()
+    timeouts = []
+
+    def timeout(delay):
+        timeouts.append(asyncio.timeout(delay))
+        return timeouts[-1]
+
+    monkeypatch.setattr(plugin_tools, "asyncio", SimpleNamespace(to_thread=asyncio.to_thread, timeout=timeout))
+
+    async def act(reply):
+        assert await reply.read("orders") == chat.data
+        started.set()
+        if ending == "error":
+            raise RuntimeError("handler failed")
+        if ending == "timeout":
+            timeouts[0].reschedule(asyncio.get_running_loop().time())
+        if ending in ("cancel", "timeout"):
+            await asyncio.Event().wait()
+
+    file_input_tool.hooks.act = act
+    response = await chat.submit({"orders": _file_reference(await chat.upload())})
+    if ending == "cancel":
+        await asyncio.wait_for(started.wait(), 10)
+        await chat.manager.cancel(response.json()["run_id"])
+    first = await file_input_tool.execute(response)
+    assert started.is_set()
+    assert timeouts[0].expired() is (ending == "timeout")
+    await _assert_expired(first.reply)
+
+    # An unrelated later run has no reply of its own and cannot borrow the old one.
+    async def unexpected(_reply):
+        pytest.fail("An ordinary message has no file reply")
+
+    file_input_tool.hooks.act = unexpected
+    body = {"input": {"messages": [{"type": "human", "content": "Something else"}]}}
+    second = await file_input_tool.execute(await chat.client.post("orders/runs", json=body))
+    assert second.context.run_id != first.reply.run_id
+    assert second.reply is None
+    # Expiry is decided first, so a later cleanup of the file does not hide it.
+    (chat.directory / first.reply.files[0].filename).unlink()
+    await _assert_expired(first.reply)
+
+    # The record of what was submitted stays available.
+    assert first.reply.request_id == chat.card.id
+    assert [file.field for file in first.reply.files] == ["orders"]
+
+
+@pytest.mark.asyncio
+async def test_each_tool_call_of_a_run_gets_its_own_file_reply(orders_chat, file_input_tool, monkeypatch):
+    from contextlib import contextmanager
+
+    from app.gateway.clarification_uploads import AdmittedFileReply
+
+    chat = orders_chat
+    file_input_tool.install()
+    call_ended = asyncio.Event()
+    for_invocation = AdmittedFileReply.for_invocation
+
+    @contextmanager
+    def observed(self, *args):
+        with for_invocation(self, *args) as reply:
+            yield reply
+        call_ended.set()
+
+    monkeypatch.setattr(AdmittedFileReply, "for_invocation", observed)
+    file_input_tool.hooks.calls = 2
+    replies = []
+
+    async def act(reply):
+        replies.append(reply)
+        if len(replies) == 1:
+            return await reply.read("orders")
+        # Wait until the other call has ended, while this run is still active.
+        await asyncio.wait_for(call_ended.wait(), 10)
+        await _assert_expired(replies[0])
+        return await reply.read("orders")
+
+    file_input_tool.hooks.act = act
+    await file_input_tool.execute(await chat.submit({"orders": _file_reference(await chat.upload())}))
+    assert [call.data for call in file_input_tool.seen] == [chat.data, chat.data]
+
+
+@pytest.mark.asyncio
+async def test_file_read_left_running_fails_after_the_tool_call(orders_chat, file_input_tool, monkeypatch):
+    from app.gateway import clarification_uploads
+
+    chat = orders_chat
+    file_input_tool.install()
+    reading, release = asyncio.Event(), asyncio.Event()
+    detached = []
+    run_file_io = clarification_uploads.run_file_io
+
+    async def paused_read(func, *args):
+        data = await run_file_io(func, *args)
+        if func.__name__ == "_read":
+            reading.set()
+            await release.wait()
+        return data
+
+    monkeypatch.setattr(clarification_uploads, "run_file_io", paused_read)
+
+    async def act(reply):
+        detached.append(asyncio.create_task(_assert_expired(reply)))
+        await reading.wait()
+
+    file_input_tool.hooks.act = act
+    try:
+        await file_input_tool.execute(await chat.submit({"orders": _file_reference(await chat.upload())}))
+    finally:
+        release.set()
+    await asyncio.wait_for(detached[0], 10)
+
+
+@pytest.mark.asyncio
+async def test_plugin_tool_marks_regenerated_file_reply_as_replay(orders_chat, file_input_tool):
+    chat = orders_chat
+    original = (await chat.submit({"orders": _file_reference(await chat.upload())})).raise_for_status().json()
+    payload = await chat.prepare_replay(original)
+    file_input_tool.install()
+    call = await file_input_tool.execute(await chat.client.post("orders/runs", json=payload))
+    assert call.reply.replay is True
+    assert call.reply.run_id != original["run_id"]
+    assert call.data == chat.data
+
+
+@pytest.mark.asyncio
+async def test_plugin_tool_runs_without_file_reply_for_ordinary_message(orders_chat, file_input_tool):
+    file_input_tool.install()
+    body = {"input": {"messages": [{"type": "human", "content": "Process the order"}]}}
+    response = await orders_chat.client.post("orders/runs", json=body)
+    call = await file_input_tool.execute(response)
+    assert call.context.run_id == response.json()["run_id"]
+    assert call.reply is None
+
+
+@pytest.mark.asyncio
+async def test_plugin_tool_ignores_unverified_file_metadata(orders_chat, file_input_tool):
+    """History and caller-supplied metadata never become a verified reply."""
+    from deerflow.runtime.context_keys import FILE_INPUT_CONTEXT_KEY
+
+    chat = orders_chat
+    original = (await chat.submit({"orders": _file_reference(await chat.upload())})).raise_for_status().json()
+    answer = await chat.finish(original)
+    await chat.checkpoint(step=2, turn=[answer])
+    file_input_tool.install()
+
+    forged = {"files": answer.additional_kwargs["files"], "run_id": original["run_id"]}
+    body = {
+        "input": {"messages": [{"type": "human", "content": "Process it again", "additional_kwargs": forged}]},
+        "context": {FILE_INPUT_CONTEXT_KEY: "forged"},
+        "config": {"context": {FILE_INPUT_CONTEXT_KEY: "forged"}},
+    }
+    call = await file_input_tool.execute(await chat.client.post("orders/runs", json=body))
+    assert call.context.thread_id == "orders"
+    assert call.reply is None
 
 
 @pytest.mark.asyncio

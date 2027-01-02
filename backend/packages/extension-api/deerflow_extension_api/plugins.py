@@ -13,6 +13,7 @@ from typing import Any, Literal
 
 from deerflow_extension_api.agent_runs import AgentRuns
 from deerflow_extension_api.auth import ExtensionPrincipal
+from deerflow_extension_api.file_input import AdmittedFileInput
 from deerflow_extension_api.settings import FrontendBinding, SettingsContribution, SettingsField, SettingValue
 
 
@@ -42,6 +43,8 @@ class ToolContext(ActionContext):
     thread_id: str | None
     # Host-stamped execution identity, never supplied by tool arguments.
     run_id: str | None = field(default=None, kw_only=True)
+    # Set only when a verified Web file-card reply started this exact run.
+    file_input: AdmittedFileInput | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)

@@ -8,6 +8,7 @@ import json
 import logging
 import re
 from collections.abc import Mapping
+from contextlib import nullcontext
 from copy import deepcopy
 from types import MappingProxyType
 
@@ -19,6 +20,7 @@ from langchain.tools import ToolRuntime
 from langchain_core.tools import StructuredTool, ToolException
 
 from deerflow.config.plugin_settings import defaults
+from deerflow.runtime.context_keys import FILE_INPUT_CONTEXT_KEY
 from deerflow.runtime.user_context import resolve_runtime_owner
 from deerflow.tools.tool_provenance import tag_plugin_tool
 
@@ -87,15 +89,19 @@ def _build_tool(source, plugin, declaration):
             owner = resolve_runtime_owner(runtime)
             if owner is None:
                 raise ToolException("Plugin tools require an execution user.")
-            tool_context = ToolContext(
-                ExtensionPrincipal(owner),
-                MappingProxyType(settings),
-                context.get("thread_id"),
-                run_id=context.get("run_id"),
-                agent_runs=runs.for_plugin(plugin.namespace) if runs is not None else None,
-            )
-            async with asyncio.timeout(30):
-                result = await declaration.handler(MappingProxyType(payload), tool_context)
+            file_input = context.get(FILE_INPUT_CONTEXT_KEY)
+            # The handle expires however the call ends, so a retained one cannot read later.
+            with file_input.for_invocation(owner, context.get("thread_id"), context.get("run_id")) if file_input is not None else nullcontext() as reply:
+                tool_context = ToolContext(
+                    ExtensionPrincipal(owner),
+                    MappingProxyType(settings),
+                    context.get("thread_id"),
+                    run_id=context.get("run_id"),
+                    agent_runs=runs.for_plugin(plugin.namespace) if runs is not None else None,
+                    file_input=reply,
+                )
+                async with asyncio.timeout(30):
+                    result = await declaration.handler(MappingProxyType(payload), tool_context)
             if declaration.response_format == "content_and_artifact":
                 if not isinstance(result, PluginToolResult) or not isinstance(result.content, str) or (result.artifact is not None and not isinstance(result.artifact, Mapping)):
                     raise TypeError("Expected PluginToolResult with text and a JSON object artifact")

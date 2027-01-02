@@ -59,6 +59,7 @@ from deerflow_extension_api.contracts import (
     TaskStopDetail,
     extension,
 )
+from deerflow_extension_api.file_input import AdmittedFile, AdmittedFileInput
 from deerflow_extension_api.host_capabilities import HostCapabilityError
 from deerflow_extension_api.model_invocation import (
     ModelInvocationError,
@@ -117,7 +118,7 @@ from deerflow_extension_api.testing import TestRegistry
 
 #: Contract version. Before 1.0, minors may break and patches are additive.
 #: From 1.0 on, bump the major for breaking changes.
-API_VERSION = "0.2.17"
+API_VERSION = "0.2.18"
 
 __all__ = [
     "AGENT_RUNS_CONTEXT_KEY",
@@ -139,6 +140,8 @@ __all__ = [
     "ModelOutputValidationError",
     "ModelUsage",
     "ActionContext",
+    "AdmittedFile",
+    "AdmittedFileInput",
     "BackendAction",
     "BrowserAssets",
     "BrowserModule",

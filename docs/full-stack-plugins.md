@@ -554,6 +554,51 @@ current installation, and viewer permissions before acting. The host does not
 interpret a reference as delegation or start another Agent. Those behaviors
 belong to the plugin's backend handlers or middleware.
 
+### Verified file replies
+
+`ToolContext.file_input` (extension API 0.2.18) tells a model tool which files the
+user submitted to start the current run. It is an `AdmittedFileInput` when a Web
+Human Input Card file reply started that exact run, and `None` otherwise: for an
+ordinary message or upload, a non-Web client, a delegated subagent, or a run that
+resumes after a tool approval. Hosts before 0.2.18 do not have the field, so read
+it with `getattr(context, "file_input", None)` to support them.
+
+Treat `None` as "no verified file". An ordinary upload does not set this field
+either, so a fallback needs its own input, such as file content passed as a tool
+argument, and that content is not verified. If a call to your tool pauses for human
+approval, do not ask for another card: the approved call runs in a new run without
+the reply. If the tool is genuinely read-only, an operator can avoid the pause with
+`hitl_approval.allow_tools`. Never allow a tool that has side effects just to keep
+the file available: those calls still need their approval.
+
+```python
+reply = context.file_input
+if reply is None or reply.replay:
+    return "No newly submitted file."
+data = await reply.read("orders")
+```
+
+- `files` lists the `field`, stored `filename`, virtual `path`, `size` and `sha256`
+  of each file. The stored name can differ from the uploaded name. It is empty
+  when the card has only optional fields and the user filled none.
+- `read(field)` returns exactly the admitted bytes, or raises `HostCapabilityError`:
+  - `file_input_changed`: the stored bytes differ, or the file is missing, unreadable, a
+    symbolic link or not a regular file. The check covers content, so a regular file rewritten
+    with identical bytes is accepted. Opening `path` yourself skips this check.
+  - `file_field_not_found`: the field has no file.
+  - `file_input_expired`: the tool call that received `file_input` has ended.
+- Read the files before your handler returns. A saved `file_input` cannot read later,
+  not even from another call in the same run; each call gets its own. The other
+  attributes stay available as a record of what was submitted.
+- `replay` is true when the user regenerates an earlier answer. The files are still
+  verified, but the user did not submit them again, so do not repeat an external
+  operation because of them.
+- `request_id`, `run_id` and `message_id` identify the card, run and answer.
+
+The Gateway creates this value from the receipts it checks at admission, never from
+message metadata or tool arguments. A verified upload is not consent to send the
+data elsewhere. That decision stays with the extension.
+
 ### Immutable file review and run configuration evidence
 
 `AgentRuns.configuration_evidence(thread_id, run_id)` returns host-owned proof
