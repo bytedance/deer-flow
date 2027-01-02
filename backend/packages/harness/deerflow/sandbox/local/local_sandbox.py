@@ -1421,7 +1421,99 @@ class LocalSandbox(Sandbox):
         except subprocess.TimeoutExpired:
             logger.warning("Process group for pid %s did not exit after SIGKILL", process.pid)
 
+    @staticmethod
+    def _join_container_path(base: str, relative: str) -> str:
+        base = base.rstrip("/")
+        relative = relative.strip("/")
+        if not base:
+            return f"/{relative}" if relative else "/"
+        if not relative:
+            return base
+        return f"{base}/{relative}"
+
+    def _nested_mounts_under(self, container_path: str) -> list[tuple[str, PathMapping]]:
+        """Return topmost mappings strictly below ``container_path``.
+
+        A more specific mapping shadows the same virtual subtree in its parent
+        mount. Only the closest mounted ancestors are returned; deeper nested
+        mounts are discovered when that ancestor is walked in turn.
+        """
+        base = container_path.rstrip("/") or "/"
+        candidates: list[tuple[str, PathMapping]] = []
+        seen: set[str] = set()
+        for mapping in self.path_mappings:
+            mapping_path = mapping.container_path.rstrip("/") or "/"
+            if mapping_path == base:
+                continue
+            if base == "/":
+                if not mapping_path.startswith("/"):
+                    continue
+                relative = mapping_path.lstrip("/")
+            else:
+                if not mapping_path.startswith(base + "/"):
+                    continue
+                relative = mapping_path[len(base) + 1 :]
+            if not relative or relative in seen:
+                continue
+            seen.add(relative)
+            candidates.append((relative, mapping))
+        return [(relative, mapping) for relative, mapping in candidates if not any(other != relative and relative.startswith(other + "/") for other, _ in candidates)]
+
+    def _nested_search_mounts(self, container_path: str) -> list[tuple[str, PathMapping]]:
+        nested = self._nested_mounts_under(container_path)
+        for _, mapping in nested:
+            root = Path(self._resolved_local_paths[mapping])
+            try:
+                if not stat.S_ISDIR(root.stat().st_mode):
+                    raise NotADirectoryError(mapping.container_path)
+            except OSError:
+                logger.warning("Could not search nested mount %s", mapping.container_path, exc_info=True)
+                raise
+        return nested
+
+    def _list_mapped_tree(self, container_path: str, resolved_path: str | Path, max_depth: int, *, user_data: bool) -> list[str]:
+        container_path = container_path.rstrip("/") or "/"
+        nested = self._nested_mounts_under(container_path)
+        exclude_prefixes = tuple(relative for relative, _ in nested)
+        entries = list_dir(str(resolved_path), max_depth, user_data=user_data, exclude_prefixes=exclude_prefixes)
+        result: list[str] = []
+        for entry in entries:
+            is_dir = entry.endswith(("/", "\\"))
+            reversed_entry = self._reverse_resolve_path(entry.rstrip("/\\")) if is_dir else self._reverse_resolve_path(entry)
+            result.append(f"{reversed_entry}/" if is_dir and not reversed_entry.endswith("/") else reversed_entry)
+        for relative, mapping in nested:
+            depth = relative.count("/") + 1
+            if depth > max_depth:
+                continue
+            mount_root = Path(self._resolved_local_paths[mapping])
+            if not os.path.isdir(mount_root):
+                continue
+            virtual_dir = self._join_container_path(container_path, relative)
+            result.append(f"{virtual_dir}/")
+            if max_depth > depth:
+                result.extend(
+                    self._list_mapped_tree(
+                        mapping.container_path,
+                        mount_root,
+                        max_depth - depth,
+                        user_data=user_data,
+                    )
+                )
+        return result
+
     def list_dir(self, path: str, max_depth=2) -> list[str]:
+        user_data = self._is_user_data_path(path)
+        if self._find_path_mapping(path) is not None:
+            try:
+                result = self._list_mapped_tree(path, self._resolve_path(path), max_depth, user_data=user_data)
+            except OSError as e:
+                if e.filename is None:
+                    raise
+                filename = self._reverse_resolve_path(os.fsdecode(e.filename))
+                filename2 = self._reverse_resolve_path(os.fsdecode(e.filename2)) if e.filename2 is not None else None
+                raise type(e)(e.errno, e.strerror, filename, getattr(e, "winerror", None), filename2) from None
+            return sorted(result)
+
         resolved_path = self._resolve_path(path)
         container_path = path.rstrip("/")
         virtual_children: list[PathMapping] = []
@@ -1438,7 +1530,7 @@ class LocalSandbox(Sandbox):
                 pass
 
         try:
-            entries = list_dir(resolved_path, max_depth, user_data=self._is_user_data_path(path))
+            entries = list_dir(resolved_path, max_depth, user_data=user_data)
         except FileNotFoundError:
             # The requested path may exist only in the container, as the
             # parent of mounted sub-directories (e.g. /mnt/skills with only
@@ -1676,6 +1768,111 @@ class LocalSandbox(Sandbox):
                     raise NotADirectoryError(path)
         return mounts
 
+    def _glob_mapped_tree(
+        self,
+        container_path: str,
+        pattern: str,
+        *,
+        include_dirs: bool,
+        max_results: int,
+        user_data: bool,
+        relative_prefix: str,
+    ) -> tuple[list[str], bool]:
+        container_path = container_path.rstrip("/") or "/"
+        nested = self._nested_search_mounts(container_path)
+        exclude_prefixes = tuple(relative for relative, _ in nested)
+        lookahead = max_results + 1
+        matches, _ = find_glob_matches(
+            Path(self._resolve_path(container_path)),
+            pattern,
+            include_dirs=include_dirs,
+            max_results=lookahead,
+            relative_prefix=relative_prefix,
+            user_data=user_data,
+            exclude_prefixes=exclude_prefixes,
+        )
+        results = [self._reverse_resolve_path(match) for match in matches]
+        if len(results) >= lookahead:
+            return results[:max_results], True
+        for relative, mapping in nested:
+            nested_prefix = f"{relative_prefix}/{relative}" if relative_prefix else relative
+            if include_dirs and path_matches(pattern, nested_prefix):
+                results.append(self._join_container_path(container_path, relative))
+                if len(results) >= lookahead:
+                    return results[:max_results], True
+            remaining = max_results - len(results)
+            nested_matches, nested_truncated = self._glob_mapped_tree(
+                mapping.container_path,
+                pattern,
+                include_dirs=include_dirs,
+                max_results=remaining,
+                user_data=user_data,
+                relative_prefix=nested_prefix,
+            )
+            results.extend(nested_matches)
+            if nested_truncated:
+                return results, True
+        return results, False
+
+    def _grep_mapped_tree(
+        self,
+        container_path: str,
+        pattern: str,
+        *,
+        glob_pattern: str | None,
+        literal: bool,
+        case_sensitive: bool,
+        max_results: int,
+        user_data: bool,
+        coverage: GrepCoverage | None,
+        relative_prefix: str,
+    ) -> tuple[list[GrepMatch], bool]:
+        container_path = container_path.rstrip("/") or "/"
+        nested = self._nested_search_mounts(container_path)
+        exclude_prefixes = tuple(relative for relative, _ in nested)
+        lookahead = max_results + 1
+        matches, _ = find_grep_matches(
+            Path(self._resolve_path(container_path)),
+            pattern,
+            glob_pattern=glob_pattern,
+            literal=literal,
+            case_sensitive=case_sensitive,
+            max_results=lookahead,
+            relative_prefix=relative_prefix,
+            user_data=user_data,
+            display_line=self._grep_line_with_virtual_paths,
+            coverage=coverage,
+            exclude_prefixes=exclude_prefixes,
+        )
+        results = [
+            GrepMatch(
+                path=self._reverse_resolve_path(match.path),
+                line_number=match.line_number,
+                line=match.line,
+            )
+            for match in matches
+        ]
+        if len(results) >= lookahead:
+            return results[:max_results], True
+        for relative, mapping in nested:
+            nested_prefix = f"{relative_prefix}/{relative}" if relative_prefix else relative
+            remaining = max_results - len(results)
+            nested_matches, nested_truncated = self._grep_mapped_tree(
+                mapping.container_path,
+                pattern,
+                glob_pattern=glob_pattern,
+                literal=literal,
+                case_sensitive=case_sensitive,
+                max_results=remaining,
+                user_data=user_data,
+                coverage=coverage,
+                relative_prefix=nested_prefix,
+            )
+            results.extend(nested_matches)
+            if nested_truncated:
+                return results, True
+        return results, False
+
     def glob(self, path: str, pattern: str, *, include_dirs: bool = False, max_results: int = 200) -> tuple[list[str], bool]:
         # /mnt/user-data is the user's own files: their ``*.log`` upload is
         # content, not repository noise, even if the host path sits in a checkout.
@@ -1703,6 +1900,15 @@ class LocalSandbox(Sandbox):
                     if len(results) > max_results:
                         return results[:max_results], True
                 return results, False
+            if self._find_path_mapping(path) is not None:
+                return self._glob_mapped_tree(
+                    path,
+                    pattern,
+                    include_dirs=include_dirs,
+                    max_results=max_results,
+                    user_data=user_data,
+                    relative_prefix="",
+                )
             resolved_path = Path(self._resolve_path(path))
             matches, truncated = find_glob_matches(resolved_path, pattern, include_dirs=include_dirs, max_results=max_results, user_data=user_data)
         except OSError as e:
@@ -1767,6 +1973,18 @@ class LocalSandbox(Sandbox):
                     if len(results) > max_results:
                         return results[:max_results], True
                 return results, False
+            if self._find_path_mapping(path) is not None:
+                return self._grep_mapped_tree(
+                    path,
+                    pattern,
+                    glob_pattern=glob,
+                    literal=literal,
+                    case_sensitive=case_sensitive,
+                    max_results=max_results,
+                    user_data=user_data,
+                    coverage=coverage,
+                    relative_prefix="",
+                )
             resolved_path = Path(self._resolve_path(path))
             matches, truncated = find_grep_matches(
                 resolved_path,

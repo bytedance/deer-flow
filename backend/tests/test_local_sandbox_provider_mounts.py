@@ -1308,3 +1308,168 @@ assert sandbox.download_file(path) == b"first\\r\\nsecond\\n"
             check=False,
         )
         assert completed.returncode == 0, completed.stderr
+
+
+class TestNestedMountSearch:
+    def _nested_sandbox(self, tmp_path):
+        parent = tmp_path / "A"
+        nested = tmp_path / "B"
+        (parent / "data").mkdir(parents=True)
+        nested.mkdir()
+        (parent / "visible.txt").write_text("parent visible\n", encoding="utf-8")
+        (parent / "top.csv").write_text("keep\n", encoding="utf-8")
+        (parent / "data" / "report.csv").write_text("obsolete\n", encoding="utf-8")
+        (parent / "data" / "stale-only.csv").write_text("obsolete\n", encoding="utf-8")
+        (nested / "report.csv").write_text("current\n", encoding="utf-8")
+        (nested / "new.csv").write_text("current\n", encoding="utf-8")
+        sandbox = LocalSandbox(
+            "nested-search",
+            [
+                PathMapping("/project", str(parent), read_only=True),
+                PathMapping("/project/data", str(nested), read_only=True),
+            ],
+        )
+        return sandbox, parent, nested
+
+    def test_list_dir_uses_nested_mount_contents(self, tmp_path):
+        sandbox, _, _ = self._nested_sandbox(tmp_path)
+
+        assert sandbox.list_dir("/project") == [
+            "/project/data/",
+            "/project/data/new.csv",
+            "/project/data/report.csv",
+            "/project/top.csv",
+            "/project/visible.txt",
+        ]
+        assert sandbox.list_dir("/project", max_depth=1) == [
+            "/project/data/",
+            "/project/top.csv",
+            "/project/visible.txt",
+        ]
+
+    def test_glob_uses_nested_mount_contents(self, tmp_path):
+        sandbox, _, _ = self._nested_sandbox(tmp_path)
+
+        matches, truncated = sandbox.glob("/project", "**/*.csv")
+
+        assert sorted(matches) == [
+            "/project/data/new.csv",
+            "/project/data/report.csv",
+            "/project/top.csv",
+        ]
+        assert not truncated
+        assert sandbox.glob("/project", "data", include_dirs=True) == (["/project/data"], False)
+        matches, truncated = sandbox.glob("/project", "data/*.csv")
+        assert sorted(matches) == ["/project/data/new.csv", "/project/data/report.csv"]
+        assert not truncated
+
+    def test_grep_uses_nested_mount_contents(self, tmp_path):
+        sandbox, _, _ = self._nested_sandbox(tmp_path)
+
+        current, truncated = sandbox.grep("/project", "current")
+        obsolete, _ = sandbox.grep("/project", "obsolete")
+        visible, _ = sandbox.grep("/project", "visible", literal=True)
+
+        assert sorted((match.path, match.line_number, match.line) for match in current) == [
+            ("/project/data/new.csv", 1, "current"),
+            ("/project/data/report.csv", 1, "current"),
+        ]
+        assert not truncated
+        assert obsolete == []
+        assert [(match.path, match.line) for match in visible] == [("/project/visible.txt", "parent visible")]
+
+    def test_glob_patterns_and_grep_globs_resolve_under_nested_mount(self, tmp_path):
+        sandbox, _, _ = self._nested_sandbox(tmp_path)
+
+        matches, truncated = sandbox.glob("/project", "data/*.csv")
+        assert sorted(matches) == ["/project/data/new.csv", "/project/data/report.csv"]
+        assert not truncated
+
+        matches, truncated = sandbox.grep("/project", "current", glob="data/*.csv")
+        assert sorted(match.path for match in matches) == ["/project/data/new.csv", "/project/data/report.csv"]
+        assert not truncated
+        matches, truncated = sandbox.grep("/project", "keep", glob="top.csv")
+        assert [match.path for match in matches] == ["/project/top.csv"]
+        assert not truncated
+
+    def test_deeper_nested_mount_overrides_intermediate_mount(self, tmp_path):
+        parent = tmp_path / "A"
+        middle = tmp_path / "B"
+        deepest = tmp_path / "C"
+        (parent / "data" / "sub").mkdir(parents=True)
+        (middle / "sub").mkdir(parents=True)
+        deepest.mkdir()
+        (parent / "data" / "sub" / "old.txt").write_text("stale\n", encoding="utf-8")
+        (middle / "keep.txt").write_text("middle value\n", encoding="utf-8")
+        (middle / "sub" / "old.txt").write_text("stale\n", encoding="utf-8")
+        (deepest / "new.txt").write_text("deep value\n", encoding="utf-8")
+        sandbox = LocalSandbox(
+            "deep-nested",
+            [
+                PathMapping("/project", str(parent), read_only=True),
+                PathMapping("/project/data", str(middle), read_only=True),
+                PathMapping("/project/data/sub", str(deepest), read_only=True),
+            ],
+        )
+
+        assert sandbox.list_dir("/project", max_depth=2) == [
+            "/project/data/",
+            "/project/data/keep.txt",
+            "/project/data/sub/",
+        ]
+        assert sandbox.list_dir("/project", max_depth=3) == [
+            "/project/data/",
+            "/project/data/keep.txt",
+            "/project/data/sub/",
+            "/project/data/sub/new.txt",
+        ]
+        matches, truncated = sandbox.glob("/project", "**/*.txt")
+        assert sorted(matches) == [
+            "/project/data/keep.txt",
+            "/project/data/sub/new.txt",
+        ]
+        assert not truncated
+        matches, truncated = sandbox.grep("/project", "value", literal=True)
+        assert sorted(match.path for match in matches) == [
+            "/project/data/keep.txt",
+            "/project/data/sub/new.txt",
+        ]
+        assert not truncated
+        assert sandbox.grep("/project", "stale", literal=True) == ([], False)
+        assert sandbox.list_dir("/project/data") == [
+            "/project/data/keep.txt",
+            "/project/data/sub/",
+            "/project/data/sub/new.txt",
+        ]
+
+    @pytest.mark.parametrize("limit", [1, 2, 3, 4, 10])
+    def test_nested_search_shares_result_budget(self, tmp_path, limit):
+        sandbox, _, _ = self._nested_sandbox(tmp_path)
+
+        matches, truncated = sandbox.glob("/project", "**/*.csv", max_results=limit)
+        assert len(matches) == min(limit, 3)
+        assert truncated is (limit < 3)
+
+        matches, truncated = sandbox.grep("/project", "parent|current", max_results=limit)
+        assert len(matches) == min(limit, 3)
+        assert truncated is (limit < 3)
+
+    def test_grep_line_under_nested_mount_shows_virtual_path(self, tmp_path):
+        parent = tmp_path / "A"
+        nested = tmp_path / "B"
+        (parent / "data").mkdir(parents=True)
+        nested.mkdir()
+        (parent / "data" / "report.csv").write_text("obsolete\n", encoding="utf-8")
+        (nested / "script.py").write_text(f'DATA = "{nested}/report.csv"\n', encoding="utf-8")
+        sandbox = LocalSandbox(
+            "nested-display",
+            [
+                PathMapping("/project", str(parent), read_only=True),
+                PathMapping("/project/data", str(nested), read_only=True),
+            ],
+        )
+
+        matches, truncated = sandbox.grep("/project", "DATA =")
+
+        assert [(match.path, match.line) for match in matches] == [("/project/data/script.py", 'DATA = "/project/data/report.csv"')]
+        assert not truncated

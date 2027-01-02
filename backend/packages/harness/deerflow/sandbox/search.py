@@ -277,6 +277,21 @@ def should_ignore_path_under_root(path: str, root: str, *, glob: str | None = No
     return should_ignore_path(path_clean, rules=rules)
 
 
+def normalize_exclude_prefixes(prefixes: tuple[str, ...]) -> tuple[str, ...]:
+    """Normalize relative subtree prefixes excluded from a directory walk."""
+    normalized: list[str] = []
+    for prefix in prefixes:
+        clean = prefix.replace("\\", "/").strip("/")
+        if clean:
+            normalized.append(clean)
+    return tuple(normalized)
+
+
+def is_excluded_relative_path(rel_path: str, exclude_prefixes: tuple[str, ...]) -> bool:
+    """Whether ``rel_path`` lies inside one of the excluded relative subtrees."""
+    return any(rel_path == prefix or rel_path.startswith(prefix + "/") for prefix in exclude_prefixes)
+
+
 def path_matches(pattern: str, rel_path: str) -> bool:
     """Match ``rel_path`` (relative to the search root) against a glob pattern.
 
@@ -311,10 +326,12 @@ def find_glob_matches(
     max_results: int = 200,
     relative_prefix: str = "",
     user_data: bool = False,
+    exclude_prefixes: tuple[str, ...] = (),
 ) -> tuple[list[str], bool]:
     matches: list[str] = []
     truncated = False
     root = root.resolve()
+    exclude_prefixes = normalize_exclude_prefixes(exclude_prefixes)
 
     if not root.exists():
         raise FileNotFoundError(root)
@@ -331,10 +348,10 @@ def find_glob_matches(
             raise error
 
     for current_root, dirs, files in os.walk(root, onerror=handle_walk_error):
-        dirs[:] = [name for name in dirs if not rules.should_ignore(name)]
         # root is already resolved; os.walk builds current_root by joining under root,
         # so relative_to() works without an extra stat()/resolve() per directory.
         rel_dir = Path(current_root).relative_to(root)
+        dirs[:] = [name for name in dirs if not rules.should_ignore(name) and not is_excluded_relative_path((rel_dir / name).as_posix(), exclude_prefixes)]
 
         if include_dirs:
             for name in dirs:
@@ -351,6 +368,8 @@ def find_glob_matches(
             if rules.should_ignore(name):
                 continue
             rel_path = (rel_dir / name).as_posix()
+            if is_excluded_relative_path(rel_path, exclude_prefixes):
+                continue
             if relative_prefix:
                 rel_path = f"{relative_prefix}/{rel_path}"
             if path_matches(pattern, rel_path):
@@ -538,6 +557,7 @@ def find_grep_matches(
     user_data: bool = False,
     display_line: Callable[[str], str] | None = None,
     coverage: GrepCoverage | None = None,
+    exclude_prefixes: tuple[str, ...] = (),
 ) -> tuple[list[GrepMatch], bool]:
     """Search text files under ``root``.
 
@@ -568,6 +588,7 @@ def find_grep_matches(
     _max_line_chars = line_summary_length * 10
 
     rules = ignore_rules_for(root, glob=glob_pattern, user_data=user_data)
+    exclude_prefixes = normalize_exclude_prefixes(exclude_prefixes)
 
     def handle_search_error(error: OSError) -> None:
         # Entries may disappear or change type during enumeration or reading.
@@ -582,12 +603,15 @@ def find_grep_matches(
             return
 
         for current_root, dirs, files in os.walk(root, onerror=handle_search_error):
-            dirs[:] = [name for name in dirs if not rules.should_ignore(name)]
             rel_dir = Path(current_root).relative_to(root)
+            dirs[:] = [name for name in dirs if not rules.should_ignore(name) and not is_excluded_relative_path((rel_dir / name).as_posix(), exclude_prefixes)]
             for name in files:
                 if rules.should_ignore(name):
                     continue
-                yield Path(current_root) / name, (rel_dir / name).as_posix()
+                rel_path = (rel_dir / name).as_posix()
+                if is_excluded_relative_path(rel_path, exclude_prefixes):
+                    continue
+                yield Path(current_root) / name, rel_path
 
     for candidate_path, rel_path in candidate_files():
         if relative_prefix:
