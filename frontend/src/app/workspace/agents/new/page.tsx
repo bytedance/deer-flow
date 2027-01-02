@@ -40,11 +40,17 @@ import {
 import { useI18n } from "@/core/i18n/hooks";
 import {
   buildHumanInputResponseText,
+  type HitlApprovalRequest,
+  type HitlApprovalResponse,
   type HumanInputRequest,
   type HumanInputResponse,
 } from "@/core/messages/human-input";
 import { safeLocalStorage } from "@/core/settings/local";
-import { getToolResultStatus, useThreadStream } from "@/core/threads/hooks";
+import {
+  getToolResultStatus,
+  useThreadMetadata,
+  useThreadStream,
+} from "@/core/threads/hooks";
 import { uuid } from "@/core/utils/uuid";
 import { isIMEComposing } from "@/lib/ime";
 import { cn } from "@/lib/utils";
@@ -92,6 +98,12 @@ export default function NewAgentPage() {
 
   // Each Save or later setup result supersedes earlier read-back callbacks.
   const saveAttempt = useRef(0);
+  // Set synchronously: a fast resume may finish before its promise settles.
+  const reviewedSave = useRef<{
+    requestId: string;
+    attempt: number;
+    approvedIds: string[];
+  } | null>(null);
   useEffect(
     () => () => {
       saveAttempt.current += 1;
@@ -99,29 +111,12 @@ export default function NewAgentPage() {
     [],
   );
 
-  const threadId = useMemo(() => uuid(), []);
-
-  const { thread, sendMessage } = useThreadStream({
-    threadId: undefined,
-    context: {
-      mode: "flash",
-      is_bootstrap: true,
-    },
-    onFinish(state) {
-      if (agent || setupAgentStatus !== "requested") {
-        return;
-      }
-      const attempt = ++saveAttempt.current;
-      const resultStatus = getToolResultStatus(state.messages, "setup_agent");
-      if (!agentName || resultStatus === "pending") {
-        setSetupAgentStatus("idle");
-        return;
-      }
-      if (resultStatus === "error") {
-        setSetupAgentStatus("idle");
-        toast.error(t.agents.agentSaveFailed);
-        return;
-      }
+  const [acceptedSave, setAcceptedSave] = useState<{
+    attempt: number;
+    previousError: unknown;
+  } | null>(null);
+  const readBackSave = useCallback(
+    (attempt: number) => {
       void getAgentWithRetry(agentName).then((fetched) => {
         if (saveAttempt.current !== attempt) {
           return;
@@ -136,7 +131,86 @@ export default function NewAgentPage() {
         toast.error(t.agents.agentCreatedPendingRefresh);
       });
     },
+    [agentName, t.agents.agentCreatedPendingRefresh],
+  );
+
+  const threadId = useMemo(() => uuid(), []);
+
+  const metadata = useThreadMetadata(threadId, { enabled: step === "chat" });
+  const {
+    thread,
+    sendMessage,
+    approvalRequests,
+    hasPendingApproval,
+    submitHitlApproval,
+  } = useThreadStream({
+    threadId: undefined,
+    displayThreadId: threadId,
+    restInterrupts: metadata.data?.interrupts,
+    restInterruptsLoading: metadata.isLoading,
+    restInterruptsError: metadata.isError,
+    restInterruptsUpdatedAt: metadata.dataUpdatedAt,
+    context: {
+      mode: "flash",
+      is_bootstrap: true,
+    },
+    onFinish(state) {
+      const review = reviewedSave.current;
+      if (
+        agent ||
+        (review
+          ? review.attempt !== saveAttempt.current
+          : setupAgentStatus !== "requested")
+      )
+        return;
+
+      const attempt = ++saveAttempt.current;
+      const statuses = review
+        ? review.approvedIds.map((id) =>
+            getToolResultStatus(state.messages, "setup_agent", id),
+          )
+        : [getToolResultStatus(state.messages, "setup_agent")];
+      // One successful reviewed call can persist the agent even when a
+      // sibling fails. A rejection or a different call is never evidence.
+      const resultStatus = statuses.includes("success")
+        ? "success"
+        : statuses.length && statuses.every((status) => status === "error")
+          ? "error"
+          : "pending";
+      if (!agentName || resultStatus === "pending") {
+        setSetupAgentStatus("idle");
+        return;
+      }
+      if (resultStatus === "error") {
+        setSetupAgentStatus("idle");
+        toast.error(t.agents.agentSaveFailed);
+        return;
+      }
+      readBackSave(attempt);
+    },
   });
+  useEffect(() => {
+    // A successful approval submission acknowledges creation of the run, not
+    // completion of setup_agent. Reconcile once, only after the run is terminal.
+    if (
+      acceptedSave?.attempt !== saveAttempt.current ||
+      !thread.error ||
+      thread.error === acceptedSave.previousError ||
+      thread.isLoading ||
+      hasPendingApproval
+    ) {
+      return;
+    }
+    setAcceptedSave(null);
+    readBackSave(++saveAttempt.current);
+  }, [
+    acceptedSave,
+    hasPendingApproval,
+    readBackSave,
+    thread.error,
+    thread.isLoading,
+  ]);
+
   useEffect(() => {
     if (typeof window === "undefined" || step !== "chat") {
       return;
@@ -234,14 +308,14 @@ export default function NewAgentPage() {
   const handleChatSubmit = useCallback(
     async (text: string) => {
       const trimmed = text.trim();
-      if (!trimmed || thread.isLoading) return;
+      if (!trimmed || thread.isLoading || hasPendingApproval) return;
       await sendMessage(
         threadId,
         { text: trimmed, files: [] },
         { agent_name: agentName },
       );
     },
-    [agentName, sendMessage, thread.isLoading, threadId],
+    [agentName, hasPendingApproval, sendMessage, thread.isLoading, threadId],
   );
 
   const handleSubmitHumanInput = useCallback(
@@ -273,16 +347,57 @@ export default function NewAgentPage() {
     [agentName, sendMessage, threadId],
   );
 
+  const handleSubmitApproval = useCallback(
+    async (request: HitlApprovalRequest, responses: HitlApprovalResponse[]) => {
+      const setupActions = request.actions.filter(
+        (action) => action.tool_name === "setup_agent",
+      );
+      if (!setupActions.length || request.transport === "live") {
+        return submitHitlApproval(threadId, request, responses);
+      }
+      if (reviewedSave.current?.requestId === request.request_id) return false;
+      const approvedIds = setupActions
+        .filter((action) =>
+          responses.some(
+            (response) =>
+              response.tool_call_id === action.tool_call_id &&
+              response.option_id !== "reject",
+          ),
+        )
+        .map((action) => action.tool_call_id);
+      const attempt = ++saveAttempt.current;
+      reviewedSave.current = {
+        requestId: request.request_id,
+        attempt,
+        approvedIds,
+      };
+      setSetupAgentStatus(approvedIds.length ? "requested" : "idle");
+      const accepted = await submitHitlApproval(threadId, request, responses);
+      if (attempt === saveAttempt.current) {
+        if (!accepted) {
+          reviewedSave.current = null;
+          setSetupAgentStatus("idle");
+        } else if (approvedIds.length) {
+          setAcceptedSave({ attempt, previousError: thread.error });
+        }
+      }
+      return accepted;
+    },
+    [submitHitlApproval, thread.error, threadId],
+  );
+
   const handleSaveAgent = useCallback(async () => {
     if (
       !agentName ||
       agent ||
       thread.isLoading ||
+      hasPendingApproval ||
       setupAgentStatus !== "idle"
     ) {
       return;
     }
 
+    reviewedSave.current = null;
     const attempt = ++saveAttempt.current;
     setSetupAgentStatus("requested");
     setShowSaveHint(false);
@@ -307,6 +422,7 @@ export default function NewAgentPage() {
   }, [
     agent,
     agentName,
+    hasPendingApproval,
     sendMessage,
     setupAgentStatus,
     t.agents.saveCommandMessage,
@@ -340,7 +456,7 @@ export default function NewAgentPage() {
               onSelect={() => void handleSaveAgent()}
               disabled={[
                 Boolean(agent),
-                thread.isLoading,
+                thread.isLoading || hasPendingApproval,
                 setupAgentStatus !== "idle",
               ].some(Boolean)}
             >
@@ -427,6 +543,17 @@ export default function NewAgentPage() {
                 className={cn("size-full", showSaveHint ? "pt-4" : "pt-10")}
                 threadId={threadId}
                 thread={thread}
+                approvalRequests={approvalRequests}
+                onSubmitApproval={handleSubmitApproval}
+                approvalMetadataLoading={
+                  hasPendingApproval && approvalRequests.length === 0
+                }
+                approvalMetadataError={
+                  hasPendingApproval &&
+                  approvalRequests.length === 0 &&
+                  metadata.isError
+                }
+                onReloadApprovalMetadata={() => metadata.refetch()}
                 onSubmitHumanInput={
                   agentName ? handleSubmitHumanInput : undefined
                 }
@@ -459,16 +586,18 @@ export default function NewAgentPage() {
                   </div>
                 ) : (
                   <PromptInput
-                    disabled={thread.isLoading}
+                    disabled={thread.isLoading || hasPendingApproval}
                     onSubmit={({ text }) => void handleChatSubmit(text)}
                   >
                     <PromptInputTextarea
                       autoFocus
                       placeholder={t.agents.createPageSubtitle}
-                      disabled={thread.isLoading}
+                      disabled={thread.isLoading || hasPendingApproval}
                     />
                     <PromptInputFooter className="justify-end">
-                      <PromptInputSubmit disabled={thread.isLoading} />
+                      <PromptInputSubmit
+                        disabled={thread.isLoading || hasPendingApproval}
+                      />
                     </PromptInputFooter>
                   </PromptInput>
                 )}

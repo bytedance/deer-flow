@@ -68,7 +68,7 @@ def _recovered_answer(row, plan):
 
 
 class ApprovalRuntime:
-    def __init__(self, store, *, scope, run_id, mode, timeout, record, journal=None, interactive=True):
+    def __init__(self, store, *, scope, run_id, mode, timeout, record, journal=None, interactive=True, checkpointed=False):
         self.store = store
         self.scope = scope
         self.run_id = run_id
@@ -80,6 +80,7 @@ class ApprovalRuntime:
         self.user_messages = []
         self.closed = False
         self.interactive = interactive
+        self.checkpointed = checkpointed
 
     def set_user_messages(self, messages):
         self.user_messages = list(messages)
