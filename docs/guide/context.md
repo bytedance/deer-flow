@@ -120,7 +120,13 @@ Use `/compact` in the Web UI composer to summarize older context for the current
 
 Manual compaction also returns HTTP 409 when execution is pending or the checkpoint is unavailable, so it cannot confirm the thread is idle.
 
-While a reply is streaming and the header total is enabled, the visible chat checks the Gateway every five seconds for thread usage, including sub-agent usage already reported to the parent run. A sub-agent card can update before that usage reaches the thread total. The header returns to settled usage when streaming ends.
+While a reply is streaming and the header total is enabled, the visible chat checks the Gateway every five seconds for thread usage, including sub-agent usage already reported to the parent run. A sub-agent card can update before that usage reaches the thread total.
+
+When streaming ends or you stop the reply, the header and its menu return to settled usage. A follow-up read checks for a late update. After Stop, this check still runs if you start another reply right away. If a refresh fails, an earlier successful read can still supply the total.
+
+A pending reply can be missing from the live count. Before replacing usage from visible messages with zero, the header checks that the refresh covers the runs seen while streaming. When you restart quickly, the count must also cover earlier tracked replies that were still pending. A reply already counted is included only once. With no history and a zero live total, the count must advance past the first live reading. These checks use counts, so they cannot identify individual runs.
+
+Leaving a thread discards unfinished checks. A confirmed zero survives navigation while the thread stays cached, until a new stream starts or the settled run count increases. Without confirmation, a cached zero falls back to usage from visible messages.
 
 If `run_events.track_token_usage` is off, the Gateway marks active snapshots with `active_usage_tracked: false`. The header keeps using settled usage plus visible in-flight usage, or visible messages alone when no settled usage is available.
 
