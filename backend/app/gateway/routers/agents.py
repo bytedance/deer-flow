@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.gateway.auth.user_provisioning import is_usable_group_name
 from app.gateway.authz import require_permission
-from app.gateway.deps import get_config, require_admin_user
+from app.gateway.deps import get_config, get_run_manager, require_admin_user
 from app.gateway.persistent_writes import run_drained_write
 from deerflow.agents.memory.manager import get_memory_manager
 from deerflow.config.agents_api_config import get_agents_api_config
@@ -34,10 +34,14 @@ from deerflow.persistence.agents import (
     AgentShare,
     AgentShareConflictError,
     AgentSharingUnsupportedError,
+    AgentStore,
     get_agent_store,
 )
 from deerflow.persistence.agents.file import FileAgentStore
+from deerflow.persistence.agents.sql import SqlAgentStore
+from deerflow.runtime import AgentActiveRunsConflictError, AgentDeletionInProgressError, ConflictError, RunManager, RunRecord
 from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.utils.file_io import await_drained
 from deerflow.utils.host_paths import windows_incompatible_segment
 
 logger = logging.getLogger(__name__)
@@ -899,8 +903,9 @@ async def delete_agent(name: str, request: Request) -> None:
         name: The agent name.
 
     Raises:
-        HTTPException: 404 if no per-user copy exists; 409 if only a legacy
-            shared copy exists (suggesting the migration script).
+        HTTPException: 404 if no per-user copy exists; 409 if the agent has
+            active runs, is already being deleted, or only exists as a legacy
+            shared copy.
     """
     _require_agents_api_enabled()
     _validate_agent_name(name)
@@ -909,13 +914,52 @@ async def delete_agent(name: str, request: Request) -> None:
 
     await _reject_shared_agent(name, user_id)
 
+    run_manager = get_run_manager(request)
+    outcome: AgentDeleteOutcome | None = None
+    completed_outcome: list[AgentDeleteOutcome] = []
     try:
-        # Off the event loop: resolve store + cancel → delete → cancel-on-success
-        # (get_agent_store / memory manager do blocking config and FS I/O).
-        outcome = await run_drained_write("Delete agent", _delete_agent_with_memory_cancel, (), name, user_id)
+        async with run_manager.reserve_agent_deletion(name, owner_user_id=user_id) as reservation:
+            if not await run_manager.owns_active_admission(reservation):
+                raise ConflictError(f"Agent '{name}' deletion reservation lease was lost")
+            # Drained: a client disconnect or a lost lease cancels this task, and
+            # ``completed_outcome`` then still reports a delete that committed.
+            outcome = await await_drained(_delete_reserved_agent(run_manager, reservation, name, user_id, completed_outcome))
+    except AgentActiveRunsConflictError:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "agent_has_active_runs",
+                "message": f"Agent '{name}' is currently running. Stop the active run or wait for it to finish before deleting.",
+            },
+        ) from None
+    except AgentDeletionInProgressError:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "agent_deletion_in_progress",
+                "message": f"Agent '{name}' is already being deleted.",
+            },
+        ) from None
+    except ConflictError:
+        # Lease loss cancels the request task; ``await_drained`` runs the
+        # in-flight delete to completion before re-raising CancelledError, so
+        # ``outcome`` is never assigned directly. Check ``completed_outcome`` so
+        # an already-completed delete reports its real outcome rather than 409.
+        if completed_outcome:
+            outcome = completed_outcome[-1]
+        if outcome is None:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "agent_delete_conflict",
+                    "message": f"Agent '{name}' could not be deleted because a conflicting operation is in progress.",
+                },
+            ) from None
     except Exception as e:
         logger.error(f"Failed to delete agent '{name}': {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail="Failed to delete agent")
+        if not completed_outcome:
+            raise HTTPException(status_code=500, detail="Failed to delete agent")
+        outcome = completed_outcome[-1]
 
     if outcome == "legacy":
         raise HTTPException(
@@ -933,20 +977,60 @@ async def delete_agent(name: str, request: Request) -> None:
     logger.info(f"Deleted agent '{name}'")
 
 
-def _delete_agent_with_memory_cancel(name: str, user_id: str | None) -> AgentDeleteOutcome:
-    """Cancel buffered memory, delete the agent, then cancel again on success.
+async def _delete_reserved_agent(
+    run_manager: RunManager,
+    reservation: RunRecord,
+    name: str,
+    user_id: str,
+    completed_outcome: list[AgentDeleteOutcome],
+) -> AgentDeleteOutcome:
+    """Delete the agent while ``reservation`` is fenced against a peer's reclaim.
 
-    Runs entirely in a worker thread so blocking store/memory/config I/O stays
-    off the event loop. Pre-delete cancel closes the debounce-timer race during
-    rmtree; post-success cancel covers work enqueued mid-delete. A rejected
-    delete may still drop buffered work; that update is re-fed on the next turn.
+    Memory cancellation can be slow, so it runs before the fence, which then
+    rejects the delete if the reservation lease expired meanwhile. Pre-delete
+    cancel closes the debounce-timer race during rmtree; post-success cancel
+    covers work enqueued mid-delete.
+    """
+    store, outcome = await asyncio.to_thread(_prepare_agent_delete, name, user_id)
+    if outcome is None:
+        async with run_manager.fence_agent_deletion(reservation) as session:
+            if session is not None and isinstance(store, SqlAgentStore):
+                # The store's own connection would wait for the fence on SQLite.
+                row_deleted = await session.run_sync(store.delete_row, name, user_id=user_id)
+                outcome = await run_drained_write("Delete agent", store.delete_files, (), name, user_id=user_id, row_deleted=row_deleted)
+            else:
+                outcome = await run_drained_write("Delete agent", store.delete, (), name, user_id=user_id)
+                # Final already: a failing fence commit cannot bring the files back.
+                completed_outcome.append(outcome)
+    if not completed_outcome:
+        completed_outcome.append(outcome)
+    if outcome == "deleted":
+        await asyncio.to_thread(_cancel_pending_memory_for_agent, name, user_id)
+    return outcome
+
+
+def _prepare_agent_delete(name: str, user_id: str) -> tuple[AgentStore, AgentDeleteOutcome | None]:
+    """Resolve the store and cancel buffered memory, or return why nothing is deletable.
+
+    Non-deletable layouts (legacy shared-layout file agents and memory-only
+    directories without a backing custom-agent definition) return before
+    touching buffered memory so an active legacy run or preserved memory
+    directory never loses queued extraction updates.
     """
     store = get_agent_store()
+    if isinstance(store, FileAgentStore):
+        paths = get_paths()
+        agent_dir = paths.user_agent_dir(user_id, name)
+        if not agent_dir.exists():
+            if paths.agent_dir(name).exists():
+                return store, "legacy"
+        elif not (agent_dir / "config.yaml").is_file():
+            return store, "not-custom-agent"
+    elif isinstance(store, SqlAgentStore):
+        if not store.exists(name, user_id=user_id) and get_paths().user_agent_dir(user_id, name).exists():
+            return store, "not-custom-agent"
     _cancel_pending_memory_for_agent(name, user_id)
-    outcome = store.delete(name, user_id=user_id)
-    if outcome == "deleted":
-        _cancel_pending_memory_for_agent(name, user_id)
-    return outcome
+    return store, None
 
 
 def _cancel_pending_memory_for_agent(name: str, user_id: str | None) -> None:

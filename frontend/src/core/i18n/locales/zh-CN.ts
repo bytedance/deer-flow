@@ -1723,6 +1723,10 @@ export const zhCN: Translations = {
     delete: "删除",
     deleteConfirm: "确定要删除该智能体吗？此操作不可撤销。",
     deleteSuccess: "智能体已删除",
+    deleteActiveRunsError:
+      "该智能体当前正在运行中。请先停止正在进行的任务或等待其完成后再重试删除。",
+    deleteInProgressError: "该智能体正在删除中，请稍后再试。",
+    deleteConflictError: "当前存在冲突操作，无法删除该智能体，请稍后重试。",
     newChat: "新对话",
     createPageTitle: "设计你的智能体",
     createPageSubtitle: "描述你想要的智能体，我来帮你通过对话创建。",

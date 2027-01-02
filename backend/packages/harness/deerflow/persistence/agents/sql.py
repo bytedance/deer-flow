@@ -21,7 +21,7 @@ import uuid
 from collections.abc import Hashable, Iterable, Sequence
 from datetime import UTC, datetime
 
-from sqlalchemy import Engine, Select, create_engine, delete, event, exists, select, text, tuple_
+from sqlalchemy import Engine, Select, create_engine, delete, event, exists, func, select, text, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.orm.exc import StaleDataError
@@ -99,7 +99,7 @@ def _config_document(config: dict) -> dict:
 
 
 def _definition(row: AgentRow, *, shared: bool = False) -> AgentDefinition:
-    return AgentDefinition(parse_agent_config(row.config or {}, row.name), row.soul or None, shared)
+    return AgentDefinition(parse_agent_config(row.config or {}, row.name), row.soul or None, shared, row.user_id)
 
 
 def _shared_with(user_id: str) -> Select[tuple[AgentRow]]:
@@ -119,6 +119,17 @@ def _shared_with(user_id: str) -> Select[tuple[AgentRow]]:
     # Two groups of one user can each get an agent of the same name from a
     # different owner. The first share target created wins, on every read.
     return select(AgentRow).where(AgentRow.user_id != user_id, member, active_admin).order_by(AgentRow.name, AgentRow.created_at, AgentRow.id)
+
+
+def visible_agent_owners(name: str, user_id: str) -> Select[tuple[str]]:
+    """Owner of the agent ``name`` that ``user_id`` runs, as :meth:`SqlAgentStore.resolve_with_owner` picks it.
+
+    One statement, so a concurrent share change cannot show between the own and
+    the shared lookup.
+    """
+    own = select(AgentRow.user_id).where(AgentRow.user_id == user_id, AgentRow.name == name).scalar_subquery()
+    shared = _shared_with(user_id).where(AgentRow.name == name).limit(1).with_only_columns(AgentRow.user_id).scalar_subquery()
+    return select(func.coalesce(own, shared))
 
 
 def _agents_digest(rows: Iterable[tuple[str, str, dict | None, str | None]]) -> str:
@@ -159,6 +170,19 @@ class SqlAgentStore(AgentStore):
         if row is None:
             raise FileNotFoundError(f"Agent config not found: {name} (user {effective_user})")
         return _definition(row)
+
+    def resolve_with_owner(self, name: str, *, user_id: str | None = None) -> tuple[AgentConfig, str | None]:
+        """Resolve an own or shared agent and its owning user in one DB read."""
+        effective_user = user_id or get_effective_user_id()
+        normalized = name.lower()
+        with self._Session() as session:
+            row = self._row(session, normalized, effective_user)
+            if row is not None:
+                return parse_agent_config(row.config or {}, row.name), row.user_id
+            shared = session.execute(_shared_with(effective_user).where(AgentRow.name == normalized).limit(1)).scalar_one_or_none()
+            if shared is not None:
+                return parse_agent_config(shared.config or {}, shared.name), shared.user_id
+        raise FileNotFoundError(f"Agent config not found: {name} (user {effective_user})")
 
     def exists(self, name: str, *, user_id: str | None = None) -> bool:
         effective_user = user_id or get_effective_user_id()
@@ -274,10 +298,20 @@ class SqlAgentStore(AgentStore):
     def delete(self, name: str, *, user_id: str | None = None) -> AgentDeleteOutcome:
         effective_user = user_id or get_effective_user_id()
         with self._Session() as session:
-            result = session.execute(delete(AgentRow).where(AgentRow.user_id == effective_user, AgentRow.name == name.lower()))
+            row_deleted = self.delete_row(session, name, user_id=effective_user)
             session.commit()
-            row_deleted = result.rowcount > 0
-        agent_dir = get_paths().user_agent_dir(effective_user, name)
+        return self.delete_files(name, user_id=effective_user, row_deleted=row_deleted)
+
+    @staticmethod
+    def delete_row(session: Session, name: str, *, user_id: str) -> bool:
+        """Delete the agent's row in the caller's transaction; the caller commits."""
+        result = session.execute(delete(AgentRow).where(AgentRow.user_id == user_id, AgentRow.name == name.lower()))
+        return result.rowcount > 0
+
+    @staticmethod
+    def delete_files(name: str, *, user_id: str, row_deleted: bool) -> AgentDeleteOutcome:
+        """Remove the files next to a deleted row and report the outcome of the delete."""
+        agent_dir = get_paths().user_agent_dir(user_id, name)
         if row_deleted:
             # The agent existed as a row; remove any co-located on-disk memory
             # (deermem file backend) so it is not orphaned. Mirrors the file

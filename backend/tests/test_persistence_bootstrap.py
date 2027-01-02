@@ -1124,3 +1124,35 @@ def test_baseline_revision_id_is_known() -> None:
     script = ScriptDirectory.from_config(cfg)
     all_ids = {rev.revision for rev in script.walk_revisions()}
     assert BASELINE in all_ids, f"baseline revision id {BASELINE!r} not found in {all_ids}"
+
+
+@asyncio_test
+async def test_migration_0074_run_agent_identity_upgrade_and_downgrade(tmp_path: Path) -> None:
+    """Verify 0074_run_agent_identity adds and cleanly removes columns and index."""
+    engine = create_async_engine(_url(tmp_path, "migration_0074.db"))
+    try:
+        cfg = _get_alembic_config(engine)
+        await asyncio.to_thread(_upgrade, cfg, "0073_run_final_output")
+        async with engine.connect() as conn:
+            cols_before = await conn.run_sync(lambda c: {col["name"] for col in sa.inspect(c).get_columns("runs")})
+            idx_before = await conn.run_sync(lambda c: {ix["name"] for ix in sa.inspect(c).get_indexes("runs")})
+        assert "agent_name" not in cols_before
+        assert "agent_owner_user_id" not in cols_before
+        assert "ix_runs_agent_active" not in idx_before
+
+        await asyncio.to_thread(_upgrade, cfg, "0074_run_agent_identity")
+        async with engine.connect() as conn:
+            cols_after = await conn.run_sync(lambda c: {col["name"] for col in sa.inspect(c).get_columns("runs")})
+            idx_after = await conn.run_sync(lambda c: {ix["name"] for ix in sa.inspect(c).get_indexes("runs")})
+        assert {"agent_name", "agent_owner_user_id"} <= cols_after
+        assert "ix_runs_agent_active" in idx_after
+
+        await asyncio.to_thread(command.downgrade, cfg, "0073_run_final_output")
+        async with engine.connect() as conn:
+            cols_down = await conn.run_sync(lambda c: {col["name"] for col in sa.inspect(c).get_columns("runs")})
+            idx_down = await conn.run_sync(lambda c: {ix["name"] for ix in sa.inspect(c).get_indexes("runs")})
+        assert "agent_name" not in cols_down
+        assert "agent_owner_user_id" not in cols_down
+        assert "ix_runs_agent_active" not in idx_down
+    finally:
+        await engine.dispose()

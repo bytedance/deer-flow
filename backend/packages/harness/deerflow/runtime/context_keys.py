@@ -21,6 +21,11 @@ DEFAULT_AGENT_NAME_METADATA_VALUE: Final[str] = "__default__"
 PROJECT_CONTEXT_KEY: Final[str] = "__deerflow_project_context"
 AGENT_AUTH_CONTEXT_KEY: Final[str] = "__deerflow_mcp_agent_authority"
 
+# Server-owned owner of the custom agent a run was admitted for; ``None`` for a
+# legacy agent that no user owns. Deletion of the agent is blocked for this owner
+# only, so assembly must not load another owner's agent of the same name.
+AGENT_OWNER_CONTEXT_KEY: Final[str] = "__deerflow_agent_owner"
+
 # Server-owned record of the Lead Agent turns a run has spent (``{"used": n}``),
 # installed by the run worker only while ``lead_agent.max_turns`` is in force.
 # One record per run: every graph invocation of that run, a Goal continuation

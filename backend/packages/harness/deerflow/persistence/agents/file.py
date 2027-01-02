@@ -28,6 +28,7 @@ from deerflow.config import agents_config as _ac
 from deerflow.config.agents_config import (
     SOUL_FILENAME,
     AgentConfig,
+    AgentDefinition,
     resolve_agent_dir,
     validate_agent_name,
 )
@@ -47,6 +48,10 @@ class FileAgentStore(AgentStore):
     def get(self, name: str, *, user_id: str | None = None) -> AgentConfig:
         name = validate_agent_name(name)
         agent_dir = resolve_agent_dir(name, user_id=user_id)
+        return self._read_config_from_dir(agent_dir, name)
+
+    @staticmethod
+    def _read_config_from_dir(agent_dir: Path, name: str) -> AgentConfig:
         config_file = agent_dir / "config.yaml"
         if not agent_dir.exists():
             raise FileNotFoundError(f"Agent directory not found: {agent_dir}")
@@ -58,6 +63,22 @@ class FileAgentStore(AgentStore):
         except yaml.YAMLError as e:
             raise ValueError(f"Failed to parse agent config {config_file}: {e}") from e
         return parse_agent_config(data, name)
+
+    def resolve_with_owner(self, name: str, *, user_id: str | None = None) -> tuple[AgentConfig, str | None]:
+        name = validate_agent_name(name)
+        paths = _ac.get_paths()
+        effective_user = user_id or _ac.get_effective_user_id()
+        user_dir = paths.user_agent_dir(effective_user, name)
+        if (user_dir / "config.yaml").exists():
+            return self._read_config_from_dir(user_dir, name), effective_user
+        legacy_dir = paths.agent_dir(name)
+        if (legacy_dir / "config.yaml").exists():
+            return self._read_config_from_dir(legacy_dir, name), None
+        raise FileNotFoundError(f"Agent config not found: {user_dir / 'config.yaml'}")
+
+    def get_definition(self, name: str, *, user_id: str | None = None) -> AgentDefinition:
+        config, owner = self.resolve_with_owner(name, user_id=user_id)
+        return AgentDefinition(config, self.get_soul(name, user_id=user_id), owner_user_id=owner)
 
     def exists(self, name: str, *, user_id: str | None = None) -> bool:
         name = validate_agent_name(name)

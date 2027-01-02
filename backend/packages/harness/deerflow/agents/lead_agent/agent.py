@@ -83,7 +83,7 @@ from deerflow.runtime.checkpoint_mode import (
     frozen_checkpoint_channel_mode,
     inject_checkpoint_mode,
 )
-from deerflow.runtime.context_keys import MCP_BROWSER_USER_CONTEXT_KEY
+from deerflow.runtime.context_keys import AGENT_OWNER_CONTEXT_KEY, MCP_BROWSER_USER_CONTEXT_KEY
 from deerflow.scheduler.runtime import SCHEDULER_CAPABILITY_CONTEXT_KEY, is_scheduler_capability
 from deerflow.skills.storage.skill_storage import SkillStorage, validate_injected_skill_storage
 from deerflow.skills.types import Skill
@@ -1270,6 +1270,10 @@ def _assemble_lead_agent(
     else:
         # Take tools and prompt from one definition: a share can change while the run is assembled.
         agent_definition = load_agent_definition(agent_name, user_id=resolved_user_id) if not is_bootstrap else None
+        if agent_definition is not None and isinstance(runtime_context, Mapping) and AGENT_OWNER_CONTEXT_KEY in runtime_context and not cfg.get("is_subagent"):
+            # Deletion is blocked only for the owner recorded at admission.
+            if agent_definition.owner_user_id != runtime_context[AGENT_OWNER_CONTEXT_KEY]:
+                raise ValueError(f"Agent '{agent_name}' changed ownership or sharing after the run was admitted. Retry to use the updated agent.")
         agent_config = agent_definition.config if agent_definition is not None else None
         agent_soul = (agent_definition.soul or "") if agent_definition is not None else None
     memory_enabled = getattr(agent_config, "memory_enabled", True) is not False

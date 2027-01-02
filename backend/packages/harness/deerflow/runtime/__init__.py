@@ -10,6 +10,10 @@ from .checkpointer import checkpointer_context, get_checkpointer, make_checkpoin
 from .runs import (
     ORPHAN_RECOVERY_STOP_REASON,
     STARTUP_ORPHAN_RECOVERY_ERROR,
+    AgentActiveRunsConflictError,
+    AgentDeletedError,
+    AgentDeletionInProgressError,
+    AgentTargetChangedError,
     CancelOutcome,
     ConflictError,
     DisconnectMode,
@@ -43,6 +47,10 @@ __all__ = [
     "make_checkpointer",
     "reset_checkpointer",
     # runs
+    "AgentActiveRunsConflictError",
+    "AgentDeletedError",
+    "AgentDeletionInProgressError",
+    "AgentTargetChangedError",
     "CancelOutcome",
     "ConflictError",
     "DisconnectMode",

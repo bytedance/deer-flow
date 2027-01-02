@@ -14,6 +14,7 @@ import concurrent.futures
 import logging
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -30,6 +31,8 @@ from deerflow.config.agents_api_config import load_agents_api_config_from_dict
 from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
 from deerflow.config.model_config import ModelConfig
 from deerflow.config.sandbox_config import SandboxConfig
+from deerflow.runtime import RunManager
+from deerflow.runtime.runs.store.memory import MemoryRunStore
 
 pytestmark = pytest.mark.asyncio
 
@@ -69,7 +72,13 @@ async def test_agent_persistent_writes_route_through_write_drain(_agent_env, mon
     await update_agent("planner", AgentUpdateRequest(description="later"))
     await get_agent("planner")
     await update_user_profile(UserProfileUpdateRequest(content="prefs"))
-    await router.delete_agent("planner")
+    delete_request = SimpleNamespace(
+        state=SimpleNamespace(),
+        cookies={},
+        app=SimpleNamespace(state=SimpleNamespace(run_manager=RunManager(store=MemoryRunStore()))),
+        _deerflow_test_bypass_auth=True,
+    )
+    await router.delete_agent("planner", delete_request)
 
     assert calls == ["Create agent", "Create agent", "Update agent", "Update user profile", "Delete agent"]
 

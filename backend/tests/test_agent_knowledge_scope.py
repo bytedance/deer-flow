@@ -99,14 +99,14 @@ async def test_harness_setup_and_self_update_preserve_binding(agent_home):
 
 @pytest.mark.asyncio
 async def test_same_name_file_agents_keep_separate_bindings(agent_home):
-    from app.gateway.services import _load_scope_agent_config
+    from app.gateway.services import _load_scope_agent_target
     from deerflow.persistence.agents import get_agent_store
 
     store = get_agent_store()
     store.create("researcher", {"knowledge_scope": SCOPE}, "Soul", user_id="alice")
     store.create("researcher", {"knowledge_scope": {"version": 1, "mode": "disabled"}}, "Soul", user_id="bob")
-    alice = await _load_scope_agent_config(assistant_id="researcher", user_id="alice")
-    bob = await _load_scope_agent_config(assistant_id="researcher", user_id="bob")
+    alice, _, _, _ = await _load_scope_agent_target(assistant_id="researcher", user_id="alice")
+    bob, _, _, _ = await _load_scope_agent_target(assistant_id="researcher", user_id="bob")
     assert canonicalize_knowledge_scope(alice.knowledge_scope) == SCOPE
     assert bob.knowledge_scope.mode == "disabled"
 
@@ -154,19 +154,19 @@ def self_update_context(request, agent_home, tmp_path):
 @pytest.mark.parametrize("new_groups", [[], ["web"]])
 @pytest.mark.parametrize("scope", [SCOPE, {"version": 1, "mode": "disabled"}, {"version": 1, "mode": "all"}])
 async def test_self_update_removing_knowledge_keeps_next_turn_admissible(self_update_context, old_groups, new_groups, scope):
-    from app.gateway.services import _load_scope_agent_config
+    from app.gateway.services import _load_scope_agent_target
     from deerflow.tools.builtins.update_agent_tool import update_agent as update_tool
 
     store, app, runtime = self_update_context
     config = {"tool_groups": old_groups, "knowledge_scope": scope, "display_name": "Researcher"}
     store.create("researcher", config, "Research soul", user_id="alice")
     store.create("researcher", config, "Bob's soul", user_id="bob")
-    before = await _load_scope_agent_config(assistant_id="researcher", user_id="alice")
+    before, _, _, _ = await _load_scope_agent_target(assistant_id="researcher", user_id="alice")
     admit_message_knowledge_scope({"messages": [HumanMessage(content="Hello")]}, assistant_id="researcher", app_config=app, agent_config=before)
 
     result = update_tool.invoke({"runtime": runtime, "tool_groups": new_groups})
     assert result.update["messages"][0].status == "success"
-    updated = await _load_scope_agent_config(assistant_id="researcher", user_id="alice")
+    updated, _, _, _ = await _load_scope_agent_target(assistant_id="researcher", user_id="alice")
     message = HumanMessage(content="Hello again")
     assert admit_message_knowledge_scope({"messages": [message]}, assistant_id="researcher", app_config=app, agent_config=updated) is None
     assert updated.knowledge_scope is None
@@ -232,7 +232,7 @@ async def http_update_context(self_update_context):
 @pytest.mark.parametrize("new_groups", [[], ["web"]])
 @pytest.mark.parametrize("scope", [SCOPE, {"version": 1, "mode": "disabled"}, {"version": 1, "mode": "all"}])
 async def test_http_removing_knowledge_keeps_next_turn_admissible(http_update_context, old_groups, new_groups, scope):
-    from app.gateway.services import _load_scope_agent_config
+    from app.gateway.services import _load_scope_agent_target
 
     client, store, app, owner = http_update_context
     config = {"tool_groups": old_groups, "knowledge_scope": scope, "display_name": "Researcher"}
@@ -241,7 +241,7 @@ async def test_http_removing_knowledge_keeps_next_turn_admissible(http_update_co
 
     response = await client.put("/api/agents/researcher", json={"tool_groups": new_groups})
     assert response.status_code == 200, response.text
-    updated = await _load_scope_agent_config(assistant_id="researcher", user_id=owner)
+    updated, _, _, _ = await _load_scope_agent_target(assistant_id="researcher", user_id=owner)
     assert admit_message_knowledge_scope({"messages": [HumanMessage(content="Hello again")]}, assistant_id="researcher", app_config=app, agent_config=updated) is None
     assert response.json()["knowledge_scope"] is None
     assert updated.knowledge_scope is None

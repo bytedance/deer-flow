@@ -84,6 +84,12 @@ class RunRow(Base):
     # im_channel, github, extension, mcp_notification). NULL means an
     # interactive or legacy run; legacy rows are never backfilled.
     origin_kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # Resolved custom-agent identity for active-run deletion guards.
+    # Normalized lowercase name and the owner of the agent definition (which
+    # differs from ``user_id`` when executing a group-shared agent). NULL for
+    # default lead_agent, bootstrap, and legacy rows.
+    agent_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    agent_owner_user_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     __table_args__ = (
         Index("ix_runs_thread_status", "thread_id", "status"),
@@ -103,6 +109,13 @@ class RunRow(Base):
             unique=True,
             sqlite_where=text("status IN ('pending', 'running')"),
             postgresql_where=text("status IN ('pending', 'running')"),
+        ),
+        Index(
+            "ix_runs_agent_active",
+            "agent_owner_user_id",
+            "agent_name",
+            sqlite_where=text("status IN ('pending', 'running') AND operation_kind IN ('run', 'agent_delete', 'agent_run_hold') AND agent_name IS NOT NULL"),
+            postgresql_where=text("status IN ('pending', 'running') AND operation_kind IN ('run', 'agent_delete', 'agent_run_hold') AND agent_name IS NOT NULL"),
         ),
     )
 

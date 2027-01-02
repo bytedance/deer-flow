@@ -11,6 +11,8 @@ When user_id is None, no user filtering is applied (single-user mode).
 from __future__ import annotations
 
 import abc
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -234,6 +236,8 @@ class RunStore(abc.ABC):
         idempotency_key: str | None = None,
         evidence_origin: str = "unknown",
         evidence_agent_id: str | None = None,
+        agent_name: str | None = None,
+        agent_owner_user_id: str | None = None,
         idempotency_request: dict[str, Any] | None = None,
     ) -> None:
         pass
@@ -623,6 +627,10 @@ class RunStore(abc.ABC):
         idempotency_key: str | None = None,
         evidence_origin: str = "unknown",
         evidence_agent_id: str | None = None,
+        agent_name: str | None = None,
+        agent_owner_user_id: str | None = None,
+        agent_caller_user_id: str | None = None,
+        required_agent_hold_run_id: str | None = None,
         idempotency_request: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Atomically create an active thread operation with cross-process uniqueness.
@@ -656,6 +664,26 @@ class RunStore(abc.ABC):
             created_at=created_at,
             grace_seconds=grace_seconds,
         )
+
+    @asynccontextmanager
+    async def fence_agent_deletion(self, run_id: str, *, owner_worker_id: str) -> AsyncIterator[Any | None]:
+        """Keep a live ``agent_delete`` reservation from being reclaimed while the body runs.
+
+        Raises ``ConflictError`` when ``owner_worker_id`` no longer holds the
+        reservation. A SQL store yields the session of its fencing transaction,
+        so the caller can delete in the same transaction; others yield ``None``.
+
+        This default only checks ownership on entry. A store that several
+        workers share must override it to hold the reservation through the body.
+        """
+        from deerflow.runtime.runs.manager import ConflictError
+        from deerflow.utils.time import is_lease_expired
+
+        row = await self.get(run_id, user_id=None)
+        lease = row.get("lease_expires_at") if row is not None else None
+        if row is None or row.get("operation_kind") != "agent_delete" or row.get("status") not in ("pending", "running") or row.get("owner_worker_id") != owner_worker_id or (lease is not None and is_lease_expired(lease, grace_seconds=0)):
+            raise ConflictError("Agent deletion reservation is no longer held")
+        yield None
 
     async def create_run_atomic(
         self,

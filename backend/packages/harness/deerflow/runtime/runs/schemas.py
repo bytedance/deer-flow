@@ -18,6 +18,8 @@ class ThreadOperationKind(StrEnum):
     artifact_archive = "artifact_archive"
     branch = "branch"
     delete = "delete"
+    agent_delete = "agent_delete"
+    agent_run_hold = "agent_run_hold"
 
 
 class RunStatus(StrEnum):

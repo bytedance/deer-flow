@@ -1,3 +1,4 @@
+import { throwGatewayApiError } from "@/core/api/errors";
 import { fetch } from "@/core/api/fetcher";
 import { getBackendBaseURL } from "@/core/config";
 export { fetchAgentsApiEnabled } from "@/core/features/api";
@@ -144,10 +145,18 @@ export async function updateAgent(
 }
 
 export async function deleteAgent(name: string): Promise<void> {
-  const res = await fetch(`${getBackendBaseURL()}/api/agents/${name}`, {
-    method: "DELETE",
-  });
-  if (!res.ok) throw new Error(`Failed to delete agent: ${res.statusText}`);
+  const res = await fetch(
+    `${getBackendBaseURL()}/api/agents/${encodeURIComponent(name)}`,
+    {
+      method: "DELETE",
+    },
+  );
+  if (!res.ok) {
+    await throwGatewayApiError(
+      res,
+      `Failed to delete agent: ${res.statusText}`,
+    );
+  }
 }
 
 export async function checkAgentName(

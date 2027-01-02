@@ -31,7 +31,8 @@ from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 from deerflow.persistence.user.im_notifications import DISABLED_BY_OWNER, ImNotificationPreferencesRepository
 
 _FEISHU_ORIGIN = {"provider": "feishu", "account_id": "ou_owner", "chat_id": "oc_private"}
-HEAD = "0073_run_final_output"
+HEAD = "0074_run_agent_identity"
+RUN_FINAL_OUTPUT_REVISION = "0073_run_final_output"
 CRON_CURSOR_REVISION = "0072_scheduled_cron_cursor"
 BATCH_CLAIM_ORDER_REVISION = "0071_batch_claim_order_index"
 GROUP_SHARED_AGENTS_REVISION = "0070_group_shared_agents"
@@ -401,7 +402,8 @@ async def test_coordination_migration_matches_model_and_downgrades(database):
     script = ScriptDirectory.from_config(config)
     assert script.get_current_head() == HEAD
     assert bootstrap._get_head_revision() == HEAD
-    assert script.get_revision(HEAD).down_revision == CRON_CURSOR_REVISION
+    assert script.get_revision(HEAD).down_revision == RUN_FINAL_OUTPUT_REVISION
+    assert script.get_revision(RUN_FINAL_OUTPUT_REVISION).down_revision == CRON_CURSOR_REVISION
     assert script.get_revision(CRON_CURSOR_REVISION).down_revision == BATCH_CLAIM_ORDER_REVISION
     assert script.get_revision(BATCH_CLAIM_ORDER_REVISION).down_revision == GROUP_SHARED_AGENTS_REVISION
     assert script.get_revision(GROUP_SHARED_AGENTS_REVISION).down_revision == BATCH_RECOVERY_REVISION
