@@ -2273,6 +2273,14 @@ export const enUS: Translations = {
     emptyError: "Enter an answer before submitting.",
     requiredError: "Fill in all required fields before submitting.",
     requiredA11yLabel: "required",
+    fileChoose: "Choose a file or drop it here",
+    fileUploading: "Uploading…",
+    fileUploaded: "Uploaded",
+    fileFailed: "Upload failed. Check the file and try again.",
+    fileInvalid: "Choose one file of a supported type.",
+    fileCancel: "Cancel upload",
+    fileRemove: "Remove attachment",
+    fileUnavailable: "File requests are available in Web chat.",
     selectPlaceholder: "Select...",
     answeredValue: (value: string) => `Answered: ${value}`,
     approval: {
@@ -2316,6 +2324,8 @@ export const enUS: Translations = {
         "The approval could not be submitted. Review your decisions and try again.",
       submitTimeout:
         "The approval submission timed out and was stopped. Review your decisions and try again.",
+      modeNotAllowed:
+        "The selected tool permission mode is no longer allowed. Check Tool permissions, then send again.",
       featureDisabled:
         "Tool approval is now disabled. You can still reject all and finish safely.",
       noPending:
@@ -2631,6 +2641,12 @@ export const enUS: Translations = {
       factDeleteConfirmDescription:
         "This fact will be removed from memory immediately. This action cannot be undone.",
       factDeleteSuccess: "Fact deleted",
+      confirmFact: "Confirm",
+      confirmFactSuccess: "Fact confirmed",
+      confirmFactStale:
+        "This fact changed since you last viewed it. Review the updated version before confirming.",
+      factConfirmed: "Confirmed",
+      factConfirmationCount: "Confirmations",
       factContentLabel: "Content",
       factCategoryLabel: "Category",
       factConfidenceLabel: "Confidence",
@@ -2642,7 +2658,7 @@ export const enUS: Translations = {
       factValidationConfidence: "Confidence must be a number between 0 and 1.",
       noFacts: "No saved facts yet.",
       summaryReadOnly:
-        "Summary sections are read-only for now. You can currently add, edit, or delete individual facts, or clear all memory.",
+        "Summary sections are read-only for now. You can currently add, edit, confirm, or delete individual facts, or clear all memory.",
       memoryFullyEmpty: "No memory saved yet.",
       factPreviewLabel: "Fact to delete",
       searchPlaceholder: "Search memory",

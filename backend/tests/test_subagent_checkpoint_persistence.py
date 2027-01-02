@@ -644,7 +644,7 @@ async def test_partial_host_startup_closes_peer_before_parent(native_executor, t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("schema", ["0069_batch_recovery", "0070_group_shared_agents", "0071_batch_claim_order_index", "0072_scheduled_cron_cursor", "current", "guarded"])
+@pytest.mark.parametrize("schema", ["0069_batch_recovery", "0070_group_shared_agents", "0071_batch_claim_order_index", "0072_scheduled_cron_cursor", "0073_run_final_output", "current", "guarded"])
 async def test_embedded_history_does_not_require_or_install_closure_guards(native_executor, tmp_path, schema):
     from alembic import command
     from sqlalchemy.ext.asyncio import create_async_engine

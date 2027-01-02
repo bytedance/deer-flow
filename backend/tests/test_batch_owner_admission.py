@@ -32,7 +32,7 @@ def executor_module(monkeypatch, tmp_path):
     module._shutdown_isolated_subagent_loop()
 
 
-def _executor(module, resolver, capacity=None):
+def _executor(module, resolver, capacity=None, admission_check=None):
     config = AppConfig.model_validate(
         {
             "models": [{"name": "owner-probe", "use": "support.batch_owner:OwnerModel", "model": "offline"}],
@@ -55,11 +55,12 @@ def _executor(module, resolver, capacity=None):
         authz_attributes={"old_grant": True},
         execution_capacity=capacity,
         principal_resolver=resolver,
+        admission_check=admission_check,
     )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["disabled", "different_owner", "fresh_profile", "unchanged"])
+@pytest.mark.parametrize("change", ["disabled", "different_owner", "fresh_profile", "unchanged", "lease_lost"])
 async def test_identity_is_rechecked_after_capacity_wait(executor_module, tmp_path, change):
     capacity = SubagentExecutionCapacity(SubagentRuntimeConfig(max_running=1))
     state = "queued"
@@ -71,7 +72,11 @@ async def test_identity_is_rechecked_after_capacity_wait(executor_module, tmp_pa
             raise PermissionError("Owner disabled")
         return Principal(user_id="different" if state == "different_owner" else "owner", role="user" if state == "fresh_profile" else "admin", oauth_provider="oidc", oauth_id="current")
 
-    executor = _executor(executor_module, resolve, capacity)
+    async def admitted():
+        assert calls == [state]
+        return state != "lease_lost"
+
+    executor = _executor(executor_module, resolve, capacity, admission_check=admitted)
     task = None
     try:
         async with capacity.slot():
@@ -84,8 +89,9 @@ async def test_identity_is_rechecked_after_capacity_wait(executor_module, tmp_pa
         result = await asyncio.wait_for(task, 20)
         assert calls == [change]
         assert result.execution_done_event.is_set()
-        if change in ("disabled", "different_owner"):
-            assert result.status == executor_module.SubagentStatus.FAILED
+        if change in ("disabled", "different_owner", "lease_lost"):
+            expected = executor_module.SubagentStatus.CANCELLED if change == "lease_lost" else executor_module.SubagentStatus.FAILED
+            assert result.status == expected
             assert result.started_at is None
             assert not (tmp_path / "calls.jsonl").exists()
         else:

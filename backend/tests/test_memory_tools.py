@@ -18,6 +18,7 @@ from deerflow.agents.memory.tools import (
     memory_update_tool,
 )
 from deerflow.config.agents_config import AgentDefinition
+from deerflow.config.tool_artifact_config import ToolArtifactConfig
 
 
 class _NamedTool:
@@ -622,6 +623,8 @@ class TestModeGating:
             hitl_approval=SimpleNamespace(enabled=False),
             database=SimpleNamespace(checkpoint_channel_mode="full"),
             authorization=AuthorizationConfig(enabled=False),
+            tool_artifacts=ToolArtifactConfig(),
+            pii_redaction=None,
         )
 
         agent_kwargs = lead_agent_module._make_lead_agent({"configurable": {"agent_name": "test-agent"}}, app_config=app_config)
@@ -658,6 +661,8 @@ class TestModeGating:
             database=SimpleNamespace(checkpoint_channel_mode="full"),
             hitl_approval=SimpleNamespace(enabled=False),
             authorization=AuthorizationConfig(enabled=False),
+            tool_artifacts=ToolArtifactConfig(),
+            pii_redaction=None,
         )
 
         agent_kwargs = lead_agent_module._make_lead_agent({"configurable": {"agent_name": "test-agent"}}, app_config=app_config)

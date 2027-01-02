@@ -13,6 +13,7 @@ from typing import BinaryIO
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 
+from app.gateway import clarification_uploads
 from app.gateway.authz import require_permission, try_acquire_sandbox_for_request
 from app.gateway.deps import get_config
 from app.gateway.persistent_writes import run_drained_write
@@ -21,6 +22,11 @@ from deerflow.config.app_config import AppConfig
 from deerflow.config.paths import get_paths
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.sandbox.sandbox_provider import SandboxProvider, get_sandbox_provider
+from deerflow.uploads.companions import unregister_companion
+from deerflow.uploads.limits import DEFAULT_MAX_FILES as DEFAULT_MAX_FILES
+from deerflow.uploads.limits import get_upload_limit as _get_upload_limit
+from deerflow.uploads.limits import get_uploads_config_value as _get_uploads_config_value
+from deerflow.uploads.limits import max_upload_files
 from deerflow.uploads.manager import (
     UPLOAD_STAGING_PREFIX,
     UPLOAD_STAGING_SUFFIX,
@@ -32,9 +38,11 @@ from deerflow.uploads.manager import (
     enrich_file_listing,
     ensure_uploads_dir,
     get_uploads_dir,
+    hold_upload_copy_lock,
     is_reserved_upload_filename,
     list_files_in_dir,
     normalize_filename,
+    open_upload_copy_lock,
     upload_artifact_url,
     upload_copy_lock,
     upload_virtual_path,
@@ -70,7 +78,6 @@ __all__ = [
 ]
 
 UPLOAD_CHUNK_SIZE = 8192
-DEFAULT_MAX_FILES = 10
 DEFAULT_MAX_FILE_SIZE = 50 * 1024 * 1024
 DEFAULT_MAX_TOTAL_SIZE = 100 * 1024 * 1024
 
@@ -93,6 +100,7 @@ class UploadedFileInfo(BaseModel):
     extension: str | None = None
     modified: float | None = None
     original_filename: str | None = None
+    clarification_receipt: str | None = Field(default=None, exclude_if=lambda value: value is None)
     markdown_file: str | None = None
     markdown_path: str | None = None
     markdown_virtual_path: str | None = None
@@ -153,49 +161,86 @@ def _uses_thread_data_mounts(sandbox_provider: SandboxProvider) -> bool:
     return bool(getattr(sandbox_provider, "uses_thread_data_mounts", False))
 
 
-def _get_uploads_config_value(app_config: AppConfig, key: str, default: object) -> object:
-    """Read a value from the uploads config, supporting dict and attribute access."""
-    uploads_cfg = getattr(app_config, "uploads", None)
-    if isinstance(uploads_cfg, dict):
-        return uploads_cfg.get(key, default)
-    return getattr(uploads_cfg, key, default)
-
-
-def _get_upload_limit(app_config: AppConfig, key: str, default: int, *, legacy_key: str | None = None) -> int:
-    try:
-        value = _get_uploads_config_value(app_config, key, None)
-        if value is None and legacy_key is not None:
-            value = _get_uploads_config_value(app_config, legacy_key, None)
-        if value is None:
-            value = default
-        if isinstance(value, bool):
-            raise ValueError
-        limit = int(value)
-        if limit <= 0:
-            raise ValueError
-        return limit
-    except Exception:
-        logger.warning("Invalid uploads.%s value; falling back to %d", key, default)
-        return default
-
-
 def _get_upload_limits(app_config: AppConfig) -> UploadLimits:
     return UploadLimits(
-        max_files=_get_upload_limit(app_config, "max_files", DEFAULT_MAX_FILES, legacy_key="max_file_count"),
+        max_files=max_upload_files(app_config),
         max_file_size=_get_upload_limit(app_config, "max_file_size", DEFAULT_MAX_FILE_SIZE, legacy_key="max_single_file_size"),
         max_total_size=_get_upload_limit(app_config, "max_total_size", DEFAULT_MAX_TOTAL_SIZE),
     )
 
 
-def _cleanup_uploaded_paths(paths: list[os.PathLike[str] | str]) -> None:
-    for path in reversed(paths):
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
-        except Exception:
-            with suppress(Exception):
-                logger.warning("Failed to clean up upload path after rejected request: %s", path, exc_info=True)
+def _same_published_upload(owned: os.stat_result, current: os.stat_result) -> bool:
+    """Return whether *current* is still the file this request published.
+
+    Device and inode identify the published object. Size and mtime catch a
+    reused inode whose content was replaced in place. ``st_ctime`` is omitted
+    because linking and unlinking the staging name change it.
+    """
+    if not owned.st_ino or not os.path.samestat(owned, current):
+        return False
+    return (current.st_size, current.st_mtime_ns) == (owned.st_size, owned.st_mtime_ns)
+
+
+def _open_upload_copy_lock(uploads_dir: Path) -> int:
+    return open_upload_copy_lock(uploads_dir)
+
+
+def _cleanup_uploaded_paths(
+    published: dict[Path, os.stat_result],
+    converted: list[Path] | None = None,
+    lock_fd: int | None = None,
+) -> None:
+    """Remove only files that still belong to this rejected or cancelled request.
+
+    Cleanup is serialized with upload DELETE. A later request can reuse a
+    deleted name before this rollback runs; those replacements, and their
+    companion records, must stay in place. Companion records are dropped only
+    for originals this request still owns, in the original conversion order.
+    *lock_fd* is the sidecar opened before publication; cleanup holds that
+    descriptor instead of creating the lock after files are already visible.
+    """
+    if not published:
+        return
+    converted_originals = list(converted or [])
+    owned_paths: list[tuple[Path, os.stat_result]] = []
+    owned_originals: set[Path] = set()
+    try:
+        lock = hold_upload_copy_lock(lock_fd) if lock_fd is not None else _upload_copy_lock(next(iter(published)).parent)
+        with lock:
+            for path, owned in published.items():
+                try:
+                    current = path.lstat()
+                except FileNotFoundError:
+                    continue
+                except Exception:
+                    with suppress(Exception):
+                        logger.warning("Failed to inspect upload path after rejected request: %s", path, exc_info=True)
+                    continue
+                if not _same_published_upload(owned, current):
+                    continue
+                owned_paths.append((path, owned))
+                if path in converted_originals:
+                    owned_originals.add(path)
+            # Drop companion records while this request still owns the name.
+            # Publication does not take the DELETE lock, so unregistering after
+            # unlink could erase a later request's record for the reused name.
+            for original in converted_originals:
+                if original in owned_originals:
+                    unregister_companion(original)
+            for path, owned in reversed(owned_paths):
+                try:
+                    current = path.lstat()
+                    if not _same_published_upload(owned, current):
+                        continue
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+                except Exception:
+                    with suppress(Exception):
+                        logger.warning("Failed to clean up upload path after rejected request: %s", path, exc_info=True)
+    except OSError:
+        with suppress(Exception):
+            logger.warning("Failed to lock uploads for rejected-request cleanup", exc_info=True)
 
 
 def _pure_destination(uploads_dir: os.PathLike[str] | str, display_filename: str) -> Path:
@@ -247,6 +292,7 @@ def _link_staged_no_overwrite(
     display_filename: str,
     *,
     unlink_staged: bool = True,
+    published: dict[Path, os.stat_result] | None = None,
 ) -> Path:
     """Worker: publish *staged_path* under *display_filename* atomically, never overwriting.
 
@@ -274,6 +320,9 @@ def _link_staged_no_overwrite(
     """
     file_path = _pure_destination(uploads_dir, display_filename)
     try:
+        # Capture the private staging inode before the name is visible. The
+        # destination can be deleted and reused before the caller resumes.
+        staged = staged_path.lstat() if published is not None else None
         os.link(staged_path, file_path)
     except FileExistsError:
         try:
@@ -286,6 +335,8 @@ def _link_staged_no_overwrite(
         if unlink_staged:
             _remove_staged_file(staged_path)
         raise
+    if published is not None and staged is not None:
+        published[file_path] = staged
     if unlink_staged:
         _remove_staged_file(staged_path)
     return file_path
@@ -297,6 +348,7 @@ def _commit_upload_temp_no_overwrite(
     display_filename: str,
     *,
     unlink_staged: bool = True,
+    published: dict[Path, os.stat_result] | None = None,
 ) -> Path:
     """Worker: close the staged handle and publish the ``.part`` atomically via ``os.link``.
 
@@ -309,7 +361,13 @@ def _commit_upload_temp_no_overwrite(
     inode and removes it itself (``_abort_upload_temp`` on its error path).
     """
     upload_temp.handle.close()
-    return _link_staged_no_overwrite(upload_temp.temp_path, uploads_dir, display_filename, unlink_staged=unlink_staged)
+    return _link_staged_no_overwrite(
+        upload_temp.temp_path,
+        uploads_dir,
+        display_filename,
+        unlink_staged=unlink_staged,
+        published=published,
+    )
 
 
 def _remove_staged_file(staged_path: os.PathLike[str] | str) -> None:
@@ -433,6 +491,8 @@ async def upload_files(
     request: Request,
     files: list[UploadFile] = File(...),
     config: AppConfig = Depends(get_config),
+    clarification_id: str | None = None,
+    clarification_field: str | None = None,
 ) -> UploadResponse:
     """Upload multiple files to a thread's uploads directory.
 
@@ -462,6 +522,13 @@ async def upload_files(
                 detail=f"Filename uses reserved upload staging pattern: {file.filename!r}. Rename the file and upload it again.",
             )
 
+    digest = None
+    if clarification_id is not None or clarification_field is not None:
+        if not clarification_id or not clarification_field or len(files) != 1:
+            raise HTTPException(422, "Expected one upload for a clarification field")
+        fields = await clarification_uploads.pending_fields(request, thread_id, clarification_id)
+        digest = await run_file_io(clarification_uploads.inspect_upload, files[0].file, files[0].filename or "", fields.get(clarification_field), limits)
+
     # Setup runs INSIDE the cleanup scope: open() can acquire the sandbox
     # request lease and then raise (e.g. the acquired lease yields no
     # sandbox), and the finally's aclose() is what releases that partially
@@ -485,6 +552,8 @@ async def upload_files(
                 continue
             try:
                 file_info = await service.ingest_chunks(_stream_upload_file(file), display_name=file.filename)
+                if digest and clarification_id and clarification_field:
+                    file_info["clarification_receipt"] = await run_file_io(clarification_uploads.upload_receipt, thread_id, clarification_id, clarification_field, file_info["filename"], digest)
             except UnsafeFilenameError as exc:
                 # The rejected name must reach the caller: leaving it out of
                 # skipped_files kept `success: true` over an empty `files`

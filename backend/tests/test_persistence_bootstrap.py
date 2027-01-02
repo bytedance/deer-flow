@@ -445,7 +445,7 @@ async def test_scheduled_task_delegation_and_cron_cursor_upgrade_retry_and_downg
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"])
 @pytest.mark.parametrize("fresh", [True, False], ids=["create_all", "upgrade"])
 async def test_subagent_checkpoint_writer_constraints_and_downgrade(tmp_path, backend, fresh):
-    previous, revision = "0072_scheduled_cron_cursor", "0073_subagent_checkpoint_writers"
+    previous, revision = "0073_run_final_output", "0074_subagent_checkpoint_writers"
     engine, schema = await _drift_engine(tmp_path, backend)
     try:
         cfg = _get_alembic_config(engine, postgres_schema=schema)
@@ -499,7 +499,7 @@ async def test_subagent_checkpoint_writer_constraints_and_downgrade(tmp_path, ba
 
 @asyncio_test
 async def test_empty_writer_downgrade_removes_only_its_sqlite_guards(tmp_path):
-    previous, revision = "0072_scheduled_cron_cursor", "0073_subagent_checkpoint_writers"
+    previous, revision = "0073_run_final_output", "0074_subagent_checkpoint_writers"
     engine = create_async_engine(_url(tmp_path))
     cfg = _get_alembic_config(engine)
     try:

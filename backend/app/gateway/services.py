@@ -32,6 +32,7 @@ from app.gateway.auth.session_cookie import ACCESS_TOKEN_COOKIE_NAME
 from app.gateway.auth_disabled import AUTH_DISABLED_USER_ID, AUTH_SOURCE_INTERNAL, AUTH_SOURCE_SESSION, get_auth_disabled_user, is_auth_disabled
 from app.gateway.authz import require_cancel_permission_if, resolve_route_permissions
 from app.gateway.checkpoint_lineage import checkpoint_configurable, checkpoint_exists, checkpoint_messages
+from app.gateway.clarification_uploads import admit_file_reply, pending_fields, verify_file_replay
 from app.gateway.deps import get_checkpointer, get_local_provider, get_run_context, get_run_manager, get_run_store, get_stream_bridge, is_admin_user
 from app.gateway.history_seed import reserve_history_seed, write_history_seed
 from app.gateway.internal_auth import (
@@ -112,6 +113,7 @@ from deerflow.runtime.keyed_lock import KeyedLockTable
 from deerflow.runtime.run_origin import DEERFLOW_ORIGIN_KEY, make_origin
 from deerflow.runtime.runs.naming import resolve_root_run_name
 from deerflow.runtime.runs.schemas import EVIDENCE_ORIGINS
+from deerflow.runtime.runs.structured_output import parse_output_float, validate_final_response_schema
 from deerflow.runtime.secret_context import (
     LegacyRunMetadataSecretError,
     redact_config_secrets,
@@ -1256,7 +1258,7 @@ def _is_retryable_resume_start_failure(record: RunRecord | None) -> bool:
     return record is not None and record.status == RunStatus.error and isinstance(record.error, str) and record.error.startswith("Failed to attach run worker:")
 
 
-async def _discard_failed_resume_admission(request: Request, run_mgr: RunManager, record: RunRecord) -> None:
+async def _discard_failed_admission(request: Request, run_mgr: RunManager, record: RunRecord) -> None:
     """Release a failed admission's key so an identical retry can start work."""
     await get_run_store(request).delete(record.run_id, user_id=record.user_id)
     await run_mgr.cleanup(record.run_id, delay=0)
@@ -2784,7 +2786,6 @@ async def start_run_reporting_reuse(
     except LegacyRunMetadataSecretError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     request_identity = _run_idempotency_request(body)
-    idempotency_request = request_identity if idempotency_key and request_identity["kind"] == "resume" else None
 
     stream_modes = normalize_stream_modes(body.stream_mode)
     bridge = get_stream_bridge(request)
@@ -2855,10 +2856,38 @@ async def start_run_reporting_reuse(
     from app.gateway.coordination_workers import direct_worker_run, managed_task
     from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, THREAD_PREFIX, WAKEUP_PARENT_RUN_METADATA, WORKER_CHECKPOINT_RUN
 
+    if isinstance(body_config, dict) and any(isinstance(section, dict) and "final_response_schema" in section for section in (body_config, body_config.get("context"), body_config.get("configurable"))):
+        raise HTTPException(422, "Pass final_response_schema only in the top-level context")
+    has_schema = "final_response_schema" in body_context
+    if has_schema and getattr(request.state, "coordination_execution_id", None):
+        raise HTTPException(422, "Managed worker runs do not accept final_response_schema")
     if thread_id.startswith(THREAD_PREFIX) and not getattr(request.state, "coordination_execution_id", None):
         if task_id := await managed_task(request, thread_id):
+            if has_schema:
+                raise HTTPException(422, "Managed worker runs do not accept final_response_schema")
             record, reused = await direct_worker_run(request, task_id, body, idempotency_key)
             return RunStart(record, created=False, reused=reused)
+
+    final_response_schema = None
+    if has_schema:
+        if getattr(request, "path_params", {}).get("thread_id") != thread_id:
+            raise HTTPException(422, "final_response_schema requires a thread-scoped run")
+        body_context = dict(body_context)
+        try:
+            schema = body_context.pop("final_response_schema")
+            if isinstance(request, Request):
+                # FastAPI has already rounded floating-point tokens in the parsed body.
+                schema = json.loads(await request.body(), parse_float=parse_output_float)["context"]["final_response_schema"]
+            final_response_schema = await validate_final_response_schema(schema)
+        except ValueError as exc:
+            raise HTTPException(422, "Invalid or unsupported context.final_response_schema") from exc
+        except RuntimeError as exc:
+            raise HTTPException(503, "Response schema validation unavailable") from exc
+        body = body.model_copy(update={"context": body_context})
+        request_identity["schema_sha256"] = hashlib.sha256(final_response_schema.encode()).hexdigest()
+    # The private digest also identifies unkeyed structured runs while the
+    # owning worker has staged a status but has not committed its result.
+    idempotency_request = request_identity if has_schema or (idempotency_key and request_identity["kind"] == "resume") else None
 
     owner_context_token = set_current_user(SimpleNamespace(id=owner_user_id)) if owner_user_id else None
     try:
@@ -2866,6 +2895,9 @@ async def start_run_reporting_reuse(
         # Validate even when resume takes precedence, so ignored input cannot
         # appear to have been admitted or persist as unchecked run audit data.
         normalized_input = normalize_input(body.input, trusted_internal=is_internal_caller)
+        file_reply_key = await admit_file_reply(request, thread_id, body, normalized_input, app_config)
+        if file_reply_key:
+            idempotency_key = file_reply_key
         # Cold resolution imports the lead-agent stack. Use the assembly pool
         # so import-lock waiters cannot starve unrelated default-executor work.
         # Keep this before admission so import failures cannot create a run.
@@ -2975,10 +3007,14 @@ async def start_run_reporting_reuse(
         merge_run_context_overrides(config, getattr(body, "context", None), internal=is_internal_caller)
         from deerflow.approvals.policy import resolve_mode
 
-        try:
-            resolve_mode(app_config.hitl_approval, config.get("context") or {})
-        except (ValueError, TypeError) as exc:
-            raise HTTPException(422, detail={"code": "invalid_approval_mode", "message": "The selected tool approval mode is not allowed"}) from exc
+        # The mode only steers an enabled gate, and clients hide the selector
+        # while it is off, so a mode saved under an earlier policy must not
+        # reject the run. The all-reject escape ignores the mode as well.
+        if app_config.hitl_approval.enabled:
+            try:
+                resolve_mode(app_config.hitl_approval, config.get("context") or {})
+            except (ValueError, TypeError) as exc:
+                raise HTTPException(422, detail={"code": "invalid_approval_mode", "message": "The selected tool approval mode is not allowed"}) from exc
         if not is_internal_caller:
             # ``body.config`` is free-form and copied verbatim by
             # ``build_run_config``; scrub internal-only keys smuggled there.
@@ -3402,6 +3438,7 @@ async def start_run_reporting_reuse(
                     interrupt_before=body.interrupt_before,
                     interrupt_after=body.interrupt_after,
                     knowledge_scope=admitted_knowledge_scope,
+                    **({"final_response_schema": final_response_schema} if has_schema else {}),
                     **incarnation_kwargs,
                 )
             finally:
@@ -3428,7 +3465,10 @@ async def start_run_reporting_reuse(
                     admitted_run = await existing_run()
                     if admitted_run is None:
                         try:
-                            replay_head = await validate_prepared_replay(thread_id, request, run_metadata, config["configurable"])
+                            head_id, prepared = await validate_prepared_replay(thread_id, request, run_metadata, config["configurable"])
+                            if prepared is not None:
+                                await verify_file_replay(thread_id, body, current_human_message, prepared, config["configurable"], app_config)
+                            replay_head = head_id
                         except HTTPException as exc:
                             # A peer Gateway can win during the source read.
                             if exc.status_code != 409 or idempotency_key is None:
@@ -3523,21 +3563,21 @@ async def start_run_reporting_reuse(
                         # a different request for the run already admitted.
                         raise HTTPException(status_code=409, detail="Idempotency-Key already used with a different request") from exc
 
-                record = await admit_run()
-
-                # Reading the shared flag here is safe only because
-                # goal_thread_lock keeps a same-worker retry on this thread out
-                # of admission until this check is done; a peer retry gets its
-                # own store-only handle. Callers use RunStart, not the flag.
-                if record.idempotency_reused:
+                def check_reused_request(record: RunRecord) -> None:
                     stored = record.kwargs or {}
                     stored_input = stored.get("input")
                     stored_idempotency_request = record.idempotency_request or _legacy_stored_idempotency_request(stored)
+                    matches_idempotency_request = stored_idempotency_request == idempotency_request
                     if request_identity["kind"] == "resume":
-                        matches_idempotency_request = stored_idempotency_request == idempotency_request
+                        matches_input = True
+                    elif file_reply_key:
+                        # One execution per card. Only the canonical input includes
+                        # the verified fingerprints, even for same-name replacements.
+                        if stored_input != run_record_input:
+                            raise HTTPException(409, {"code": "file_reply_conflict", "message": "This file request already has a different answer. Ask for a new card to replace files."})
+                        matches_idempotency_request = stored_idempotency_request is None
                         matches_input = True
                     else:
-                        matches_idempotency_request = stored_idempotency_request is None
                         # New runs persist the admitted, canonical message snapshot
                         # so a scope display cannot be rewritten through the run
                         # record. Accept the raw request as well for records written
@@ -3558,21 +3598,33 @@ async def start_run_reporting_reuse(
                             status_code=409,
                             detail="Idempotency-Key already used with a different request",
                         )
+
+                record = await admit_run()
+                # Reading the shared flag here is safe only because
+                # goal_thread_lock keeps a same-worker retry on this thread out
+                # of admission until this check is done; a peer retry gets its
+                # own store-only handle. Callers use RunStart, not the flag.
+                if record.idempotency_reused:
+                    check_reused_request(record)
                     if request_identity["kind"] == "resume" and _is_retryable_resume_start_failure(record):
                         # The original request never attached a worker. Preserve
                         # idempotency for real execution outcomes, but let this
                         # identical retry replace only that failed admission.
-                        await _discard_failed_resume_admission(request, run_mgr, record)
+                        await _discard_failed_admission(request, run_mgr, record)
                         record = await admit_run()
                         if record.idempotency_reused:
-                            # A concurrent identical retry won the replacement.
+                            # A concurrent retry may have won with a different schema.
+                            check_reused_request(record)
                             return RunStart(record, created=False, reused=True)
                     else:
                         return RunStart(record, created=False, reused=True)
                 check_queue = getattr(request.state, "check_queued_run", None)
-                if is_replay or check_queue:
+                if is_replay or check_queue or file_reply_key:
                     # The durable slot now excludes competing turns, including on other Gateway workers.
                     try:
+                        if file_reply_key:
+                            assert current_human_message is not None
+                            await pending_fields(request, thread_id, current_human_message.additional_kwargs["human_input_response"]["request_id"])
                         if is_replay:
                             # A key that disappeared after the lookup must never
                             # turn a retry into an unvalidated new replay.
@@ -3584,7 +3636,14 @@ async def start_run_reporting_reuse(
                         if check_queue:
                             await check_queue(record.run_id)
                     except BaseException:
-                        await await_drained(run_mgr.cancel(record.run_id))
+                        # Only a fresh admission reaches this block, and no worker
+                        # exists yet. Never reclaim a key based on interrupted status.
+                        async def cancel_unstarted_run() -> None:
+                            await run_mgr.cancel(record.run_id)
+                            if file_reply_key:
+                                await _discard_failed_admission(request, run_mgr, record)
+
+                        await await_drained(cancel_unstarted_run())
                         raise
                 worker = run_after_metadata(record)
                 answered_approval = None
@@ -3642,10 +3701,12 @@ async def start_run_reporting_reuse(
                             await asyncio.gather(task, return_exceptions=True)
                             if record.task is task:
                                 record.task = None
-                        await run_mgr.fail_start_if_pending(
+                        failed_before_start = await run_mgr.fail_start_if_pending(
                             record.run_id,
                             error=attachment_error,
                         )
+                        if file_reply_key and failed_before_start:
+                            await _discard_failed_admission(request, run_mgr, record)
                         if answered_approval is not None:
                             restored = await run_mgr.restore_approval_answer(answered_approval)
                             if not restored:
@@ -4022,20 +4083,53 @@ async def sse_consumer(
                 await await_drained(run_mgr.cancel(record.run_id))
 
 
+def _requested_final_output(record: RunRecord) -> bool:
+    identity = getattr(record, "idempotency_request", None)
+    return isinstance(identity, dict) and "schema_sha256" in identity
+
+
+def public_run_outcome(record: RunRecord) -> tuple[str, dict[str, Any]]:
+    """Only expose a requested result together with the acknowledged terminal status."""
+    status = record.status.value
+    if record.status not in (RunStatus.success, RunStatus.waiting_for_input):
+        return status, {}
+    output = getattr(record, "final_output", None)
+    if not isinstance(output, dict) and not _requested_final_output(record):
+        return status, {}
+    if not getattr(record, "terminal_status_persisted", False) or (getattr(record, "terminal_commit_pending", False) and output is None):
+        return RunStatus.running.value, {}
+    if getattr(record, "ownership_lost", False) or not isinstance(output, dict):
+        return status, {}
+    if output.get("output_status") == "ready" and isinstance(output.get("structured_response"), dict):
+        return status, {"output_status": "ready", "structured_response": output["structured_response"]}
+    if output.get("output_status") in ("invalid", "needs_input"):
+        return status, {"output_status": output["output_status"]}
+    return status, {}
+
+
 async def read_wait_run_result(request: Request, record: RunRecord) -> dict[str, Any]:
-    if record.status != RunStatus.error and record.final_checkpoint_id and not record.ownership_lost:
+    status, output = public_run_outcome(record)
+    if status != record.status.value:
+        return serialize_wait_run_status(record)
+    if record.status != RunStatus.error and getattr(record, "final_checkpoint_id", None) and not getattr(record, "ownership_lost", False):
         try:
             accessor, config = await abuild_checkpoint_state_accessor(request, thread_id=record.thread_id, assistant_id=record.assistant_id, checkpoint_id=record.final_checkpoint_id)
             snapshot = await accessor.aget(config)
             if checkpoint_exists(snapshot):
-                return serialize_channel_values_for_api(snapshot.values)
+                values = serialize_channel_values_for_api(snapshot.values)
+                if _requested_final_output(record):
+                    # A graph channel with the same name cannot supply a run result.
+                    values.pop("output_status", None)
+                    values.pop("structured_response", None)
+                values.update(output)
+                return values
         except Exception:
             logger.exception("Failed to fetch final checkpoint for run %s", record.run_id)
     return serialize_wait_run_status(record)
 
 
 async def _refresh_store_backed_run(run_mgr: Any, record: Any) -> Any:
-    """Overlay durable status/error/stop reason onto a hydrated store-only record."""
+    """Refresh a hydrated record's status and output from the same durable row."""
     if not getattr(record, "store_only", False):
         return record
     store = getattr(run_mgr, "_store", None)
@@ -4043,13 +4137,15 @@ async def _refresh_store_backed_run(run_mgr: Any, record: Any) -> Any:
     if get is None:
         return record
     try:
-        row = get(record.run_id)
+        row = get(record.run_id, user_id=record.user_id) if _requested_final_output(record) else get(record.run_id)
         if hasattr(row, "__await__"):
             row = await row
     except Exception:
         logger.exception("Failed to refresh store-backed run %s", getattr(record, "run_id", None))
         return record
     if not isinstance(row, dict):
+        return record
+    if row.get("final_output") is not None and (row.get("thread_id") != record.thread_id or row.get("user_id") != getattr(record, "user_id", None)):
         return record
     raw_status = row.get("status")
     if raw_status:
@@ -4061,6 +4157,8 @@ async def _refresh_store_backed_run(run_mgr: Any, record: Any) -> Any:
         record.error = row.get("error")
     if "stop_reason" in row:
         record.stop_reason = row.get("stop_reason")
+    if "final_output" in row:
+        record.final_output = row["final_output"]
     return record
 
 
@@ -4077,7 +4175,8 @@ def format_step_limit_fallback_message(recursion_limit: int | None = None) -> st
 def serialize_wait_run_status(record: RunRecord) -> dict[str, Any]:
     """Return durable status and the error envelope recognized by the SDK."""
     if record.status != RunStatus.error:
-        return {"status": record.status.value, "error": record.error}
+        status, output = public_run_outcome(record)
+        return {"status": status, "error": record.error, **output}
     is_step_limit = getattr(record, "stop_reason", None) == "recursion_capped"
     error = record.error if isinstance(record.error, str) and record.error.strip() else None
     if error is None:

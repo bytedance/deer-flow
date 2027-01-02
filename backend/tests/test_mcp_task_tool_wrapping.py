@@ -13,7 +13,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from support.mcp_agent_auth import agent_auth_env as agent_auth_env
 from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
-from support.mcp_cache import memory_transport, tool_graph
+from support.mcp_cache import memory_transport, patch_stdio_transport, tool_graph
 from support.mcp_cache import reconciler as reconciler
 
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
@@ -199,7 +199,7 @@ def _install_stdio_job_server(monkeypatch, calls):
         calls.append((name, None))
         return {"task_id": arguments.get("task_id", f"remote-{len(calls)}"), "status": "cancelled" if name == "cancel_job" else "running"}
 
-    monkeypatch.setattr("langchain_mcp_adapters.sessions.stdio_client", lambda params: memory_transport(peer))
+    patch_stdio_transport(monkeypatch, lambda params: memory_transport(peer))
 
 
 @pytest.mark.asyncio
@@ -588,7 +588,7 @@ async def test_durable_stdio_keeps_the_callers_session_on_one_thread(tmp_path, m
 
     monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
     monkeypatch.setattr("deerflow.config.paths._paths", None)
-    monkeypatch.setattr("langchain_mcp_adapters.sessions.stdio_client", connect)
+    patch_stdio_transport(monkeypatch, connect)
     config = ExtensionsConfig(mcpServers={"reports": _server_config().model_copy(update={"type": "stdio", "command": "fixture"})})
     set_mcp_task_config_snapshot(config)
     try:

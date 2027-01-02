@@ -917,11 +917,9 @@ async def test_execution_cleanup_revokes_prewarm_admission(setup):
         # Catalog short IDs resolve to the same opted-in providers.
         "aio",
         "vefaas",
-        # Unregistered custom providers keep the legacy class-name opt-in.
-        "example.custom:AioSandboxProvider",
     ],
 )
-async def test_vefaas_provider_is_admitted_for_prewarm_and_claimed_once(setup, provider_use):
+async def test_registered_providers_are_admitted_for_prewarm_and_claimed_once(setup, provider_use):
     provider, config = setup
     config.sandbox.use = provider_use
     rt = runtime()
@@ -948,6 +946,10 @@ async def test_vefaas_provider_is_admitted_for_prewarm_and_claimed_once(setup, p
         "e2b",
         "not-a-registered-provider",
         "example.custom:OtherSandboxProvider",
+        # Unregistered custom providers do not opt into prewarm by reusing a
+        # built-in provider class name (#9607 suffix fallback is removed).
+        "example.custom:AioSandboxProvider",
+        "   ",
         None,
     ],
 )
@@ -960,3 +962,50 @@ async def test_non_opted_in_providers_skip_prewarm(setup, provider_use):
     assert provider.calls == []
     await release_sandbox_execution_lease_async(rt.context)
     assert not prewarm._permits
+
+
+@pytest.mark.parametrize(
+    ("bound_use", "hot_reloaded_use", "expected"),
+    [
+        ("aio", "local", True),
+        ("vefaas", "local", True),
+        ("local", "aio", False),
+        ("e2b", "aio", False),
+    ],
+)
+def test_active_binding_capability_overrides_hot_reloaded_sandbox_use(bound_use, hot_reloaded_use, expected):
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.sandbox.sandbox_provider import bind_sandbox_config
+
+    reset_sandbox_provider()
+    bind_sandbox_config(SandboxConfig(use=bound_use))
+    try:
+        assert prewarm._supports_prewarm_provider(SimpleNamespace(use=hot_reloaded_use)) is expected
+    finally:
+        reset_sandbox_provider()
+
+
+def test_unbound_prewarm_resolves_capabilities_from_the_full_sandbox_config(monkeypatch):
+    reset_sandbox_provider()
+    seen = []
+    monkeypatch.setattr(prewarm, "resolve_sandbox_capabilities", lambda sandbox: seen.append(sandbox) or SimpleNamespace(supports_prewarm=True))
+    sandbox = SimpleNamespace(use="aio", provisioner_url="", options={"api_key": "redacted"})
+    try:
+        assert prewarm._supports_prewarm_provider(sandbox) is True
+        assert seen == [sandbox]
+        assert prewarm._supports_prewarm_provider(None) is False
+        assert seen == [sandbox]
+    finally:
+        reset_sandbox_provider()
+
+
+@pytest.mark.parametrize(
+    "sandbox",
+    [None, SimpleNamespace(use="   "), SimpleNamespace(use="not-a-registered-provider")],
+)
+def test_prewarm_helper_fails_closed_for_missing_or_unknown_sandbox(sandbox):
+    reset_sandbox_provider()
+    try:
+        assert prewarm._supports_prewarm_provider(sandbox) is False
+    finally:
+        reset_sandbox_provider()

@@ -3,8 +3,8 @@
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0073_subagent_checkpoint_writers"
-down_revision = "0072_scheduled_cron_cursor"
+revision = "0074_subagent_checkpoint_writers"
+down_revision = "0073_run_final_output"
 branch_labels = None
 depends_on = None
 

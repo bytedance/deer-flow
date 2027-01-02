@@ -1930,6 +1930,14 @@ export interface Translations {
     emptyError: string;
     requiredError: string;
     requiredA11yLabel: string;
+    fileChoose: string;
+    fileUploading: string;
+    fileUploaded: string;
+    fileFailed: string;
+    fileInvalid: string;
+    fileCancel: string;
+    fileRemove: string;
+    fileUnavailable: string;
     selectPlaceholder: string;
     answeredValue: (value: string) => string;
     approval: {
@@ -1964,6 +1972,7 @@ export interface Translations {
       reasonPlaceholder: string;
       submitFailed: string;
       submitTimeout: string;
+      modeNotAllowed: string;
       featureDisabled: string;
       noPending: string;
     };
@@ -2245,6 +2254,11 @@ export interface Translations {
       factDeleteConfirmTitle: string;
       factDeleteConfirmDescription: string;
       factDeleteSuccess: string;
+      confirmFact: string;
+      confirmFactSuccess: string;
+      confirmFactStale: string;
+      factConfirmed: string;
+      factConfirmationCount: string;
       factContentLabel: string;
       factCategoryLabel: string;
       factConfidenceLabel: string;

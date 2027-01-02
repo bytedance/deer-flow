@@ -259,6 +259,52 @@ class TestFormPayload:
             {"name": "note", "type": "textarea"},
         ]
 
+    def test_file_field_filters_are_bounded_and_normalized(self, middleware):
+        fields = [{"name": "orders", "type": "file", "required": True, "accept": [" JSON ", ".json"]}]
+        assert middleware._normalize_fields(fields) == [{"name": "orders", "label": "orders", "type": "file", "required": True, "accept": [".json"]}]
+        for invalid in [[".exe"], ["*/*"], [None], ".json", [".json"] * 25, [".json", ".exe"]]:
+            normalized = middleware._normalize_fields([{"name": "note"}, {**fields[0], "accept": invalid}, fields[0] | {"name": "backup"}])
+            assert [field["name"] for field in normalized] == ["note", "orders", "backup"]
+            assert normalized[1] == {"name": "orders", "label": "orders", "type": "text", "required": True}
+            assert normalized[2]["accept"] == [".json"]
+        assert "accept" not in middleware._normalize_fields([{"name": "note", "accept": [".txt"]}])[0]
+
+    def _file_card(self, middleware, context, required_count=1):
+        fields = [{"name": f"file{i}", "type": "file", "required": True} for i in range(required_count)]
+        fields.extend([{"name": "extra", "type": "file"}, {"name": "note", "type": "textarea"}])
+        tool = {"name": "ask_clarification", "id": "ask-files", "args": {"question": "Send the order details", "fields": fields}}
+        request = SimpleNamespace(tool_call=tool, runtime=SimpleNamespace(context=context))
+        return middleware.wrap_tool_call(request, lambda _: pytest.fail()).update["messages"][0]
+
+    @pytest.mark.parametrize("overrides", [{"_coordination_worker": True}, {"channel_name": "slack"}, {"is_internal": True}, {"client": {}}, {"client": {"capabilities": {"clarification_uploads": False}}}])
+    def test_file_card_requires_upload_capable_chat(self, middleware, overrides):
+        context = {"client": {"capabilities": {"clarification_uploads": True}}, **overrides}
+        card = self._file_card(middleware, context)
+        assert card.id.startswith("clarification:")
+        assert "Describe the files" in card.content
+        assert "Describe the files" in card.artifact["human_input"]["question"]
+        fields = card.artifact["human_input"]["fields"]
+        assert [field["type"] for field in fields] == ["text", "text", "textarea"]
+        assert fields[0]["required"] and "accept" not in fields[0]
+
+    @pytest.mark.parametrize(("uploads", "limit"), [({}, 10), ({"max_files": 1}, 1), ({"max_file_count": 2}, 2), ({"max_files": False}, 10)])
+    def test_file_card_checks_required_count_before_display(self, middleware, uploads, limit):
+        context = {"client": {"capabilities": {"clarification_uploads": True}}, "app_config": SimpleNamespace(uploads=uploads)}
+        allowed = self._file_card(middleware, context, required_count=limit)
+        assert allowed.id.startswith("clarification-upload:")
+        assert sum(f["type"] == "file" for f in allowed.artifact["human_input"]["fields"]) == limit + 1
+        excessive = self._file_card(middleware, context, required_count=limit + 1)
+        assert excessive.id.startswith("clarification:")
+        assert f"limit of {limit}" in excessive.artifact["human_input"]["question"]
+        fields = excessive.artifact["human_input"]["fields"]
+        assert all(f["type"] != "file" for f in fields)
+        assert sum(f["required"] for f in fields) == limit + 1
+        assert fields[-1]["type"] == "textarea"
+
+    def test_file_card_fallback_uses_chat_locale(self, middleware):
+        card = self._file_card(middleware, {"locale": "zh-CN"})
+        assert "请用文字描述文件" in card.artifact["human_input"]["question"]
+
     def test_form_payload_with_native_fields(self, middleware):
         payload = middleware._build_human_input_payload(
             {
@@ -634,8 +680,9 @@ class TestClarificationToolSchema:
         items = parameters["properties"]["fields"]["anyOf"][0]["items"]
 
         assert items["required"] == ["name"]
-        assert sorted(items["properties"].keys()) == ["label", "name", "options", "placeholder", "required", "type"]
-        assert items["properties"]["type"]["enum"] == ["text", "textarea", "number", "select", "multi_select", "checkbox", "date"]
+        assert sorted(items["properties"].keys()) == ["accept", "label", "name", "options", "placeholder", "required", "type"]
+        assert items["properties"]["accept"]["items"]["type"] == "string"
+        assert items["properties"]["type"]["enum"] == ["text", "textarea", "number", "select", "multi_select", "checkbox", "date", "file"]
 
 
 class TestClarificationCommandIdempotency:

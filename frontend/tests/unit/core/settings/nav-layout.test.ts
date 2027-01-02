@@ -292,6 +292,44 @@ test("mergeNavLayout keeps the dialog order when nothing is hidden", () => {
   });
 });
 
+test("mergeNavLayout keeps each group within the Gateway's entry limit", () => {
+  const hiddenPrimary = Array.from(
+    { length: 50 },
+    (_, index) => `ghost-${index}`,
+  );
+  const hiddenMore = Array.from(
+    { length: 50 },
+    (_, index) => `more-ghost-${index}`,
+  );
+  const saved = {
+    version: 1 as const,
+    primary: hiddenPrimary,
+    more: hiddenMore,
+  };
+
+  const merged = mergeNavLayout(saved, ["search", "chats"], ["usage"]);
+
+  expect(merged.primary).toHaveLength(50);
+  expect(merged.primary.slice(0, 2)).toEqual(["search", "chats"]);
+  expect(merged.more).toHaveLength(50);
+  expect(merged.more[0]).toBe("usage");
+});
+
+test("mergeNavLayout drops hidden saved keys the Gateway would reject", () => {
+  const overlong = "k".repeat(65);
+  const saved = {
+    version: 1 as const,
+    primary: ["chats", overlong, "\ud800", "search"],
+    more: [overlong, "\udfff"],
+  };
+
+  expect(mergeNavLayout(saved, ["search", "chats"], [])).toEqual({
+    version: 1,
+    primary: ["search", "chats"],
+    more: [],
+  });
+});
+
 test("parseNavLayout falls back to the default for malformed values", () => {
   expect(parseNavLayout(null)).toEqual(DEFAULT_NAV_LAYOUT);
   expect(parseNavLayout({ version: 2, primary: ["search"], more: [] })).toEqual(
@@ -306,12 +344,21 @@ test("parseNavLayout keeps valid entries and drops invalid ones item by item", (
   expect(
     parseNavLayout({
       version: 1,
-      primary: ["search", 42, "search", null, "usage"],
-      more: ["capabilities", {}, "capabilities"],
+      primary: [
+        "search",
+        42,
+        "search",
+        null,
+        "usage",
+        "k".repeat(65),
+        "\ud800",
+        "😀",
+      ],
+      more: ["capabilities", {}, "capabilities", "\udfff"],
     }),
   ).toEqual({
     version: 1,
-    primary: ["search", "usage"],
+    primary: ["search", "usage", "😀"],
     more: ["capabilities"],
   });
 });
@@ -439,11 +486,35 @@ test("tolerates a missing or malformed nav layout cookie", () => {
   expect(parseNavLayoutCookie(undefined)).toBeUndefined();
   expect(parseNavLayoutCookie("")).toBeUndefined();
   expect(parseNavLayoutCookie("%7Bnot-json")).toBeUndefined();
-  // A layout written by a future version falls back to the shipped menu
-  // instead of failing the workspace render.
+  // A layout written by a future version (or with a malformed current-version
+  // shape) is unreadable, not the shipped menu; the caller keeps it intact.
   expect(
     parseNavLayoutCookie(
       encodeURIComponent(JSON.stringify({ version: 2, primary: [], more: [] })),
     ),
-  ).toEqual(DEFAULT_NAV_LAYOUT);
+  ).toBeUndefined();
+  expect(
+    parseNavLayoutCookie(
+      encodeURIComponent(
+        JSON.stringify({ version: 1, primary: "search", more: [] }),
+      ),
+    ),
+  ).toBeUndefined();
+  for (const malformed of [
+    { version: 1, primary: [42], more: [] },
+    { version: 1, primary: [""], more: [] },
+    { version: 1, primary: ["k".repeat(65)], more: [] },
+    { version: 1, primary: ["\ud800"], more: [] },
+    { version: 1, primary: ["search"], more: ["search"] },
+    { version: 1, primary: ["k"], more: [], extra: true },
+    {
+      version: 1,
+      primary: Array.from({ length: 51 }, (_, index) => `k${index}`),
+      more: [],
+    },
+  ]) {
+    expect(
+      parseNavLayoutCookie(encodeURIComponent(JSON.stringify(malformed))),
+    ).toBeUndefined();
+  }
 });
