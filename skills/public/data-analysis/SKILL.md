@@ -188,6 +188,11 @@ final statement of multi-statement SQL; unrelated ROW columns without a checked
 MAP keep exporting. On DuckDB 1.x, non-SELECT results with DATE/TIMESTAMP MAP
 columns are rejected before fetching.
 
+Failed SQL queries, missing summary tables and unsupported output extensions
+report an error on stderr and exit with status 1 without overwriting results.
+The CLI checks the extension before creating directories. Correct the SQL,
+table name or extension before retrying. A valid query with no rows exits 0.
+
 ### Parameters
 
 | Parameter | Required | Description |

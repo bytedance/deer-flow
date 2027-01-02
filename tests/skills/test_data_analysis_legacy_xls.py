@@ -192,8 +192,14 @@ def test_failed_sheet_is_retried_without_advertising_a_temporary_sql_name(
 
     # A complete cache hit can safely list the stable names.
     monkeypatch.setattr(sys, "argv", [*args, "summary", "--table", "sales"])
-    analysis["main"]()
-    assert "owner_s_sales_1" in capsys.readouterr().out
+    caplog.clear()
+    with pytest.raises(SystemExit) as exc:
+        analysis["main"]()
+    assert exc.value.code == 1
+    diagnostic = caplog.records[-1].getMessage()
+    assert "Table 'sales' not found" in diagnostic
+    assert "owner_s_sales_1" in diagnostic
+    assert not capsys.readouterr().out
 
 
 def test_missing_legacy_dependency_cleans_unpublished_cache(
