@@ -3,6 +3,7 @@ import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 
+import { demoDirectoryName } from "@/core/threads/demo-directory.js";
 import {
   isDemoThreadId,
   resolveStaticDemoArtifact,
@@ -118,7 +119,10 @@ export async function readStaticDemoThread(
   if (!isDemoThreadId(threadId)) {
     return null;
   }
-  const filePath = await resolveContainedFile([threadId, "thread.json"]);
+  const filePath = await resolveContainedFile([
+    demoDirectoryName(threadId),
+    "thread.json",
+  ]);
   if (!filePath) {
     return null;
   }

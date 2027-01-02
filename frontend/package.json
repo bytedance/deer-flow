@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "arch:check": "python3 ../scripts/ci_changed_scopes.py --check-frontend-reads",
     "catalog:sync": "node scripts/sync-capability-catalog.mjs",
     "demo:save": "node scripts/save-demo.js",
     "build": "next build && pnpm run search:index",

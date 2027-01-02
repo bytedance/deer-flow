@@ -183,3 +183,19 @@ async def test_failed_run_unlink_keeps_safe_allocation_floor(tmp_path, monkeypat
         await store.delete_by_run("t1", "r1")
     assert len(await store.list_messages("t1")) == 1
     assert (await JsonlRunEventStore(tmp_path).put(**event("r2")))["seq"] == 2
+
+
+@pytest.mark.anyio
+async def test_event_paths_share_the_workspace_directory_encoding(tmp_path):
+    from deerflow.config.paths import thread_directory_name
+
+    store = JsonlRunEventStore(tmp_path)
+    record = await store.put(**(event("r1") | {"thread_id": "Report"}))
+    runs = tmp_path / "threads" / thread_directory_name("Report") / "runs"
+    assert (runs / "r1.jsonl").is_file()
+    assert record["thread_id"] == "Report"
+    await store.put(**(event("r1") | {"thread_id": "report", "content": "other"}))
+    await store.delete_by_run("Report", "r1")
+    assert (runs / ".seq-watermark").read_text(encoding="utf-8") == "1"
+    surviving = await JsonlRunEventStore(tmp_path).list_messages("report")
+    assert [message["content"] for message in surviving] == ["other"]
