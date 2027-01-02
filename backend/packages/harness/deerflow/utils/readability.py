@@ -138,6 +138,54 @@ def _resolve_html_urls(html: str, url: str) -> str:
 # Tokenize attributes only inside a start tag identified by HTMLParser. Keeping
 # source spans avoids rebuilding malformed markup before jsdom parses it.
 _ATTRIBUTE_RE = re.compile(r"""([^\s/>=]+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s>]*))?""")
+# Only semicolon-terminated references decode inside an attribute value.
+# Text-mode unescape() also expands e.g. "&reg" in "?w=300&region=1",
+# corrupting query strings that were already absolute.
+_ATTRIBUTE_CHARREF_RE = re.compile(r"&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);")
+
+
+def _unescape_attribute(value: str) -> str:
+    return _ATTRIBUTE_CHARREF_RE.sub(lambda match: unescape(match.group(0)), value)
+
+
+def _resolve_srcset(value: str, base_url: str) -> str:
+    """Resolve every candidate URL in a ``srcset`` value against *base_url*.
+
+    Candidates are comma-separated, but a URL itself may contain commas
+    (``data:`` URLs do), so split the way the HTML parser does: a URL runs
+    to the next whitespace, then descriptors run to the next comma. A value
+    whose candidates are already absolute is returned unchanged.
+    """
+    candidates: list[str] = []
+    changed = False
+    pos, end = 0, len(value)
+    while pos < end:
+        while pos < end and value[pos] in " \t\n\r\f,":
+            pos += 1
+        if pos >= end:
+            break
+        start = pos
+        while pos < end and value[pos] not in " \t\n\r\f":
+            pos += 1
+        url = value[start:pos]
+        descriptors = ""
+        if url.endswith(","):
+            url = url.rstrip(",")
+        else:
+            start = pos
+            while pos < end and value[pos] != ",":
+                pos += 1
+            descriptors = value[start:pos].strip()
+            pos += 1  # consume the separator comma, if any
+        if not url:
+            continue
+        try:
+            resolved = urljoin(base_url, url)
+        except ValueError:
+            resolved = url  # A malformed candidate must not block its siblings.
+        changed = changed or resolved != url
+        candidates.append(f"{resolved} {descriptors}" if descriptors else resolved)
+    return ", ".join(candidates) if changed else value
 
 
 class _DestinationRewriter(HTMLParser):
@@ -159,31 +207,39 @@ class _DestinationRewriter(HTMLParser):
         if tag in {"textarea", "title", "xmp", "iframe", "noembed", "noframes", "plaintext"}:
             self.text_element = tag
             return
-        attribute = {"a": "href", "img": "src"}.get(tag)
-        if attribute is None:
+        attributes = {"a": {"href"}, "img": {"src", "srcset"}, "source": {"src", "srcset"}}.get(tag)
+        if attributes is None:
             return
         raw = self.get_starttag_text()
         tag_end = re.match(r"<[^\s/>]+", raw).end()
+        seen: set[str] = set()
         for match in _ATTRIBUTE_RE.finditer(raw, tag_end):
-            if match.group(1).lower() != attribute:
+            attribute = match.group(1).lower()
+            # Browsers use the first duplicate attribute, including a bare one.
+            if attribute not in attributes or attribute in seen:
                 continue
+            seen.add(attribute)
             value = match.group(2)
             if value is not None:
-                original = unescape(value[1:-1] if value.startswith(('"', "'")) else value)
+                raw_value = value[1:-1] if value.startswith(('"', "'")) else value
+                original = _unescape_attribute(raw_value)
                 try:
-                    resolved = urljoin(self.base_url, original.strip())
+                    if attribute == "srcset":
+                        resolved = _resolve_srcset(original, self.base_url)
+                    else:
+                        resolved = urljoin(self.base_url, original.strip())
                 except ValueError:
-                    return
+                    continue
                 if resolved != original:
                     line, column = self.getpos()
                     offset = self.line_offsets[line - 1] + column
-                    self.replacements.append((offset + match.start(2), offset + match.end(2), '"' + escape(resolved, quote=True) + '"'))
-            else:
+                    replacement = '"' + escape(resolved, quote=True) + '"'
+                    self.replacements.append((offset + match.start(2), offset + match.end(2), replacement))
+            elif attribute != "srcset":
                 line, column = self.getpos()
                 offset = self.line_offsets[line - 1] + column + match.end(1)
-                self.replacements.append((offset, offset, '="' + escape(self.base_url, quote=True) + '"'))
-            # Browsers use the first duplicate attribute, including a bare one.
-            return
+                replacement = '="' + escape(self.base_url, quote=True) + '"'
+                self.replacements.append((offset, offset, replacement))
 
     def handle_endtag(self, tag):
         if tag == self.text_element and tag != "plaintext":
