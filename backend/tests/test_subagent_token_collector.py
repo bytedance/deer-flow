@@ -194,20 +194,25 @@ class TestSubagentTokenCollector:
         assert record.get("usage_missing") == (None if reported_zero else 1)
         assert _missing_usage_by_model([record], "worker") == ({} if reported_zero else {"actual": 1})
 
-    def test_skips_empty_generation_and_records_later_usage(self):
+        usage = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
+        collector.on_llm_end(_response(AIMessage(content="", usage_metadata=usage)), run_id=run_id)
+        assert _usage(collector.snapshot_records(), "worker")["by_model"] == {"actual": usage}
+
+    @pytest.mark.parametrize("zero_first, zero_metadata", [(False, {}), (False, {"model": "alias"}), (True, {})])
+    def test_usage_after_separate_answer_and_zero_report(self, zero_first, zero_metadata):
         collector = SubagentTokenCollector(caller="subagent:test")
-        response = _make_llm_response_from_usages(
-            [
-                None,
-                {"input_tokens": 20, "output_tokens": 10, "total_tokens": 30},
-            ]
-        )
+        zero = AIMessage(content="", usage_metadata={"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}, response_metadata=zero_metadata)
+        answer = AIMessage(content="answer", response_metadata={"model_name": "actual"})
+        first, second = (zero, answer) if zero_first else (answer, zero)
+        report = AIMessage(content="", usage_metadata={"input_tokens": 20, "output_tokens": 10, "total_tokens": 30})
+        response = LLMResult(generations=[[ChatGeneration(message=msg)] for msg in (first, second, report)])
 
         collector.on_llm_end(response, run_id=uuid4())
 
         records = collector.snapshot_records()
         assert len(records) == 1
         assert records[0]["total_tokens"] == 30
+        assert records[0]["model_name"] == "actual"
         assert not records[0].get("usage_missing")
 
     def test_snapshot_returns_copy(self):
@@ -241,7 +246,8 @@ class TestSubagentTokenCollector:
         assert records[0]["total_tokens"] == 15
         assert records[1]["total_tokens"] == 30
 
-    def test_late_usage_replaces_a_missing_usage_record(self):
+    @pytest.mark.parametrize("metadata, expected", [({}, "actual"), ({"model": "resolved"}, "resolved"), ({"model_name": {"id": "bad"}}, "actual")])
+    def test_late_usage_replaces_a_missing_usage_record(self, metadata, expected):
         collector = SubagentTokenCollector(caller="subagent:test")
         run_id = uuid4()
         response = _response(AIMessage(content="answer", response_metadata={"model_name": "actual"}))
@@ -251,8 +257,11 @@ class TestSubagentTokenCollector:
         assert pending["usage_missing"] == 1
         assert _missing_usage_by_model([pending], "worker") == {"actual": 1}
         usage = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
-        collector.on_llm_end(_response(AIMessage(content="", usage_metadata=usage)), run_id=run_id)
+        report = _response(AIMessage(content="", usage_metadata=usage, response_metadata=metadata))
+        collector.on_llm_end(report, run_id=run_id)
+        collector.on_llm_end(report, run_id=run_id)
         [record] = collector.snapshot_records()
+        assert record["model_name"] == expected
         assert _missing_usage_by_model([record], "worker") == {}
         assert record["total_tokens"] == 15
         assert not record.get("usage_missing")
