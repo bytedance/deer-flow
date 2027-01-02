@@ -929,13 +929,14 @@ def _shell_code_only(text: str) -> str:
     lines: list[str] = []
     pending: list[tuple[str, bool]] = []
     for raw in text.split("\n"):
+        line = raw.removesuffix("\r")
         if pending:
             delimiter, strip_tabs = pending[0]
-            if (raw.lstrip("\t") if strip_tabs else raw) == delimiter:
+            if (line.lstrip("\t") if strip_tabs else line) == delimiter:
                 pending.pop(0)
             lines.append("")
             continue
-        code, heredocs = _split_shell_line(raw)
+        code, heredocs = _split_shell_line(line)
         pending.extend(heredocs)
         lines.append(code)
     return "\n".join(lines)
