@@ -1,0 +1,74 @@
+{
+  "max_reviewers": 2,
+  "paused": [],
+  "routes": [
+    {
+      "name": "memory",
+      "prefixes": [
+        "backend/packages/harness/deerflow/agents/memory/"
+      ],
+      "reviewers": []
+    },
+    {
+      "name": "authorization",
+      "prefixes": [
+        "backend/app/gateway/auth/",
+        "backend/packages/harness/deerflow/authz/"
+      ],
+      "reviewers": []
+    },
+    {
+      "name": "extension-api",
+      "prefixes": [
+        "backend/packages/extension-api/",
+        "backend/packages/harness/deerflow/extensions/"
+      ],
+      "reviewers": []
+    },
+    {
+      "name": "sandbox",
+      "area": "area:sandbox",
+      "reviewers": []
+    },
+    {
+      "name": "agents",
+      "area": "area:agents",
+      "reviewers": []
+    },
+    {
+      "name": "mcp",
+      "area": "area:mcp",
+      "reviewers": []
+    },
+    {
+      "name": "skills",
+      "area": "area:skills",
+      "reviewers": []
+    },
+    {
+      "name": "frontend",
+      "area": "area:frontend",
+      "reviewers": []
+    },
+    {
+      "name": "backend",
+      "area": "area:backend",
+      "reviewers": []
+    },
+    {
+      "name": "ci",
+      "area": "area:ci",
+      "reviewers": []
+    },
+    {
+      "name": "docs",
+      "area": "area:docs",
+      "reviewers": []
+    },
+    {
+      "name": "deps",
+      "area": "area:deps",
+      "reviewers": []
+    }
+  ]
+}
