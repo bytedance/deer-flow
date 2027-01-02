@@ -1431,6 +1431,7 @@ class FileMemoryStorage(MemoryStorage):
         delete_ids = [str(fact_id) for fact_id in deletes]
         if len(delete_ids) != len(set(delete_ids)):
             raise ValueError("Duplicate fact ids are not allowed in deletes")
+        has_invalid_deletes = False
         removals: dict[str, tuple[dict[str, Any], Path]] = {}
         for fact_id in delete_ids:
             if fact_id in prepared:
@@ -1438,6 +1439,7 @@ class FileMemoryStorage(MemoryStorage):
             if agent_name is None:  # guarded above
                 raise ValueError("agent_name is required for fact repository changes")
             if not is_valid_fact_id(fact_id):
+                has_invalid_deletes = True
                 continue
             existing, fact_path = self._read_fact(path, fact_id, user_id=user_id, agent_name=agent_name)
             if existing is None:
@@ -1462,7 +1464,7 @@ class FileMemoryStorage(MemoryStorage):
                 history_section.update(copy.deepcopy(summaries["history"]))
         summaries_changed = user_section != base.get("user", {}) or history_section != base.get("history", {})
         needs_manifest_cleanup = current_memory is None or current_memory.get("version") != DOCUMENT_VERSION or "facts" in current_memory
-        if not prepared and not removals and not summaries_changed and not needs_manifest_cleanup:
+        if not prepared and not removals and not summaries_changed and (has_invalid_deletes or not needs_manifest_cleanup):
             memory_file = current_memory or {
                 "version": DOCUMENT_VERSION,
                 "revision": 0,

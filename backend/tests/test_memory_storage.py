@@ -599,6 +599,7 @@ def test_file_memory_storage_treats_invalid_fact_ids_as_missing_on_lookup_and_de
         assert storage.get_fact(bad_id, agent_name="agent-a", user_id="alice") is None
         deleted = storage.delete_fact(bad_id, agent_name="agent-a", user_id="alice")
         assert deleted["deletedFactIds"] == []
+        assert not (tmp_path / "memory.json").exists()
 
         with pytest.raises(ValueError, match="Fact id may contain only"):
             storage.apply_changes(
@@ -606,5 +607,62 @@ def test_file_memory_storage_treats_invalid_fact_ids_as_missing_on_lookup_and_de
                 agent_name="agent-a",
                 user_id="alice",
             )
+    finally:
+        storage.close()
+
+
+@pytest.mark.parametrize("storage_class", [FileMemoryStorage, MarkdownMemoryStorage])
+@pytest.mark.parametrize("agent_name", ["__default__", "agent-a"])
+def test_invalid_only_delete_preserves_unmigrated_v1_memory(tmp_path: Path, storage_class, agent_name: str):
+    storage = storage_class(DeerMemConfig(storage_path=str(tmp_path)))
+    memory_path = tmp_path / "users" / "alice" / "memory.json"
+    memory_path.parent.mkdir(parents=True, exist_ok=True)
+    v1_payload = create_empty_memory()
+    v1_payload["facts"] = [
+        {
+            "id": "fact_keep",
+            "title": "Keep me",
+            "content": "Existing v1 fact must survive invalid-only delete",
+            "category": "context",
+            "confidence": 0.9,
+            "createdAt": "2026-10-19T00:00:00Z",
+            "source": "manual",
+        }
+    ]
+    original_bytes = json.dumps(v1_payload, ensure_ascii=False, indent=2).encode("utf-8")
+    memory_path.write_bytes(original_bytes)
+
+    try:
+        deleted = storage.delete_fact("bad.id", agent_name=agent_name, user_id="alice")
+        assert deleted["deletedFactIds"] == []
+        assert deleted["upsertedFacts"] == []
+        assert deleted["revision"] == 0
+        assert memory_path.read_bytes() == original_bytes
+        assert not memory_path.with_name("memory.json.v1.bak").exists()
+
+        loaded = storage.load("__default__", user_id="alice")
+        assert loaded["version"] == "2.0"
+        assert [fact["id"] for fact in loaded["facts"]] == ["fact_keep"]
+        assert loaded["facts"][0]["content"] == "Existing v1 fact must survive invalid-only delete"
+        assert memory_path.with_name("memory.json.v1.bak").read_bytes() == original_bytes
+    finally:
+        storage.close()
+
+
+def test_mixed_valid_and_invalid_deletes_still_removes_existing_fact(tmp_path: Path):
+    storage = _storage_at(tmp_path / "memory.json")
+    try:
+        storage.upsert_fact(
+            {"id": "fact_keep", "content": "Delete me", "category": "context", "confidence": 0.9},
+            agent_name="agent-a",
+            user_id="alice",
+        )
+        delta = storage.apply_changes(
+            {"deletes": ["fact_keep", "bad.id"]},
+            agent_name="agent-a",
+            user_id="alice",
+        )
+        assert delta["deletedFactIds"] == ["fact_keep"]
+        assert storage.get_fact("fact_keep", agent_name="agent-a", user_id="alice") is None
     finally:
         storage.close()
