@@ -200,6 +200,17 @@ async def _search_offline(
 
 
 class TestWebSearchTool:
+    @pytest.mark.parametrize("key", [None, "test-key"], ids=["keyless", "keyed"])
+    @pytest.mark.parametrize(
+        ("arguments", "freshness"),
+        [({}, None), ({"time_range": None}, None), ({"time_range": "week"}, "week")],
+        ids=["omitted", "null", "week"],
+    )
+    async def test_time_range_is_sent_as_freshness(self, monkeypatch, key, arguments, freshness):
+        _, requests = await _search_offline(monkeypatch, {"api_key": key}, {"results": {"web": [_web()]}}, **arguments)
+
+        assert requests[0].url.params.get("freshness") == freshness
+
     @pytest.mark.parametrize(("key", "endpoint"), [(None, KEYLESS_ENDPOINT), ("test-key", KEYED_ENDPOINT)], ids=["keyless", "keyed"])
     async def test_filters_web_and_news_before_trimming_to_count(self, monkeypatch, key, endpoint):
         settings = {"api_key": key, "include_domains": ["EXAMPLE.COM.", "bücher.de"], "exclude_domains": ["ads.example.com"]}
