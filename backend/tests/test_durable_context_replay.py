@@ -896,3 +896,46 @@ def test_disabled_projection_preserves_summary_headings_without_a_section_digest
     assert second in visible
     assert result["summary_text"] == second
     assert set(result["durable_context_snapshot"]["sections"]) == {"summary"}
+
+
+_BOOK_FAIR_PICKUP_CODE = "GARNET-742"
+
+
+def _book_fair_summary() -> str:
+    lines = []
+    for index in range(1, 65):
+        pickup = _BOOK_FAIR_PICKUP_CODE if index == 40 else f"BOOK-{100 + index}"
+        lines.append(f"Order {index:02d}: pickup code {pickup}. Collect the prepaid books at the school library on Friday. Keep the receipt inside bag {index:02d} for the buyer.")
+    return "\n".join(lines)
+
+
+def test_query_rescue_keeps_the_frozen_snapshot_stable_and_replays_the_update():
+    summary = _book_fair_summary()
+    model = RecordingModel(responses=[AIMessage(content="saved reply")] * 3)
+    agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState, checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "summary-middle-lookup"}}
+
+    first = agent.invoke({"messages": [HumanMessage(content="Thanks, continue.")], "summary_text": summary}, config)
+    snapshot = deepcopy(first["durable_context_snapshot"])
+    assert _BOOK_FAIR_PICKUP_CODE not in snapshot["content"]
+    assert "Order 01:" in snapshot["content"]
+    assert "Order 64:" in snapshot["content"]
+
+    lookup = "What is the pickup code for order 40? Give only the code, or UNKNOWN if it isn't listed."
+    result = agent.invoke({"messages": [HumanMessage(content=lookup)]}, config)
+    visible = "\n".join(str(message.content) for message in model.received[-1])
+    previous, current = map(_request_view, model.received[-2:])
+
+    assert _BOOK_FAIR_PICKUP_CODE in visible
+    assert result["summary_text"] == summary
+    assert result["durable_context_snapshot"] == snapshot
+    assert current[: len(previous)] == previous
+    updates = [message for message in result["messages"] if message.additional_kwargs.get("durable_context_data") and _BOOK_FAIR_PICKUP_CODE in str(message.content)]
+    assert updates, "the lookup turn must persist the rescued summary line for replay"
+
+    agent.invoke({"messages": [HumanMessage(content="Thanks again.")]}, config)
+    replayed = "\n".join(str(message.content) for message in model.received[-1])
+    later_previous, later_current = map(_request_view, model.received[-2:])
+    assert _BOOK_FAIR_PICKUP_CODE in replayed
+    assert later_current[: len(later_previous)] == later_previous
+    assert agent.get_state(config).values["durable_context_snapshot"] == snapshot

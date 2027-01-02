@@ -334,8 +334,9 @@ class TestSummarizationTokenCountGuards:
     def test_default_and_none_pass(self) -> None:
         assert SummarizationConfig().trim_tokens_to_summarize == 4000
         assert SummarizationConfig(trim_tokens_to_summarize=None).trim_tokens_to_summarize is None
+        assert SummarizationConfig().summary_render_char_budget == 6000
 
-    @pytest.mark.parametrize("field", ["trim_tokens_to_summarize", "max_trigger_tokens"])
+    @pytest.mark.parametrize("field", ["trim_tokens_to_summarize", "max_trigger_tokens", "summary_render_char_budget"])
     @pytest.mark.parametrize("bad", [0, -1, True])
     def test_rejects_non_positive_and_boolean(self, field: str, bad: int | bool) -> None:
         with pytest.raises(ValidationError):

@@ -892,6 +892,7 @@ def build_subagent_runtime_middlewares(
         DurableContextMiddleware(
             skills_container_path=app_config.skills.container_path,
             skill_file_read_tool_names=app_config.summarization.skill_file_read_tool_names,
+            summary_render_char_budget=app_config.summarization.summary_render_char_budget,
             inject_tool_artifacts=app_config.tool_artifacts.enabled and app_config.tool_artifacts.inject_model_context,
             pii_redaction_config=getattr(app_config, "pii_redaction", None),
             # The rendered "Active skills" reminder hides entries the provider
