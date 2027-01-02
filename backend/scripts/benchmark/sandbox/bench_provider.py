@@ -299,7 +299,22 @@ def _make_opensandbox_provider(config: dict[str, Any]) -> tuple[Any, dict[str, A
         # attempt every cleanup, but cannot report a successful run afterwards.
         def __init__(self):
             self._cleanup_failures: set[str] = set()
+            self._confirmed_deletions: set[str] = set()
+            self._scope_remotes: dict[str, str] = {}
             super().__init__()
+
+        def _create_sandbox(self, sandbox_id: str, **kwargs):
+            sandbox = super()._create_sandbox(sandbox_id, **kwargs)
+            with self._lock:
+                self._scope_remotes[sandbox_id] = sandbox.remote_id
+            return sandbox
+
+        def _clear_retiring_locked(self, sandbox_id: str, retiring_key: str) -> None:
+            # The provider calls this only after it confirmed the deletion.
+            remote_id = self._pending_deletions.get(sandbox_id, {}).get(retiring_key)
+            if remote_id is not None:
+                self._confirmed_deletions.add(remote_id)
+            super()._clear_retiring_locked(sandbox_id, retiring_key)
 
         def _record_cleanup_failure(self, sandbox) -> None:
             with self._lock:
@@ -324,13 +339,21 @@ def _make_opensandbox_provider(config: dict[str, Any]) -> tuple[Any, dict[str, A
                 self._record_cleanup_failure(sandbox)
             return confirmed
 
-        def _check_cleanup(self) -> None:
+        def _check_cleanup(self, sandbox_id: str | None = None) -> None:
+            """Report every cleanup failure of the run, or only that of the scope's current remote."""
             with self._lock:
-                failed = sorted(self._cleanup_failures)
-            if failed:
-                # Report resource identities for manual cleanup, never arbitrary
-                # SDK exception text that might contain connection credentials.
-                raise RuntimeError(f"OpenSandbox benchmark cleanup unconfirmed for remote IDs: {', '.join(failed)}")
+                failed = self._cleanup_failures if sandbox_id is None else self._cleanup_failures & {self._scope_remotes.get(sandbox_id)}
+                unconfirmed = sorted(failed - self._confirmed_deletions)
+                recovered = sorted(failed & self._confirmed_deletions)
+            # Report resource identities for manual cleanup, never arbitrary
+            # SDK exception text that might contain connection credentials.
+            problems = []
+            if unconfirmed:
+                problems.append(f"cleanup unconfirmed for remote IDs: {', '.join(unconfirmed)}")
+            if recovered:
+                problems.append(f"cleanup failed but a retry confirmed deletion for remote IDs: {', '.join(recovered)}")
+            if problems:
+                raise RuntimeError(f"OpenSandbox benchmark {'; '.join(problems)}")
 
         def destroy(self, sandbox_id: str) -> None:
             # The runner calls this after release. Reuse the provider's owner of
@@ -343,7 +366,7 @@ def _make_opensandbox_provider(config: dict[str, Any]) -> tuple[Any, dict[str, A
                         sandbox = warm_entry[0] if warm_entry is not None else None
                 if sandbox is not None:
                     self._invalidate_sandbox(sandbox, reason="benchmark_no_warmpool")
-            self._check_cleanup()
+                self._check_cleanup(sandbox_id)
 
         def shutdown(self) -> None:
             with self._lock:
