@@ -119,6 +119,7 @@ Each guide is the full reference for its topic. Open the one you need.
 | Skills, built-in tools, script workflows, Claude Code integration | [Skills & Tools](docs/guide/skills-and-tools.md) |
 | MCP servers and model-specific image handling | [MCP Server](docs/guide/mcp.md), [Image results](backend/docs/MCP_SERVER.md#image-results-and-model-capabilities) |
 | Sub-agents, task delegation and optional SQLite checkpoint history | [Sub-Agents](docs/guide/subagents.md), [Inspect one thread's child history](docs/guide/subagents.md#inspect-one-threads-child-history), [Tool restrictions](docs/guide/subagents.md#tool-restrictions), [Batch recovery and outcome diagnostics](backend/docs/BATCH_CONTINUATION.md#conservative-recovery-opt-in) |
+| Coordinator tasks | [File handoff between Workers](backend/docs/task-coordination-state.md#read-a-prerequisite-file) |
 | Published extensions and installation | [Extension directory](examples/README.md#published-extensions) |
 | Agent teams, SQLite/PostgreSQL persistence and shutdown behavior | [Agent teams extension](https://github.com/deer-flow/deerflow-extension-agent-teams#readme) |
 | Long-term memory | [Long-Term Memory](docs/guide/memory.md) |
@@ -152,6 +153,7 @@ DeerFlow is model-agnostic — it works with any LLM that implements the OpenAI-
 - [Configuration Reference](backend/docs/CONFIGURATION.md) - Every `config.yaml` option
 - [Backend Architecture](backend/README.md) - Backend architecture and API reference
 - [Conversation Sharing](docs/guide/sharing.md) - Expiring snapshots, file links and previews, and workspace copies
+- [File requests in Web chat](docs/guide/skills-and-tools.md#request-a-file-in-web-chat) - Ask for missing attachments in a form that falls back to text when uploads are unavailable
 - [Architecture Overview](docs/ARCHITECTURE.md) - How the services fit together
 - [Contributing Guide](CONTRIBUTING.md) - Development environment, workflow and tests
 - [Changelog](CHANGELOG.md) - Release notes

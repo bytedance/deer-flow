@@ -435,6 +435,7 @@ class ArtifactEntry(TypedDict):
     call_index: int
     artifact_type: str
     display_name: str
+    display_name_explicit: NotRequired[bool]
     real_ref: str
     mime_type: NotRequired[str]
     created_at: str

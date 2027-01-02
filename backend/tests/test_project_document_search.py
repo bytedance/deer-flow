@@ -246,6 +246,19 @@ class TestBudgetsAndCoverage:
         assert result["truncated_count"] == 25
         assert len(result["truncated_document_ids"]) == 20
 
+    async def test_truncated_document_charges_only_kept_characters_against_budget(self, env, monkeypatch):
+        """The +1 truncation probe character is discarded before searching and
+        must not reduce the remaining budget available to later documents."""
+        _budgets(monkeypatch, 10, 16)
+        second = await _shelve(env, name="second.txt", data=b"needle")
+        first = await _shelve(env, name="first.txt", data=b"x" * 20)
+        result = await _search(env, "needle")
+        assert [r["id"] for r in result["results"]] == [second["id"]]
+        assert result["truncated_document_ids"] == [first["id"]]
+        assert result["truncated_count"] == 1
+        assert result["unscanned_count"] == 0
+        assert result["stop_reason"] == "complete"
+
 
 class TestExcerptAndNeutralization:
     async def test_excerpt_is_neutralized_and_offset_stays_original(self, env, monkeypatch):

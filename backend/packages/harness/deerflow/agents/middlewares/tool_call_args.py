@@ -55,6 +55,8 @@ from typing import Any
 
 from langchain_core.messages import AIMessage, ToolMessage
 
+from deerflow.models.response_errors import STREAM_TRUNCATED_METADATA_KEY
+
 #: Replacement args keyed by tool-call id.
 ArgsReplacements = Mapping[str, dict[str, Any]]
 #: ``(message, tool_call) -> new_args`` or ``None`` to leave the call alone.
@@ -175,6 +177,25 @@ def pair_tool_call_results(messages: Sequence[Any]) -> list[ToolCallOccurrence]:
                 position = queue.popleft()
                 occurrences[position] = replace(occurrences[position], result=message)
     return occurrences
+
+
+def response_chain_id(message: object) -> str | None:
+    """The OpenAI response id a message can chain to, if any.
+
+    A streamed reply that was cut before completion still carries its response
+    id, but the length guard removes that id before the message is persisted.
+    Treat it as unusable here so a replay does not persist a digest against a
+    chain id that will not survive into the next request.
+    """
+    if not isinstance(message, AIMessage):
+        return None
+    metadata = message.response_metadata
+    if not isinstance(metadata, Mapping):
+        return None
+    if metadata.get(STREAM_TRUNCATED_METADATA_KEY) is True:
+        return None
+    response_id = metadata.get("id")
+    return response_id if isinstance(response_id, str) and response_id.startswith("resp_") else None
 
 
 def without_response_chain_id(message: Any) -> Any:

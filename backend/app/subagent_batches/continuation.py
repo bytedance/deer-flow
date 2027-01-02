@@ -10,6 +10,7 @@ from deerflow.agents.human_input import extract_unanswered_human_input_request
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.runtime.goal import goal_waits_for_external_result, read_thread_goal
 from deerflow.runtime.runs.schemas import GOAL_RUN_HARD_STOP_REASONS
+from deerflow.subagents.batch_runtime import BATCH_CANCEL_RUN_STATUSES, BATCH_IGNORED_STOP_REASON
 
 logger = logging.getLogger(__name__)
 _TRUSTED = object()
@@ -155,10 +156,10 @@ class BatchContinuations:
                 logger.warning("Batch %s follow-up cancellation failed for run %s (non-fatal)", batch_id, run_id, exc_info=True)
 
     async def source_finished(self, record):
-        if record.stop_reason == "goal_wakeup_superseded":
+        if record.stop_reason == BATCH_IGNORED_STOP_REASON:
             return
         hard_stopped = record.stop_reason in GOAL_RUN_HARD_STOP_REASONS
-        if record.status == "success" and not hard_stopped:
+        if record.status not in (*BATCH_CANCEL_RUN_STATUSES, "error") and not hard_stopped:
             return
         repo = self.app.state.subagent_batch_repo
         rolled_back = getattr(record, "abort_action", None) == "rollback" and record.abort_event.is_set()
@@ -167,7 +168,7 @@ class BatchContinuations:
         else:
             for batch in await repo.list_continuation_batches_for_run(record.run_id):
                 try:
-                    await self.app.state.subagent_batch_service.cancel_batch(batch_id=batch["id"], user_id=batch["user_id"])
+                    await self.app.state.subagent_batch_service.cancel_batch(batch_id=batch["id"], user_id=batch["user_id"], linked_only=True)
                 except Exception:
                     logger.warning("Batch %s cancellation failed for run %s (non-fatal)", batch["id"], record.run_id, exc_info=True)
         goal = await read_thread_goal(self.app.state.checkpointer, record.thread_id)

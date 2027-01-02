@@ -22,7 +22,7 @@ from langgraph.runtime import Runtime
 
 from deerflow.agents.thread_state import ArtifactEntry
 from deerflow.config.tool_artifact_config import ToolArtifactConfig
-from deerflow.tools.artifact_registry import extract_artifacts_from_result
+from deerflow.tools.artifact_registry import ARTIFACT_LIST_RESULT_KEY, extract_artifacts_from_result
 
 _HANDLE_PATTERN = r"(?:`(art_[0-9a-f]{8})`|(?<!\w)(art_[0-9a-f]{8})(?!\w))"
 
@@ -117,12 +117,11 @@ class ArtifactCaptureMiddleware(AgentMiddleware[AgentState]):
             identity = self._occurrence_key("result", thread_id, message.id, tool_call_id, call_index)
             if identity in processed:
                 continue
-            entries = extract_artifacts_from_result(message, thread_id=thread_id, call_index=0 if message.id is not None else call_index, detect_refs_in_text=self._config.detect_refs_in_text)
             processed.add(identity)
             newly_processed.append(identity)
-            if not entries:
+            if isinstance(message.artifact, dict) and message.artifact.get(ARTIFACT_LIST_RESULT_KEY) is True:
                 continue
-            for entry in entries:
+            for entry in extract_artifacts_from_result(message, thread_id=thread_id, call_index=0 if message.id is not None else call_index, detect_refs_in_text=self._config.detect_refs_in_text):
                 if entry["handle"] in existing_handles:
                     continue
                 existing_handles.add(entry["handle"])

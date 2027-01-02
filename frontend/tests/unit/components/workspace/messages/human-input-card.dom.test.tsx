@@ -21,6 +21,7 @@ import type {
   HitlApprovalResponse,
   HumanInputRequest,
 } from "@/core/messages/human-input";
+import * as uploads from "@/core/uploads/api";
 
 const formRequest: HumanInputRequest = {
   version: 2,
@@ -136,6 +137,112 @@ it("submits exact edited arguments and disables invalid JSON", async () => {
 });
 afterEach(() => {
   rs.restoreAllMocks();
+});
+
+describe("Web clarification attachments", () => {
+  const request: HumanInputRequest = {
+    ...formRequest,
+    question: "Upload orders",
+    fields: [
+      {
+        name: "orders",
+        label: "Orders JSON",
+        type: "file",
+        required: true,
+        accept: [".json"],
+      },
+    ],
+  };
+  const file = new File(['[{"order":42}]'], "orders.json");
+  const uploaded = {
+    success: true,
+    skipped_files: [],
+    message: "ok",
+    files: [
+      {
+        filename: "orders_1.json",
+        size: file.size,
+        virtual_path: "/mnt/user-data/uploads/orders_1.json",
+        path: "private-path",
+        artifact_url: "artifact",
+        clarification_receipt: "server-issued",
+      },
+    ],
+  };
+  function setup() {
+    const onSubmit = rs.fn().mockResolvedValue(true);
+    const view = render(
+      <I18nContext.Provider
+        value={{ locale: "en-US", setLocale: () => undefined, t: enUS }}
+      >
+        <HumanInputCard
+          request={request}
+          threadId="orders"
+          allowFileUploads
+          onSubmit={onSubmit}
+        />
+      </I18nContext.Provider>,
+    );
+    const input = screen.getByLabelText(/Orders JSON/);
+    const button = screen.getByRole("button", { name: "Submit" });
+    return { ...view, input, button, onSubmit };
+  }
+
+  it("uses the stored filename, sends one receipt and ignores duplicate submits", async () => {
+    const upload = rs.spyOn(uploads, "uploadFiles").mockResolvedValue(uploaded);
+    const { input, button, onSubmit } = setup();
+    expect(input.getAttribute("accept")).toBe(".json");
+    expect(button.hasAttribute("disabled")).toBe(true);
+    fireEvent.drop(input, { dataTransfer: { files: [file] } });
+    await screen.findByText("orders_1.json");
+    expect(upload).toHaveBeenCalledWith("orders", [file], expect.anything(), {
+      requestId: request.request_id,
+      field: "orders",
+    });
+    fireEvent.click(button);
+    fireEvent.submit(input.closest("form")!);
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0]?.[0]).toMatchObject({
+      value: expect.stringContaining('"orders":"orders_1.json"'),
+      uploads: {
+        orders: { filename: "orders_1.json", receipt: "server-issued" },
+      },
+    });
+    expect(JSON.stringify(onSubmit.mock.calls)).not.toContain("private-path");
+  });
+
+  it("blocks invalid, failed and cancelled uploads and ignores late completions", async () => {
+    let finish!: (response: uploads.UploadResponse) => void;
+    const upload = rs
+      .spyOn(uploads, "uploadFiles")
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      )
+      .mockResolvedValue(uploaded);
+    const { input, button, onSubmit } = setup();
+    fireEvent.change(input, {
+      target: { files: [new File(["x"], "bad.exe")] },
+    });
+    expect(upload).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { files: [file] } });
+    await screen.findByText(enUS.humanInput.fileFailed);
+    expect(button.hasAttribute("disabled")).toBe(true);
+    fireEvent.change(input, { target: { files: [file] } });
+    fireEvent.click(
+      screen.getByRole("button", { name: enUS.humanInput.fileCancel }),
+    );
+    expect(upload.mock.calls[1]?.[2]?.aborted).toBe(true);
+    await act(async () => finish(uploaded));
+    fireEvent.click(button);
+    expect(onSubmit).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { files: [file] } });
+    await screen.findByText("orders_1.json");
+    expect(button.hasAttribute("disabled")).toBe(false);
+  });
 });
 
 describe("HumanInputCard form validation (DOM)", () => {

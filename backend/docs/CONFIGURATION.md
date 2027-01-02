@@ -1635,6 +1635,11 @@ discarded results. With either filter enabled, the tool returns `[]` when
 You.com finds no results or filtering removes every result. Without filters,
 an empty response keeps the existing `No results found` error.
 
+The model can also pass the optional `time_range` argument (`day`, `week`,
+`month`, or `year`). DeerFlow sends it as You.com's `freshness` parameter, with
+or without an API key. Omitting it leaves the request unchanged. If the query
+also contains a temporal phrase, You.com uses the broader of the two windows.
+
 #### Serply source filters
 
 Set `SERPLY_API_KEY` and configure the `web_search` entry in `config.yaml`.
