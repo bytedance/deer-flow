@@ -61,10 +61,11 @@ in the current message list, then fills the remaining slots from reachable
 batches in reverse checkpoint order and from newest to oldest within each batch.
 Recapturing a batch makes it newest when the updated checkpoint is saved.
 With `order="relevance"` (the default), archived matches use the existing full-text
-rank and active matches use message-list order. A single Han-character keyword
-instead scans the indexed words as a substring and approximates relevance by
-indexed document length, so its matches and ordering can differ from a token
-search. Both orders apply the role filter and deduplicate source IDs before
+rank and active matches use message-list order. A single Han character matches
+substrings of indexed words, with relevance approximated by indexed document
+length. In a multi-term search such as `税 VAT`, full-text hits rank first,
+followed by any additional matches for `税` (for example, `含税`). Both orders
+apply the role filter and deduplicate source IDs before
 returning up to eight results.
 
 ### Matching excerpts and character offsets
@@ -88,7 +89,7 @@ ranking is unchanged. Repeated terms do not increase the result count.
 
 Queries still tokenize only the first 500 characters and use the first 32 terms.
 Active sources retain casefolded substring matching; archived sources retain FTS
-token matching, except for a single Han-character keyword, which uses a substring
+token matching, except that each single Han-character keyword uses a substring
 scan because it can occur only inside an indexed bigram. Location shares the
 English-word and Chinese-bigram tokenizer.
 Length-changing casefolds such as `Straße` map back to original positions; the
