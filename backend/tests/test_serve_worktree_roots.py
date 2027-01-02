@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import os
 import shlex
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -78,3 +80,69 @@ def test_repo_root_with_spaces_is_listed_once(tmp_path):
 
     assert roots.count(str(linked)) == 1
     assert set(roots) == {str(main), str(linked)}  # and no truncated fragment alongside them
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses Linux /proc process ownership")
+@pytest.mark.parametrize("service", ["backend", "frontend", "editor", "editor-lsof", "unrelated", "probe-failed"])
+def test_stop_checks_process_ownership_and_remaining_listeners(tmp_path, service):
+    checkout = tmp_path / "deer flow"
+    scripts = checkout / "scripts"
+    scripts.mkdir(parents=True)
+    shutil.copy2(SERVE_SH, scripts)
+    root = tmp_path / "deer flow-notes" if service in {"unrelated", "probe-failed"} else checkout
+    cwd = root / ("backend" if service == "backend" else "frontend")
+    cwd.mkdir(parents=True)
+    # Keep lsof off PATH even on developer machines. Limit discovery to a
+    # child we own and record signals without touching any host services.
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    for name in ("dirname", "awk", "sort", "sed", "tr", "grep", "readlink"):
+        (tools / name).symlink_to(shutil.which(name))
+    bash = require_script_bash()
+    launcher = r"""
+pgrep() { if [[ "$COMMAND" == *"$2"* ]]; then echo "$PID"; fi; }
+kill() { printf '%s\n' "$@" >> "$SIGNALS"; }
+sleep() { :; }
+if [[ "$PROBE" == editor-lsof ]]; then
+    # lsof reports the editor's cwd, but it holds no listening socket.
+    lsof() { if [[ "$*" == *" -p $PID" ]]; then echo "vim cwd $PWD/frontend"; fi; }
+fi
+ss() {
+    [ "$PROBE" != "editor" ] || return 0
+    [ "$PROBE" != "probe-failed" ] || return 1
+    if [[ "$*" == *":$PORT"* ]] && [ ! -s "$SIGNALS" ]; then
+        echo "LISTEN 0 128 127.0.0.1:$PORT 0.0.0.0:*"
+    fi
+}
+source scripts/serve.sh --stop
+"""
+    signals = tmp_path / "signals"
+    # pgrep -f also matches a filename in an editor's arguments. Give it
+    # the same cwd as Next.js, but no marker from the launcher.
+    command = "uvicorn app.gateway.app:app" if service == "backend" else "next-server"
+    child_env = {"DEERFLOW_DAEMON_ROOT": str(root)}
+    if service.startswith("editor"):
+        command = "vim next-server.log"
+        child_env = {}
+    with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], cwd=cwd, stdin=subprocess.PIPE, env=child_env) as child:
+        env = {
+            "PATH": str(tools),
+            "COMMAND": command,
+            "PID": str(child.pid),
+            "PORT": "8001" if service == "backend" else "3000",
+            "PROBE": service,
+            "SIGNALS": str(signals),
+        }
+        result = subprocess.run([bash, "-c", launcher], cwd=checkout, env=env, capture_output=True, text=True, timeout=10)
+
+    if service.startswith("editor"):
+        assert result.returncode == 0, result.stderr
+        assert not signals.exists()
+    elif root != checkout:
+        assert not signals.exists()
+        assert result.returncode != 0
+        assert ("3000" if service == "unrelated" else "Cannot verify") in result.stderr
+        assert "All services stopped" not in result.stdout
+    else:
+        assert result.returncode == 0, result.stderr
+        assert signals.is_file() and signals.read_text().splitlines() == [str(child.pid)]

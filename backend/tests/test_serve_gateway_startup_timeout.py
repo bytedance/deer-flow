@@ -42,7 +42,7 @@ sh() {
     case "$*" in
         *uvicorn*)
             printf 'Gateway is still initializing\n' > logs/gateway.log
-            touch "$TEST_STARTED"
+            printf '%s\n' "$DEERFLOW_DAEMON_ROOT" > "$TEST_STARTED"
             ;;
     esac
 }
@@ -103,6 +103,8 @@ def test_configured_gateway_timeout_allows_slow_startup(tmp_path: Path, args: tu
     result = _run_launcher(tmp_path, timeout="240", args=args)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Gateway started on localhost:8001" in result.stdout
+    if sys.platform == "linux" and "--daemon" not in args:
+        assert (tmp_path / "started").read_text().strip() == str((tmp_path / "checkout").resolve())
 
 
 def test_gateway_timeout_can_be_loaded_from_dotenv(tmp_path: Path) -> None:

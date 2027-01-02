@@ -482,6 +482,12 @@ DeerFlow runs the agent runtime inside the Gateway API. Development mode enables
 | **Stop** | `./scripts/serve.sh --stop`<br/>`make stop` | `./scripts/docker.sh stop`<br/>`make docker-stop` | `./scripts/deploy.sh down`<br/>`make down` |
 | **Restart** | `./scripts/serve.sh --restart [flags]` | `./scripts/docker.sh restart` | — |
 
+On Linux, `make stop` checks the launcher marker in `/proc` before stopping
+a process matched by name. Foreground and daemon services both inherit this
+marker. Without `lsof`, `make stop` also checks ports 8001, 3000 and 2026 with
+`ss` and exits with an error if a listener remains or the check fails. If a
+service predates the marker, check the reported ports and stop it manually.
+
 Local and Docker development stop commands also stop running sandbox containers
 whose names start with `deer-flow-sandbox-`. Containers with that text elsewhere
 in their names are left alone.
