@@ -133,7 +133,7 @@ def test_deploy_build_auto_detects_postgres_extra_when_other_extras_are_enabled(
         cwd=worktree,
         env=env,
         check=True,
-        text=True,
+        encoding="utf-8",
         capture_output=True,
     )
 
@@ -179,7 +179,7 @@ def test_deploy_uses_dotenv_without_sourcing_shell_syntax(tmp_path):
         cwd=worktree,
         env=env,
         check=True,
-        text=True,
+        encoding="utf-8",
         capture_output=True,
     )
 
@@ -242,7 +242,7 @@ def test_deploy_build_auto_detects_postgres_extra_with_python_fallback(tmp_path)
         cwd=worktree,
         env=env,
         check=True,
-        text=True,
+        encoding="utf-8",
         capture_output=True,
     )
 
