@@ -313,7 +313,6 @@ def find_glob_matches(
     user_data: bool = False,
 ) -> tuple[list[str], bool]:
     matches: list[str] = []
-    truncated = False
     root = root.resolve()
 
     if not root.exists():
@@ -343,9 +342,8 @@ def find_glob_matches(
                     rel_path = f"{relative_prefix}/{rel_path}"
                 if path_matches(pattern, rel_path):
                     matches.append(str(Path(current_root) / name))
-                    if len(matches) >= max_results:
-                        truncated = True
-                        return matches, truncated
+                    if len(matches) > max_results:
+                        return matches[:max_results], True
 
         for name in files:
             if rules.should_ignore(name):
@@ -355,11 +353,17 @@ def find_glob_matches(
                 rel_path = f"{relative_prefix}/{rel_path}"
             if path_matches(pattern, rel_path):
                 matches.append(str(Path(current_root) / name))
-                if len(matches) >= max_results:
-                    truncated = True
-                    return matches, truncated
+                # Look one match past the cap before deciding. Stopping on the
+                # max-th match cannot tell a tree that held exactly
+                # ``max_results`` matches from one that held more, so an
+                # exhausted walk was reported as truncated; the same line also
+                # returned one match for ``max_results=0``. ``AioSandbox.glob``
+                # and the shared ``parse_remote_search_output`` cap decide the
+                # same way.
+                if len(matches) > max_results:
+                    return matches[:max_results], True
 
-    return matches, truncated
+    return matches, False
 
 
 def _make_literal_matcher(pattern: str, *, case_sensitive: bool) -> Callable[[str], bool]:
@@ -546,7 +550,6 @@ def find_grep_matches(
     text. Rewriting after shortening could leave a cut-off fragment behind.
     """
     matches: list[GrepMatch] = []
-    truncated = False
     root = root.resolve()
 
     if not root.exists():
@@ -635,13 +638,15 @@ def find_grep_matches(
                                 line=truncate_line(display_line(line) if display_line is not None else line, line_summary_length),
                             )
                         )
-                        if len(matches) >= max_results:
-                            truncated = True
-                            return matches, truncated
+                        # Same one-past-the-cap decision as ``find_glob_matches``:
+                        # a search whose last eligible line lands exactly on the
+                        # cap is complete, not truncated.
+                        if len(matches) > max_results:
+                            return matches[:max_results], True
                 if coverage is not None:
                     coverage.files += 1
                     coverage.lines += line_number
         except OSError as exc:
             handle_search_error(exc)
 
-    return matches, truncated
+    return matches, False
