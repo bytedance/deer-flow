@@ -261,6 +261,10 @@ class ChannelService:
         # One transport action (start / stop) in flight per provider, so a
         # slow platform never delays another provider's renewal.
         self._lease_actions: dict[str, asyncio.Task] = {}
+        # All live lease action tasks, including preempted predecessors still
+        # unwinding, so shutdown drains every one and cancels each at most once.
+        self._active_lease_actions: set[asyncio.Task] = set()
+        self._cancelled_lease_actions: set[asyncio.Task] = set()
         # provider -> (consecutive failed starts, monotonic time of next retry)
         self._lease_start_backoff: dict[str, tuple[int, float]] = {}
         # Web-UI runtime config (``channel_runtime_configs`` for a database).
@@ -444,14 +448,19 @@ class ChannelService:
                     logger.warning("Readiness retry deferred: previous %s channel failed to stop and remains tracked", name)
                     return False
 
+            generation = self._shutdown_generation
             if not await self._claim_transport(name):
                 # Another instance holds the lease: its transport is the one
                 # that serves this provider, so there is nothing to start here.
                 return False
+            if generation != self._shutdown_generation or self._stopping or not self._running:
+                await self._release_stopped_lease(name)
+                return False
 
             max_attempts = max(1, attempts)
             for attempt in range(max_attempts):
-                if not self._running:
+                if generation != self._shutdown_generation or self._stopping or not self._running:
+                    await self._release_stopped_lease(name)
                     return False
                 if attempt > 0:
                     logger.info("Retrying channel startup after readiness check")
@@ -625,6 +634,7 @@ class ChannelService:
             await self._release_idle_lease(name)
             return True
 
+        generation = self._shutdown_generation
         if not await self._claim_transport(name):
             leader = self.leader_of(name)
             if accept_peer_leader and leader is not None:
@@ -632,6 +642,9 @@ class ChannelService:
                 # store; the holder applies it on its next lease round.
                 logger.info("Channel %s is connected by Gateway instance %s, which applies the saved configuration on its next leader lease round", name, leader)
                 return True
+            return False
+        if generation != self._shutdown_generation or self._stopping:
+            await self._release_stopped_lease(name)
             return False
 
         return await self._start_channel(name, config)
@@ -723,6 +736,7 @@ class ChannelService:
         """Instantiate and start a single channel."""
         if self._stopping or not self._running:
             logger.warning("Refusing to start %s while ChannelService is stopped or stopping", name)
+            await self._release_stopped_lease(name)
             return False
 
         if name == "feishu" and self._connections_configured and self._connection_repo is None:
@@ -788,6 +802,7 @@ class ChannelService:
             # the new instance becomes service-owned.
             if self._stopping or not self._running:
                 logger.warning("Refusing to publish %s channel while ChannelService is stopped or stopping", name)
+                await self._release_stopped_lease(name)
                 return False
             channel = channel_cls(bus=self.bus, config=config)
             self._channels[name] = channel
@@ -797,10 +812,12 @@ class ChannelService:
             # the late-started transport rather than leaving an orphan.
             if self._stopping or not self._running:
                 await self._stop_and_discard_channel(name, channel)
+                await self._release_stopped_lease(name)
                 return False
             if not channel.is_running:
                 logger.error("Channel did not enter a running state after start()")
                 await self._stop_and_discard_channel(name, channel)
+                await self._release_stopped_lease(name)
                 return False
             logger.info("Channel started")
             return True
@@ -810,6 +827,7 @@ class ChannelService:
                 await self._stop_and_discard_channel(name, channel)
             else:
                 self._channels.pop(name, None)
+            await self._release_stopped_lease(name)
             return False
 
     # -- leader lease ---------------------------------------------------------
@@ -847,6 +865,11 @@ class ChannelService:
         if self._arbitrated(name) and self._leadership.has_record(name) and name not in self._channels and not self._wants_transport(name):
             await self._leadership.release(name)
 
+    async def _release_stopped_lease(self, name: str) -> None:
+        """Hand back a held lease after shutdown aborted startup and no transport remains tracked."""
+        if self._arbitrated(name) and self._leadership.has_record(name) and name not in self._channels and (self._stopping or not self._running):
+            await await_drained(self._leadership.release(name))
+
     @property
     def lease_owner_id(self) -> str | None:
         """This instance's name in the lease table, or ``None`` without the leader lease."""
@@ -881,12 +904,28 @@ class ChannelService:
         self._supervisor_task = asyncio.create_task(self._supervise(), name="channel-leader-lease")
 
     async def _stop_supervisor(self) -> None:
-        tasks = [task for task in (self._supervisor_task, *self._lease_actions.values()) if task is not None]
+        supervisor = self._supervisor_task
         self._supervisor_task = None
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        if supervisor is not None and not supervisor.done():
+            supervisor.cancel()
+        for task in (*self._active_lease_actions, *self._lease_actions.values()):
+            if not task.done() and task not in self._cancelled_lease_actions:
+                self._cancelled_lease_actions.add(task)
+                task.cancel()
+        if supervisor is not None:
+            if not supervisor.done():
+                await asyncio.wait({supervisor})
+            if not supervisor.cancelled():
+                supervisor.exception()
+        while True:
+            active = list(dict.fromkeys(task for task in (*self._active_lease_actions, *self._lease_actions.values()) if not task.done()))
+            if not active:
+                break
+            for task in active:
+                if task not in self._cancelled_lease_actions:
+                    self._cancelled_lease_actions.add(task)
+                    task.cancel()
+            await asyncio.wait(active)
 
     async def _supervise(self) -> None:
         lead = self._leadership
@@ -1033,22 +1072,31 @@ class ChannelService:
             self._record_lease_start(name, ok=self._transport_running(name) or not self._wants_transport(name))
 
     def _schedule_lease_action(self, name: str, action: Callable[[], Awaitable[None]], *, preempt: bool) -> None:
+        if self._stopping or not self._running:
+            return
         current = self._lease_actions.get(name)
         if current is not None and not current.done():
             if not preempt:
                 return
-            current.cancel()
+            if current not in self._cancelled_lease_actions:
+                self._cancelled_lease_actions.add(current)
+                current.cancel()
 
         async def run() -> None:
-            if current is not None:
-                await asyncio.gather(current, return_exceptions=True)
+            if current is not None and not current.done():
+                await asyncio.wait({current})
+            if self._stopping or not self._running:
+                return
             await action()
 
         task = asyncio.create_task(run(), name=f"channel-leader-lease-{name}")
         self._lease_actions[name] = task
+        self._active_lease_actions.add(task)
         task.add_done_callback(lambda done, name=name: self._lease_action_done(name, done))
 
     def _lease_action_done(self, name: str, task: asyncio.Task) -> None:
+        self._active_lease_actions.discard(task)
+        self._cancelled_lease_actions.discard(task)
         if self._lease_actions.get(name) is task:
             self._lease_actions.pop(name, None)
         if not task.cancelled() and task.exception() is not None:
