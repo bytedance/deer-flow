@@ -123,6 +123,20 @@ def test_auth_post_rejects_malformed_origin_with_invalid_port():
     assert response.cookies.get("csrf_token") is None
 
 
+def test_auth_post_rejects_empty_and_scheme_mismatched_origin(monkeypatch):
+    monkeypatch.delenv("GATEWAY_CORS_ORIGINS", raising=False)
+    client = TestClient(_make_app(), base_url="https://deerflow.example")
+
+    for origin in ("", "http://deerflow.example"):
+        response = client.post(
+            "/api/v1/auth/login/local",
+            headers={"Origin": origin},
+        )
+        assert response.status_code == 403, origin
+        assert response.json()["detail"] == "Cross-site auth request denied."
+        assert response.cookies.get("csrf_token") is None
+
+
 def test_auth_post_allows_same_origin_default_port_equivalence():
     client = TestClient(_make_app(), base_url="https://deerflow.example")
 

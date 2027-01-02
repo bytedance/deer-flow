@@ -9,6 +9,7 @@ import pytest
 from _router_auth_helpers import make_authed_test_app
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from starlette.datastructures import URL
 from starlette.websockets import WebSocketDisconnect
 
 from app.gateway import stream_auth
@@ -30,10 +31,11 @@ def _isolate_route_authorization(monkeypatch):
 
 
 class _FakeWebSocket:
-    """Minimal stand-in exposing only the headers ``_ws_origin_allowed`` reads."""
+    """Minimal stand-in exposing the headers and URL ``_ws_origin_allowed`` reads."""
 
-    def __init__(self, headers: dict[str, str]):
+    def __init__(self, headers: dict[str, str], *, url: str | None = "ws://app.example.com/api/threads/thread-1/browser/stream"):
         self.headers = {k.lower(): v for k, v in headers.items()}
+        self.url = URL(url) if url is not None else None
 
 
 def _user(user_id: str = "browser-user") -> SimpleNamespace:
@@ -278,9 +280,10 @@ def test_ws_origin_allowed_without_origin_header():
 
 
 def test_ws_origin_allowed_same_origin_host():
-    # Browser page scheme (https) differs from the ws scheme, so same-origin
-    # compares host[:port] against the upgrade target Host.
-    ws = _FakeWebSocket({"origin": "https://app.example.com", "host": "app.example.com"})
+    ws = _FakeWebSocket(
+        {"origin": "https://app.example.com", "host": "app.example.com"},
+        url="wss://app.example.com/api/threads/thread-1/browser/stream",
+    )
     assert stream_auth._ws_origin_allowed(ws) is True
 
 
@@ -358,16 +361,134 @@ def test_ws_origin_allowed_honors_configured_cors_origin(monkeypatch):
     assert stream_auth._ws_origin_allowed(ws) is True
 
 
-def test_ws_origin_allowed_honors_forwarded_host():
-    # Behind a proxy the real upgrade target is X-Forwarded-Host, not Host.
-    ws = _FakeWebSocket(
-        {
-            "origin": "https://app.example.com",
-            "host": "gateway.internal",
-            "x-forwarded-host": "app.example.com",
-        },
-    )
-    assert stream_auth._ws_origin_allowed(ws) is True
+@pytest.mark.parametrize(
+    ("headers", "url"),
+    [
+        pytest.param(
+            {"origin": "https://app.example.com", "host": "gateway.internal", "x-forwarded-host": "app.example.com", "x-forwarded-proto": "https"},
+            "ws://gateway.internal/api/threads/thread-1/browser/stream",
+            id="x-forwarded-host-and-proto",
+        ),
+        pytest.param(
+            {"origin": "https://app.example.com", "host": "gateway.internal", "x-forwarded-host": "app.example.com:443, gateway.internal:8001", "x-forwarded-proto": "https"},
+            "ws://gateway.internal/api/threads/thread-1/browser/stream",
+            id="x-forwarded-host-default-https-port",
+        ),
+        pytest.param(
+            {"origin": "https://app.example.com", "host": "app.example.com:443"},
+            "wss://app.example.com/api/threads/thread-1/browser/stream",
+            id="direct-wss-default-port",
+        ),
+        pytest.param(
+            {"origin": "http://app.example.com", "host": "app.example.com:80"},
+            "ws://app.example.com/api/threads/thread-1/browser/stream",
+            id="direct-ws-default-port",
+        ),
+        pytest.param(
+            {"origin": "https://app.example.com", "host": "gateway.internal", "x-forwarded-host": "app.example.com", "x-forwarded-proto": "wss"},
+            "ws://gateway.internal/api/threads/thread-1/browser/stream",
+            id="x-forwarded-proto-wss",
+        ),
+        pytest.param(
+            {"origin": "https://app.example.com", "host": "gateway.internal", "forwarded": 'proto=https;host="app.example.com:443"'},
+            "ws://gateway.internal/api/threads/thread-1/browser/stream",
+            id="rfc7239-forwarded",
+        ),
+        pytest.param(
+            {"origin": "https://app.example.com:8443", "host": "gateway.internal", "x-forwarded-host": "app.example.com", "x-forwarded-proto": "https", "x-forwarded-port": "8443"},
+            "ws://gateway.internal/api/threads/thread-1/browser/stream",
+            id="x-forwarded-port",
+        ),
+        pytest.param(
+            {"origin": "https://[::1]", "host": "[::1]:443", "x-forwarded-proto": "https"},
+            "ws://[::1]/api/threads/thread-1/browser/stream",
+            id="ipv6-default-https-port",
+        ),
+    ],
+)
+def test_ws_origin_allowed_honors_forwarded_origin_and_default_ports(headers, url):
+    assert stream_auth._ws_origin_allowed(_FakeWebSocket(headers, url=url)) is True
+
+
+@pytest.mark.parametrize(
+    ("headers", "url"),
+    [
+        pytest.param(
+            {"origin": "http://app.example.com", "host": "app.example.com"},
+            "wss://app.example.com/api/threads/thread-1/browser/stream",
+            id="http-origin-on-wss",
+        ),
+        pytest.param(
+            {"origin": "http://app.example.com", "host": "gateway.internal", "x-forwarded-host": "app.example.com", "x-forwarded-proto": "https"},
+            "ws://gateway.internal/api/threads/thread-1/browser/stream",
+            id="http-origin-on-forwarded-https",
+        ),
+        pytest.param(
+            {"origin": "http://app.example.com", "host": "gateway.internal", "forwarded": "proto=https;host=app.example.com"},
+            "ws://gateway.internal/api/threads/thread-1/browser/stream",
+            id="http-origin-on-rfc7239-https",
+        ),
+        pytest.param(
+            {"origin": "https://app.example.com", "host": "app.example.com"},
+            "ws://app.example.com/api/threads/thread-1/browser/stream",
+            id="https-origin-on-plain-ws",
+        ),
+        pytest.param(
+            {"origin": "https://app.example.com", "host": "gateway.internal", "x-forwarded-host": "app.example.com", "x-forwarded-proto": "https", "x-forwarded-port": "8443"},
+            "ws://gateway.internal/api/threads/thread-1/browser/stream",
+            id="mismatched-forwarded-port",
+        ),
+        pytest.param(
+            {"origin": "", "host": "app.example.com"},
+            "wss://app.example.com/api/threads/thread-1/browser/stream",
+            id="empty-origin-header",
+        ),
+        pytest.param(
+            {"origin": "null", "host": "app.example.com"},
+            "wss://app.example.com/api/threads/thread-1/browser/stream",
+            id="opaque-null-origin",
+        ),
+        pytest.param(
+            {"origin": "https://app.example.com", "host": "app.example.com"},
+            None,
+            id="missing-target-scheme-fails-closed",
+        ),
+    ],
+)
+def test_ws_origin_allowed_rejects_scheme_downgrade_and_invalid_origins(monkeypatch, headers, url):
+    monkeypatch.delenv("GATEWAY_CORS_ORIGINS", raising=False)
+    assert stream_auth._ws_origin_allowed(_FakeWebSocket(headers, url=url)) is False
+
+
+def test_browser_stream_handshake_enforces_scheme_and_normalizes_default_port(monkeypatch):
+    monkeypatch.delenv("GATEWAY_CORS_ORIGINS", raising=False)
+    user = _user()
+    store = SimpleNamespace(get=AsyncMock(return_value={"user_id": user.id}))
+    resolve_perms = AsyncMock(return_value=[Permissions.THREADS_WRITE])
+    app = _browser_ws_app(store)
+    with (
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=user)),
+        patch.object(stream_auth, "resolve_route_permissions", resolve_perms),
+        patch.object(browser_router, "_browser_tools_enabled", return_value=False),
+    ):
+        # Cross-scheme downgrade over HTTPS proxy is rejected at the origin gate (4403),
+        # before permission resolution or thread lookup runs.
+        _expect_ws_close(
+            app,
+            4403,
+            headers={"origin": "http://app.example.com", "host": "app.example.com", "x-forwarded-proto": "https"},
+        )
+        resolve_perms.assert_not_awaited()
+        store.get.assert_not_awaited()
+
+        # Same-origin HTTPS with explicit default :443 passes origin admission and reaches the tool-enabled gate (4404).
+        _expect_ws_close(
+            app,
+            4404,
+            headers={"origin": "https://app.example.com", "host": "app.example.com:443", "x-forwarded-proto": "https"},
+        )
+        resolve_perms.assert_awaited_once()
+        store.get.assert_awaited_once_with("thread-1", user_id=user.id)
 
 
 def test_browser_frames_dirname_shared_between_tools_and_scanner():

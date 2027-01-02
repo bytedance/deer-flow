@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from fastapi import Request, Response
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp
 
@@ -147,7 +148,15 @@ def _first_header_value(value: str | None) -> str | None:
     return first or None
 
 
-def _forwarded_param(request: Request, name: str) -> str | None:
+_ORIGIN_SCHEME_MAP: dict[str, str] = {
+    "http": "http",
+    "https": "https",
+    "ws": "http",
+    "wss": "https",
+}
+
+
+def _forwarded_param(request: HTTPConnection, name: str) -> str | None:
     """Extract a parameter from the first RFC 7239 Forwarded header entry."""
     forwarded = _first_header_value(request.headers.get("forwarded"))
     if not forwarded:
@@ -160,22 +169,57 @@ def _forwarded_param(request: Request, name: str) -> str | None:
     return None
 
 
-def _request_scheme(request: Request) -> str:
-    """Resolve the original request scheme from trusted proxy headers."""
-    scheme = _forwarded_param(request, "proto") or _first_header_value(request.headers.get("x-forwarded-proto")) or request.url.scheme
-    return scheme.lower()
+def _request_scheme(request: HTTPConnection) -> str:
+    """Resolve the original request scheme from trusted proxy headers.
+
+    Maps WebSocket schemes (``ws``/``wss``) to browser Origin schemes
+    (``http``/``https``) so HTTP requests and WebSocket upgrades share one
+    origin-validation contract.
+    """
+    url = getattr(request, "url", None)
+    fallback_scheme = getattr(url, "scheme", "") or ""
+    scheme = (_forwarded_param(request, "proto") or _first_header_value(request.headers.get("x-forwarded-proto")) or fallback_scheme).lower()
+    return _ORIGIN_SCHEME_MAP.get(scheme, scheme)
 
 
-def _request_origin(request: Request) -> str | None:
+def _request_origin(request: HTTPConnection) -> str | None:
     """Build the origin for the URL the browser is targeting."""
     scheme = _request_scheme(request)
-    host = _forwarded_param(request, "host") or _first_header_value(request.headers.get("x-forwarded-host")) or request.headers.get("host") or request.url.netloc
+    url = getattr(request, "url", None)
+    fallback_netloc = getattr(url, "netloc", "") or ""
+    host = (_forwarded_param(request, "host") or _first_header_value(request.headers.get("x-forwarded-host")) or request.headers.get("host") or fallback_netloc).strip()
+    if not host:
+        return None
 
     forwarded_port = _first_header_value(request.headers.get("x-forwarded-port"))
     if forwarded_port and ":" not in host.rsplit("]", 1)[-1]:
         host = f"{host}:{forwarded_port}"
 
     return _normalize_origin(f"{scheme}://{host}")
+
+
+def is_allowed_browser_origin(connection: HTTPConnection) -> bool:
+    """Allow browser requests/upgrades only from the same origin or explicit CORS origins.
+
+    Requests without an ``Origin`` header are allowed for non-browser clients
+    such as curl, SDKs, and native WebSocket clients. When ``Origin`` is
+    present (including an empty or malformed header), it must normalize cleanly
+    and match either an explicit ``GATEWAY_CORS_ORIGINS`` entry or the target
+    request/upgrade origin (scheme and host[:port], with default ports stripped).
+    """
+    origin = connection.headers.get("origin")
+    if origin is None:
+        return True
+
+    normalized_origin = _normalize_origin(origin)
+    if normalized_origin is None:
+        return False
+
+    if normalized_origin in _configured_cors_origins():
+        return True
+
+    request_origin = _request_origin(connection)
+    return request_origin is not None and normalized_origin == request_origin
 
 
 def is_allowed_auth_origin(request: Request) -> bool:
@@ -187,16 +231,7 @@ def is_allowed_auth_origin(request: Request) -> bool:
     rejected to prevent login CSRF / session fixation. Requests without Origin
     are allowed for non-browser clients such as curl and mobile integrations.
     """
-    origin = request.headers.get("origin")
-    if not origin:
-        return True
-
-    normalized_origin = _normalize_origin(origin)
-    if normalized_origin is None:
-        return False
-
-    request_origin = _request_origin(request)
-    return normalized_origin in _configured_cors_origins() or (request_origin is not None and normalized_origin == request_origin)
+    return is_allowed_browser_origin(request)
 
 
 def auth_csrf_cookie_settings(request: Request) -> tuple[bool, int | None]:
