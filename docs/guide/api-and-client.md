@@ -116,6 +116,31 @@ the saved group selection.
 
 `DeerFlowClient.stream()` includes `summary_text` in each `values` event. This is the current compacted context summary, or `None` when absent. Consumers can record changes without reading checkpoint internals; repeated snapshots may carry the same summary, and an initial snapshot may already contain one from an earlier turn.
 
+`DeerFlowClient` also exposes embedded and headless runtime controls for in-process integrations:
+
+- **`system_prompt`**: Passes a literal system prompt string straight to the lead agent, bypassing `apply_prompt_template()` completely. Because template assembly is skipped, DeerFlow-generated prompt sections—such as `<skill_system>`, sandbox guidance, date/memory context, and interaction-mode instructions—are omitted unless the caller includes them in the supplied prompt.
+- **`interaction_mode`**: Accepts `"interactive"` (default), `"autonomous"`, `"scheduled"`, or `"webhook"` (or a `RunInteractionMode` value) on `DeerFlowClient(...)` and as a per-call override on `chat()` / `stream()`. Non-interactive modes suppress `ask_clarification` and clarification interrupts, matching `make_lead_agent` and unattended Gateway runs; invalid mode names raise `ValueError`.
+- **`raise_on_llm_error`**: Defaults to `False`. When set to `True`, exhausted provider errors are re-raised—and an open circuit breaker raises `LLMCircuitBreakerOpenError`—instead of returning a synthetic fallback `AIMessage`. This applies only to the lead agent's middleware chain (`build_middlewares` → `build_lead_runtime_middlewares`); delegated subagents keep the default fallback behavior.
+- **`recursion_limit`**: When omitted on `chat()` / `stream()`, `DeerFlowClient` inherits `AppConfig.recursion_limit` (clamped to `AppConfig.max_recursion_limit`, falling back to `100` when unconfigured). Explicit positive integer `recursion_limit` overrides passed by trusted in-process callers are preserved unclamped.
+- **Tool result metadata in `messages-tuple`**: Tool events include `"status"` (from `deerflow_tool_meta.status` or `ToolMessage.status`, preserving explicit `status="error"`) and integer `"exit_code"` (from tool metadata or the structured artifact) whenever present, alongside `"artifact"`.
+
+```python
+from deerflow.client import DeerFlowClient
+
+client = DeerFlowClient(
+    system_prompt="You are a headless code-review agent.",
+    interaction_mode="autonomous",
+    raise_on_llm_error=True,
+)
+
+for event in client.stream("Run the test suite", thread_id="ci-run-1", recursion_limit=120):
+    if event.type == "messages-tuple" and event.data.get("type") == "tool":
+        status = event.data.get("status")
+        exit_code = event.data.get("exit_code")
+        if status == "error" or (exit_code is not None and exit_code != 0):
+            print(f"Tool {event.data['name']} failed (status={status}, exit_code={exit_code})")
+```
+
 DeerFlow can be used as an embedded Python library without running the full HTTP services. The `DeerFlowClient` provides direct in-process access to all agent and Gateway capabilities, returning the same response schemas as the HTTP Gateway API.
 
 The HTTP Gateway exposes `DELETE /api/threads/{thread_id}` to remove a thread's

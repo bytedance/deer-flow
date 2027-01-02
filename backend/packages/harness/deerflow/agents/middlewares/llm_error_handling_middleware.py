@@ -52,6 +52,10 @@ _FALLBACK_STATE_CONTEXT_KEY = "__deerflow_model_fallback_state"
 _CIRCUIT_DEFAULT_KEY = ""
 
 
+class LLMCircuitBreakerOpenError(RuntimeError):
+    """Raised when the LLM circuit breaker is open and ``raise_on_error`` is enabled."""
+
+
 @dataclass(slots=True)
 class _CircuitAdmission:
     generation: int = -1
@@ -450,11 +454,13 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         app_config: AppConfig,
         primary_model_name: str | None = None,
         fallback_models: Sequence[Any] = (),
+        raise_on_error: bool = False,
         inner_context_budget: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
 
+        self.raise_on_error = bool(raise_on_error)
         # Assembly-resolved fallback chain (see ``deerflow.models.fallbacks``).
         # Each entry carries the configured name and an already-built model, so
         # the error path never constructs providers while a request is failing.
@@ -469,7 +475,6 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         # instance-level state only backs direct calls that carry no runtime
         # context, where there is exactly one caller.
         self._direct_call_fallback_state = _ModelFallbackState()
-
         self.circuit_failure_threshold = app_config.circuit_breaker.failure_threshold
         self.circuit_recovery_timeout_sec = app_config.circuit_breaker.recovery_timeout_sec
 
@@ -508,7 +513,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         self._circuit_clock = time.monotonic
 
     def release_policy_parameters(self) -> dict[str, object]:
-        return {
+        params: dict[str, object] = {
             "context_trim_policy": CONTEXT_TRIM_POLICY,
             "empty_response_retry_limit": 1,
             "empty_response_retry_scope": "run",
@@ -516,6 +521,9 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             "overflow_retry_budget": "provider_scaled_v1",
             "fallback_chain": [self._fallback_policy_entry(fallback) for fallback in self.fallback_models],
         }
+        if self.raise_on_error:
+            params["raise_on_error"] = True
+        return params
 
     @staticmethod
     def _fallback_policy_entry(fallback: Any) -> dict[str, object]:
@@ -1263,6 +1271,8 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             failed_model = getattr(state.active, "name", None) or self.primary_model_name
             switched = self._activate_next_fallback(entry_request, state, reason="circuit_open")
             if switched is None:
+                if self.raise_on_error:
+                    raise LLMCircuitBreakerOpenError(self._build_circuit_breaker_message())
                 return self._build_error_fallback_message(
                     self._build_circuit_breaker_message(),
                     error_type="CircuitBreakerOpen",
@@ -1374,6 +1384,8 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                         overflow_trimmed = False
                         overflow_budget_override = None
                         continue
+                if self.raise_on_error:
+                    raise
                 return self._build_user_fallback_message(exc, reason)
 
     @override
@@ -1396,6 +1408,8 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 failed_model = getattr(state.active, "name", None) or self.primary_model_name
                 switched = self._activate_next_fallback(entry_request, state, reason="circuit_open")
                 if switched is None:
+                    if self.raise_on_error:
+                        raise LLMCircuitBreakerOpenError(self._build_circuit_breaker_message())
                     return self._build_error_fallback_message(
                         self._build_circuit_breaker_message(),
                         error_type="CircuitBreakerOpen",
@@ -1505,6 +1519,8 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                             overflow_trimmed = False
                             overflow_budget_override = None
                             continue
+                    if self.raise_on_error:
+                        raise
                     return self._build_user_fallback_message(exc, reason)
         except asyncio.CancelledError:
             # Cancellation can arrive during admission, fallback event delivery,
