@@ -357,6 +357,14 @@ class AioSandbox(Sandbox):
                         self._command_scopes.release(scope_id)
                         self._scoped_shell_sessions.pop(scope_id)
 
+        # Drain in-flight client operations (file API calls, unscoped bash.exec
+        # calls, and ephemeral directory listings) before taking the final
+        # ambiguous-session cleanup snapshot so any session creation still in
+        # flight when close() stopped new admissions is captured and cleaned up
+        # while the client is still attached.
+        with self._client_use_condition:
+            self._client_use_condition.wait_for(lambda: self._active_client_ops == 0)
+
         with self._lock:
             if cleanup_sessions and self._recovery_session_id is not None and self._client is not None:
                 self._cleanup_session_best_effort(
@@ -381,18 +389,9 @@ class AioSandbox(Sandbox):
                         client,
                         session_id,
                     )
-
-        # Wait for in-flight file API operations, unscoped bash.exec calls, and
-        # ephemeral directory listings before detaching the client and closing
-        # pooled connections.
-        with self._client_use_condition:
-            self._client_use_condition.wait_for(lambda: self._active_client_ops == 0)
-
-        with self._lock:
             # Drop the reference under the lock for use-after-close safety: any
             # later command on this instance fails loudly instead of reusing a
             # half-closed client.
-            client = self._client
             self._client = None
 
         if client is None:
@@ -481,7 +480,7 @@ class AioSandbox(Sandbox):
         if isinstance(error, httpx.ConnectError):
             return True
         if isinstance(error, ApiError):
-            return 400 <= error.status_code < 500
+            return 400 <= error.status_code < 500 or error.status_code == 501
         return False
 
     def _session_creation_state(self, plane: str) -> _SessionCreationState:

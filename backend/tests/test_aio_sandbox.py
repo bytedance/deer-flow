@@ -3431,6 +3431,164 @@ class TestConcurrentFileWrites:
         assert max_active_ephemeral == 1
         assert active_ephemeral == 0
 
+    def test_list_dir_falls_back_to_default_shell_on_http_501_session_create(self, monkeypatch):
+        """HTTP 501 from /v1/shell/sessions/create is a definite failure that reaches the default-shell fallback without quarantining the sandbox."""
+        import json
+
+        from agent_sandbox import Sandbox as RealSdkClient
+
+        import deerflow.community.aio_sandbox.aio_sandbox as aio_module
+
+        lead_running = threading.Event()
+        saw_501 = threading.Event()
+        release_lead = threading.Event()
+        shell_create_attempts = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal shell_create_attempts
+            path = request.url.path
+            if path == "/v1/shell/sessions/create":
+                shell_create_attempts += 1
+                saw_501.set()
+                return httpx.Response(501, json={"success": False, "message": "Not Implemented"})
+            if path == "/v1/shell/exec":
+                body = json.loads(request.content.decode("utf-8"))
+                if body.get("command") == "sleep 60":
+                    lead_running.set()
+                    assert release_lead.wait(timeout=10), "timed out waiting to release lead command"
+                    return httpx.Response(
+                        200,
+                        json={
+                            "success": True,
+                            "message": "ok",
+                            "data": {"session_id": "default", "command": "sleep 60", "status": "completed", "output": "lead done", "exit_code": 0},
+                        },
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": True,
+                        "message": "ok",
+                        "data": {
+                            "session_id": "default",
+                            "command": body.get("command", ""),
+                            "status": "completed",
+                            "output": "/mnt/user-data/workspace/a.txt\n\n__DF_FIND_STATUS__:0\n",
+                            "exit_code": 0,
+                        },
+                    },
+                )
+            return httpx.Response(404, json={"success": False, "message": "Not Found"})
+
+        transport_client = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True)
+        monkeypatch.setattr(aio_module, "AioSandboxClient", lambda **kwargs: RealSdkClient(**{**kwargs, "httpx_client": transport_client}))
+        real_sandbox = aio_module.AioSandbox(id="sb-501", base_url="http://localhost:8080")
+
+        lead_results: list[str] = []
+        list_results: list[list[str]] = []
+        list_errors: list[BaseException] = []
+
+        def run_list() -> None:
+            try:
+                list_results.append(real_sandbox.list_dir("/mnt/user-data/workspace"))
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                list_errors.append(exc)
+
+        lead_thread = threading.Thread(target=lambda: lead_results.append(real_sandbox.execute_command("sleep 60")), daemon=True)
+        list_thread = threading.Thread(target=run_list, daemon=True)
+        try:
+            lead_thread.start()
+            assert lead_running.wait(timeout=10), "lead command did not start"
+            list_thread.start()
+            assert saw_501.wait(timeout=10), "ephemeral session create did not hit HTTP 501"
+            release_lead.set()
+            lead_thread.join(timeout=10)
+            list_thread.join(timeout=10)
+        finally:
+            release_lead.set()
+            real_sandbox.close()
+            transport_client.close()
+
+        assert not list_errors
+        assert shell_create_attempts == 1
+        assert lead_results == ["lead done"]
+        assert list_results == [["/mnt/user-data/workspace/a.txt"]]
+        assert not real_sandbox.requires_container_recycle
+
+    def test_close_drains_inflight_bash_session_create_before_final_cleanup_snapshot(self, monkeypatch):
+        """close() must drain active _use_client() operations before taking the final ambiguous-session cleanup snapshot."""
+        import json
+
+        from agent_sandbox import Sandbox as RealSdkClient
+
+        import deerflow.community.aio_sandbox.aio_sandbox as aio_module
+
+        create_started = threading.Event()
+        release_create = threading.Event()
+        created_session_ids: list[str] = []
+        closed_session_ids: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/v1/bash/sessions/create":
+                body = json.loads(request.content.decode("utf-8"))
+                created_session_ids.append(body["session_id"])
+                create_started.set()
+                assert release_create.wait(timeout=10), "timed out waiting to release bash create"
+                raise httpx.ReadTimeout("timed out creating bash session", request=request)
+            if path.startswith("/v1/bash/sessions/") and path.endswith("/close"):
+                sid = path.removeprefix("/v1/bash/sessions/").removesuffix("/close")
+                closed_session_ids.append(sid)
+                return httpx.Response(200, json={"success": True, "message": "closed"})
+            return httpx.Response(404, json={"success": False, "message": "Not Found"})
+
+        transport_client = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True)
+        monkeypatch.setattr(aio_module, "AioSandboxClient", lambda **kwargs: RealSdkClient(**{**kwargs, "httpx_client": transport_client}))
+        real_sandbox = aio_module.AioSandbox(id="sb-close-drain", base_url="http://localhost:8080")
+
+        # Wrap _ambiguous_session_creation_snapshot to assert _active_client_ops is already 0 when close() takes it.
+        orig_snapshot = real_sandbox._ambiguous_session_creation_snapshot
+        active_ops_at_snapshot: list[int] = []
+
+        def observe_snapshot():
+            active_ops_at_snapshot.append(real_sandbox._active_client_ops)
+            return orig_snapshot()
+
+        real_sandbox._ambiguous_session_creation_snapshot = observe_snapshot  # type: ignore[method-assign]
+
+        # Wrap condition.wait_for so the test deterministically releases the in-flight create once close() starts draining.
+        orig_wait_for = real_sandbox._client_use_condition.wait_for
+
+        def notify_then_wait_for(predicate, timeout=None):
+            release_create.set()
+            return orig_wait_for(predicate, timeout=timeout)
+
+        monkeypatch.setattr(real_sandbox._client_use_condition, "wait_for", notify_then_wait_for)
+
+        cmd_results: list[str] = []
+        cmd_thread = threading.Thread(
+            target=lambda: cmd_results.append(real_sandbox.execute_command("echo hi", env={"DEMO": "1"})),
+            daemon=True,
+        )
+        close_thread = threading.Thread(target=real_sandbox.close, daemon=True)
+        try:
+            cmd_thread.start()
+            assert create_started.wait(timeout=10), "bash create did not start"
+            close_thread.start()
+            cmd_thread.join(timeout=10)
+            close_thread.join(timeout=10)
+        finally:
+            release_create.set()
+            transport_client.close()
+
+        assert len(created_session_ids) == 1
+        sid = created_session_ids[0]
+        assert active_ops_at_snapshot == [0]
+        # Initial ambiguous-create cleanup + close-time cleanup retry.
+        assert closed_session_ids == [sid, sid]
+        assert real_sandbox._client is None
+        assert real_sandbox._closed is True
+
     def test_file_and_dir_ops_do_not_wait_for_running_env_bash_command(self, sandbox):
         """A long lead env-bearing bash command must not block subagent file writes, downloads, or list_dir."""
         lead_running = threading.Event()
