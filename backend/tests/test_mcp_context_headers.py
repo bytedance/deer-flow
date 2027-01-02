@@ -19,7 +19,8 @@ from deerflow.config.extensions_config import (
     McpUserScopedAuthConfig,
 )
 from deerflow.mcp.context_headers import build_context_headers_interceptor
-from deerflow.mcp.interceptors import build_mcp_tool_interceptors
+from deerflow.mcp.interceptors import build_mcp_tool_interceptors, compose_tool_interceptors
+from deerflow.mcp.session import MCPToolCallRequest as NativeToolCallRequest
 
 TENANT_TOKEN = "Bearer tenant-scoped-token"
 
@@ -492,6 +493,31 @@ def test_mapping_values_are_not_env_resolved(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("request_type", [MCPToolCallRequest, NativeToolCallRequest], ids=["adapter", "native"])
+@pytest.mark.asyncio
+async def test_interceptors_override_call_data_without_mutating_the_request(request_type):
+    config = _config(headers={"X-Tenant": "tenant"})
+    config.mcp_servers["shared-http"].user_auth = McpUserScopedAuthConfig(users={"u1": "Bearer per-user"})
+    config.mcpInterceptors = ["example:build"]
+
+    async def rename(request, handler):
+        return await handler(request.override(name="lookup", args={"query": request.args["q"]}))
+
+    interceptors = build_mcp_tool_interceptors(config, resolver=lambda path: lambda: rename)
+    handler = compose_tool_interceptors(interceptors, _echo_handler)
+    runtime = SimpleNamespace(context={"user_id": "u1", "secrets": {"tenant": "acme"}})
+    request = request_type(name="search", args={"q": "trees"}, server_name="shared-http", runtime=runtime)
+    result = await handler(request)
+
+    assert result is not request and type(result) is request_type
+    assert result.name == "lookup" and result.args == {"query": "trees"}
+    assert result.headers == {"Authorization": "Bearer per-user", "X-Tenant": "acme"}
+    assert result.server_name == "shared-http" and result.runtime is runtime
+    assert request.name == "search" and request.args == {"q": "trees"} and request.headers is None
+    assert result.override(headers=None).headers is None
+    assert result.headers["X-Tenant"] == "acme"
+
+
 def test_registered_last_so_request_secrets_win():
     """Later interceptors run closer to the transport, so per-request values win."""
     config = _config(headers={"Authorization": "tenant_token"})
@@ -688,7 +714,7 @@ def test_durable_submit_carries_the_request_scoped_headers():
     builder.add_edge("tools", END)
     graph = builder.compile()
 
-    with patch("langchain_mcp_adapters.sessions.create_session", session_context):
+    with patch("deerflow.mcp.session.create_session", session_context):
         asyncio.run(
             graph.ainvoke(
                 {"messages": [AIMessage(content="", tool_calls=[{"name": "submit_report", "args": {}, "id": "call_1", "type": "tool_call"}])]},
@@ -708,7 +734,7 @@ async def test_durable_status_poll_keeps_the_server_credential():
     caller, opened, session_context = _task_caller(_task_config())
     driver = OrdinaryMcpTaskDriver(caller)
 
-    with patch("langchain_mcp_adapters.sessions.create_session", session_context):
+    with patch("deerflow.mcp.session.create_session", session_context):
         snapshot = await driver.get_status(
             TaskReference(
                 local_task_id="local-1",
@@ -767,7 +793,7 @@ async def test_durable_task_calls_are_not_denied_for_a_missing_run_context():
         oauth_token_manager=SimpleNamespace(has_oauth_servers=lambda: False, get_authorization_header=AsyncMock(return_value=None)),
     )
 
-    with patch("langchain_mcp_adapters.sessions.create_session", MagicMock(return_value=_SessionContext())):
+    with patch("deerflow.mcp.session.create_session", MagicMock(return_value=_SessionContext())):
         actual = await caller.call_tool(
             server_name="reports",
             tool_name="status",

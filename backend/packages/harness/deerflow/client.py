@@ -2013,6 +2013,34 @@ class DeerFlowClient:
             **self._memory_scope_kwargs(manager),
         )
 
+    def confirm_memory_fact(
+        self,
+        fact_id: str,
+        *,
+        expected_revision: int | None = None,
+        expected_content: str | None = None,
+    ) -> dict:
+        """Record an explicit human confirmation of a saved memory fact.
+
+        ``expected_revision`` and ``expected_content`` are optional so existing
+        embedded callers keep the previous ID-only contract. When supplied, a
+        mismatch with the stored fact is a conflict and the fact is unchanged.
+        """
+        from deerflow.agents.memory import get_memory_manager
+        from deerflow.agents.memory.manager import confirm_expectation_kwargs
+
+        manager = get_memory_manager()
+        return manager.confirm_fact(
+            fact_id,
+            user_id=get_effective_user_id(),
+            **self._memory_scope_kwargs(manager),
+            **confirm_expectation_kwargs(
+                manager.confirm_fact,
+                expected_revision=expected_revision,
+                expected_content=expected_content,
+            ),
+        )
+
     def get_memory_config(self) -> dict:
         """Get memory system configuration.
 

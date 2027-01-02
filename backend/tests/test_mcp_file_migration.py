@@ -1170,7 +1170,7 @@ class TestConvertCallToolResultRewrites:
 
         assert content[0]["type"] == "image"
         assert content[0]["url"] == url
-        assert artifact is None
+        assert artifact == {"image_resource_names": {url: "r"}}
 
     def test_remote_image_resource_link_with_uppercase_scheme_stays_image_block(self, paths: Paths):
         url = "HTTPS://example.com/remote.png"
@@ -1187,7 +1187,7 @@ class TestConvertCallToolResultRewrites:
         # scheme to lowercase; the passthrough itself is what matters.
         assert content[0]["type"] == "image"
         assert content[0]["url"] == "https://example.com/remote.png"
-        assert artifact is None
+        assert artifact == {"image_resource_names": {content[0]["url"]: "r"}}
 
     def test_ui_resource_link_becomes_text_placeholder(self, paths: Paths):
         # Regression guard: an MCP Apps UI card must not produce any block the

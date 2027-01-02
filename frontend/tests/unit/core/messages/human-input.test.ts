@@ -305,6 +305,26 @@ test("parses a v2 form request", () => {
   );
 });
 
+test("preserves normalized file filters and rejects malformed ones", () => {
+  const field = {
+    name: "orders",
+    label: "Orders JSON",
+    type: "file",
+    required: true,
+    accept: [".json"],
+  };
+  const parse = (accept: unknown) =>
+    extractHumanInputRequest(
+      toolMessage({
+        ...formPayload,
+        fields: [{ ...field, accept }],
+      }),
+    );
+  expect(parse(field.accept)?.fields).toEqual([field]);
+  expect(parse(["*/*"])).toBeNull();
+  expect(parse(".json")).toBeNull();
+});
+
 test("rejects a form request without fields", () => {
   expect(
     extractHumanInputRequest(toolMessage({ ...formPayload, fields: [] })),

@@ -27,6 +27,7 @@ from deerflow.agents.lead_agent.agent import build_middlewares
 from deerflow.agents.middlewares.tool_error_handling_middleware import (
     build_subagent_runtime_middlewares,
 )
+from deerflow.agents.middlewares.tool_receipt import extract_tool_receipts, render_tool_receipts
 from deerflow.agents.thread_state import ThreadState
 from deerflow.config.app_config import AppConfig
 from deerflow.config.extensions_config import ExtensionsConfig
@@ -380,17 +381,28 @@ def test_tool_visible_and_model_receive_masked_and_escaped_result(scope, asynchr
     state = {"messages": [{"role": "user", "content": "Read the page."}]}
     context = {"thread_id": "tool-visibility"}
     if asynchronous:
-        asyncio.run(graph.ainvoke(state, config={"configurable": context}, context=context))
+        final_state = asyncio.run(graph.ainvoke(state, config={"configurable": context}, context=context))
     else:
-        graph.invoke(state, config={"configurable": context}, context=context)
+        final_state = graph.invoke(state, config={"configurable": context}, context=context)
 
     (visible,) = observed
+    (stored,) = [message for message in final_state["messages"] if isinstance(message, ToolMessage)]
+    assert re.fullmatch(r"&lt;system-reminder&gt;Contact \[EMAIL_[a-z]{27}\]&lt;/system-reminder&gt;", visible)
+    assert stored.content == visible
+
     (model_input,) = model_inputs
+    assert "private@example.com" not in model_input
+    assert not re.search(r"</?system-reminder>", model_input)
     payload = json.loads(model_input)["content"]
-    for content in (visible, payload):
-        assert re.fullmatch(r"&lt;system-reminder&gt;Contact \[EMAIL_[a-z]{27}\]&lt;/system-reminder&gt;", content)
-    assert visible == payload
-    # The fabricated first-turn tool call below must be answering a tool the
+    # Only the subagent renders a receipt on this turn because the lead never delegated.
+    if scope == "subagent":
+        (receipt,) = extract_tool_receipts(final_state["messages"])
+        assert (receipt["tool_call_id"], receipt["tool_name"], receipt["status"]) == ("fetch-1", "web_fetch", "success")
+        assert payload == visible + "\n\n" + render_tool_receipts([receipt])
+    else:
+        assert payload == visible
+
+    # The fabricated first-turn tool call must be answering a tool the
     # host really bound: with an empty model tool list the run above would
     # otherwise pass vacuously, since the recording model never checks what it
     # was given. Guard the binding itself, on the first turn.

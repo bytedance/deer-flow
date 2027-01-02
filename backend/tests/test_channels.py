@@ -20,6 +20,7 @@ import pytest
 
 from app.channels.base import Channel
 from app.channels.dedupe_store import MemoryInboundDedupeStore
+from app.channels.gateway_client import ChannelGatewayClient, GatewayAPIStatusError, GatewayBadRequestError, GatewayConflictError
 from app.channels.message_bus import (
     PENDING_CLARIFICATION_METADATA_KEY,
     InboundMessage,
@@ -622,8 +623,9 @@ class TestClarificationDetection:
 
 
 def _make_mock_langgraph_client(thread_id="test-thread-123", run_result=None):
-    """Create a mock langgraph_sdk async client."""
+    """Create a mock channel Gateway client."""
     mock_client = MagicMock()
+    mock_client.aclose = AsyncMock()
 
     # threads.create() returns a Thread-like dict
     mock_client.threads.create = AsyncMock(return_value={"thread_id": thread_id})
@@ -673,16 +675,11 @@ def _mock_gateway_models(monkeypatch, model_names):
 
 def _make_allowlist_exc(model: str):
     """Build the 400 admission error a stale model selection produces."""
-    import httpx
-    from langgraph_sdk.errors import BadRequestError
+    return GatewayBadRequestError(httpx.Response(400, json={"detail": f"Model {model!r} is not in the configured model allowlist"}))
 
-    request = httpx.Request("POST", "http://gateway/api/runs")
-    response = httpx.Response(400, request=request)
-    return BadRequestError(
-        f"Model {model!r} is not in the configured model allowlist",
-        response=response,
-        body={"detail": f"Model {model!r} is not in the configured model allowlist"},
-    )
+
+def _thread_busy_conflict():
+    return GatewayConflictError(httpx.Response(409, json={"detail": "Thread is already running a task."}))
 
 
 async def _make_channel_connection_repo(tmp_path: Path):
@@ -731,8 +728,6 @@ def _make_channel_manager(tmp_path):
 
 
 async def _replay_channel_sse(tmp_path, monkeypatch, frames, *, finish="end"):
-    from langgraph_sdk.client import LangGraphClient
-
     from app.gateway.services import format_sse
 
     monkeypatch.setattr("app.channels.manager.STREAM_UPDATE_MIN_INTERVAL_SECONDS", 0)
@@ -758,7 +753,7 @@ async def _replay_channel_sse(tmp_path, monkeypatch, frames, *, finish="end"):
     bus.subscribe_outbound(capture)
     inbound = InboundMessage(channel_name="feishu", chat_id="chat-1", user_id="user-1", text="Hello")
     async with httpx.AsyncClient(transport=httpx.MockTransport(stream), base_url="http://test/api") as http:
-        chat = manager._handle_streaming_chat(LangGraphClient(http), inbound, "thread-1", "lead_agent", {}, {}, {"role": "user", "content": inbound.text})
+        chat = manager._handle_streaming_chat(ChannelGatewayClient(http), inbound, "thread-1", "lead_agent", {}, {}, {"role": "user", "content": inbound.text})
         if finish == "cancel":
             task = asyncio.create_task(chat)
             try:
@@ -773,28 +768,26 @@ async def _replay_channel_sse(tmp_path, monkeypatch, frames, *, finish="end"):
 
 
 class TestChannelManager:
-    def test_get_client_includes_csrf_header_and_cookie(self):
-        from app.channels.manager import ChannelManager
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("langgraph_url", [None, "http://gateway.example.com/api"])
+    async def test_get_client_includes_csrf_header_and_cookie(self, tmp_path, monkeypatch, langgraph_url):
+        from app.channels.manager import DEFAULT_LANGGRAPH_URL, ChannelManager
 
-        bus = MessageBus()
-        store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-        # An external Gateway keeps langgraph_sdk.get_client(); loopback hosts
-        # build a trust_env=False client and are covered by the run-client tests.
-        manager = ChannelManager(bus=bus, store=store, langgraph_url="http://gateway.example.com/api")
-
-        with patch("langgraph_sdk.get_client") as get_client:
-            get_client.return_value = object()
-
-            manager._get_client()
-
-        get_client.assert_called_once()
-        kwargs = get_client.call_args.kwargs
-        assert kwargs["url"] == "http://gateway.example.com/api"
-        headers = kwargs["headers"]
-        csrf_token = headers["X-CSRF-Token"]
-        assert csrf_token
-        assert headers["Cookie"] == f"csrf_token={csrf_token}"
-        assert headers["X-DeerFlow-Internal-Token"]
+        monkeypatch.delenv("LANGGRAPH_API_KEY", raising=False)
+        monkeypatch.setenv("LANGSMITH_API_KEY", "tracing-only")
+        options = {"langgraph_url": langgraph_url} if langgraph_url else {}
+        manager = ChannelManager(bus=MessageBus(), store=JsonChannelStore(path=tmp_path / "store.json"), **options)
+        try:
+            client = await manager._get_client()
+            request = client.http.build_request("POST", "/threads")
+            assert str(request.url) == f"{langgraph_url or DEFAULT_LANGGRAPH_URL}/threads"
+            assert "x-api-key" not in request.headers
+            csrf_token = request.headers["X-CSRF-Token"]
+            assert csrf_token
+            assert request.headers["Cookie"] == f"csrf_token={csrf_token}"
+            assert request.headers["X-DeerFlow-Internal-Token"]
+        finally:
+            await manager.stop()
 
     def test_concurrent_inbound_for_same_chat_reuses_single_thread(self, tmp_path):
         # Each inbound message is dispatched on its own task, so two messages
@@ -1266,7 +1259,7 @@ class TestChannelManager:
             bus = MessageBus()
             store = JsonChannelStore(path=tmp_path / "store.json")
             manager = ChannelManager(bus=bus, store=store)
-            manager._client = _make_mock_langgraph_client()
+            manager._client = client = _make_mock_langgraph_client()
             outbound_received: list[OutboundMessage] = []
 
             async def capture_outbound(msg: OutboundMessage) -> None:
@@ -1289,20 +1282,20 @@ class TestChannelManager:
             # Same stable message_id delivered twice -> processed once.
             await bus.publish_inbound(_slack_inbound("1710000000.000200"))
             await bus.publish_inbound(_slack_inbound("1710000000.000200"))
-            await _wait_for(lambda: manager._client.runs.wait.call_count == 1 and len(outbound_received) == 1)
+            await _wait_for(lambda: client.runs.wait.call_count == 1 and len(outbound_received) == 1)
             await asyncio.sleep(0.05)
-            assert manager._client.threads.create.call_count == 1
-            assert manager._client.runs.wait.call_count == 1
+            assert client.threads.create.call_count == 1
+            assert client.runs.wait.call_count == 1
             assert len(outbound_received) == 1
 
             # Negative control: a *different* message_id must still be processed,
             # so an over-dedupe regression (dropping distinct messages) is caught.
             await bus.publish_inbound(_slack_inbound("1710000000.000999"))
-            await _wait_for(lambda: manager._client.runs.wait.call_count == 2 and len(outbound_received) == 2)
+            await _wait_for(lambda: client.runs.wait.call_count == 2 and len(outbound_received) == 2)
             await asyncio.sleep(0.05)
             await manager.stop()
 
-            assert manager._client.runs.wait.call_count == 2
+            assert client.runs.wait.call_count == 2
             assert len(outbound_received) == 2
 
         _run(go())
@@ -1543,8 +1536,8 @@ class TestChannelManager:
 
                 return gen()
 
-            manager._client = _make_mock_langgraph_client()
-            manager._client.runs.stream = MagicMock(side_effect=_failing_stream)
+            manager._client = client = _make_mock_langgraph_client()
+            client.runs.stream = MagicMock(side_effect=_failing_stream)
             await manager.start()
 
             def _inbound() -> InboundMessage:
@@ -1559,7 +1552,7 @@ class TestChannelManager:
             await bus.publish_inbound(_inbound())
             await _wait_for(lambda: any(m.is_final for m in outbound_received))
             await asyncio.sleep(0.05)
-            assert manager._client.runs.stream.call_count == 1
+            assert client.runs.stream.call_count == 1
             assert key_present_during_final_publish == [True]
 
             # The provider redelivers the same message after the failure.
@@ -1569,19 +1562,16 @@ class TestChannelManager:
 
             # Before admission the retry runs; after admission it is a duplicate
             # of a run the Gateway is still executing and must be dropped.
-            assert manager._client.runs.stream.call_count == (1 if admitted else 2)
+            assert client.runs.stream.call_count == (1 if admitted else 2)
 
         _run(go())
 
     def test_thread_busy_releases_dedupe_key(self, tmp_path):
         """A busy thread is transient, so its redelivery must stay reprocessable.
 
-        runs.wait's ConflictError is handled in place (busy message, no re-raise),
+        runs.wait's GatewayConflictError is handled in place (busy message, no re-raise),
         so it bypasses _handle_message's release just like the streaming path.
         """
-        import httpx
-        from langgraph_sdk.errors import ConflictError
-
         from app.channels.manager import THREAD_BUSY_MESSAGE, ChannelManager
 
         async def go():
@@ -1595,14 +1585,9 @@ class TestChannelManager:
 
             bus.subscribe_outbound(capture_outbound)
 
-            request = httpx.Request("POST", "http://127.0.0.1:2024/threads/t/runs")
-            conflict = ConflictError(
-                "Thread is already running a task.",
-                response=httpx.Response(409, request=request),
-                body={"message": "Thread is already running a task."},
-            )
-            manager._client = _make_mock_langgraph_client()
-            manager._client.runs.wait = AsyncMock(side_effect=conflict)
+            conflict = _thread_busy_conflict()
+            manager._client = client = _make_mock_langgraph_client()
+            client.runs.wait = AsyncMock(side_effect=conflict)
             await manager.start()
 
             def _inbound() -> InboundMessage:
@@ -1617,13 +1602,13 @@ class TestChannelManager:
             await bus.publish_inbound(_inbound())
             await _wait_for(lambda: any(m.text == THREAD_BUSY_MESSAGE for m in outbound_received))
             await asyncio.sleep(0.05)
-            assert manager._client.runs.wait.call_count == 1
+            assert client.runs.wait.call_count == 1
 
             await bus.publish_inbound(_inbound())
-            await _wait_for(lambda: manager._client.runs.wait.call_count == 2)
+            await _wait_for(lambda: client.runs.wait.call_count == 2)
             await manager.stop()
 
-            assert manager._client.runs.wait.call_count == 2
+            assert client.runs.wait.call_count == 2
 
         _run(go())
 
@@ -1642,9 +1627,15 @@ class TestChannelManager:
                 outbound_received.append(msg)
 
             bus.subscribe_outbound(capture_outbound)
-            manager._client = _make_mock_langgraph_client()
-            # The SDK's exception for the Gateway's /wait error envelope.
-            manager._client.runs.wait = AsyncMock(side_effect=Exception(f"GraphRecursionError: {step_limit_text}"))
+            waits = []
+
+            def respond(request):
+                if request.url.path.endswith("/runs/wait"):
+                    waits.append(request)
+                    return httpx.Response(200, json={"status": "error", "__error__": {"error": "GraphRecursionError", "message": step_limit_text}})
+                return httpx.Response(200, json={"thread_id": "t"})
+
+            manager._client = ChannelGatewayClient(httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="http://gateway/api"))
             await manager.start()
 
             def _inbound() -> InboundMessage:
@@ -1656,16 +1647,13 @@ class TestChannelManager:
 
             # The run ended, so a provider redelivery may retry it.
             await bus.publish_inbound(_inbound())
-            await _wait_for(lambda: manager._client.runs.wait.call_count == 2)
+            await _wait_for(lambda: len(waits) == 2)
             await manager.stop()
 
         _run(go())
 
     def test_fire_and_forget_thread_busy_releases_dedupe_key(self, tmp_path):
         """Same invariant for a fire-and-forget channel that does not buffer follow-ups."""
-        import httpx
-        from langgraph_sdk.errors import ConflictError
-
         from app.channels.manager import THREAD_BUSY_MESSAGE, ChannelManager
         from app.channels.run_policy import CHANNEL_RUN_POLICY, ChannelRunPolicy
 
@@ -1689,14 +1677,9 @@ class TestChannelManager:
 
             bus.subscribe_outbound(capture_outbound)
 
-            request = httpx.Request("POST", "http://127.0.0.1:2024/threads/t/runs")
-            conflict = ConflictError(
-                "Thread is already running a task.",
-                response=httpx.Response(409, request=request),
-                body={"message": "Thread is already running a task."},
-            )
-            manager._client = _make_mock_langgraph_client()
-            manager._client.runs.create = AsyncMock(side_effect=conflict)
+            conflict = _thread_busy_conflict()
+            manager._client = client = _make_mock_langgraph_client()
+            client.runs.create = AsyncMock(side_effect=conflict)
             await manager.start()
 
             def _inbound() -> InboundMessage:
@@ -1713,13 +1696,13 @@ class TestChannelManager:
             await bus.publish_inbound(_inbound())
             await _wait_for(lambda: any(m.text == THREAD_BUSY_MESSAGE for m in outbound_received))
             await asyncio.sleep(0.05)
-            assert manager._client.runs.create.call_count == 1
+            assert client.runs.create.call_count == 1
 
             await bus.publish_inbound(_inbound())
-            await _wait_for(lambda: manager._client.runs.create.call_count == 2)
+            await _wait_for(lambda: client.runs.create.call_count == 2)
             await manager.stop()
 
-            assert manager._client.runs.create.call_count == 2
+            assert client.runs.create.call_count == 2
 
         try:
             _run(go())
@@ -1728,17 +1711,6 @@ class TestChannelManager:
                 CHANNEL_RUN_POLICY.pop(channel_name, None)
             else:
                 CHANNEL_RUN_POLICY[channel_name] = original
-
-    @staticmethod
-    def _thread_busy_conflict():
-        from langgraph_sdk.errors import ConflictError
-
-        request = httpx.Request("POST", "http://127.0.0.1:2024/threads/t/runs")
-        return ConflictError(
-            "Thread is already running a task.",
-            response=httpx.Response(409, request=request),
-            body={"message": "Thread is already running a task."},
-        )
 
     @staticmethod
     def _failed_run_inbound(method: str, channel_name: str) -> InboundMessage:
@@ -1770,7 +1742,7 @@ class TestChannelManager:
 
         method, make_exc, stale_pin, reply = self._HANDLED_RUN_ERRORS[case]
         if make_exc == "busy":
-            make_exc, reply = self._thread_busy_conflict, THREAD_BUSY_MESSAGE
+            make_exc, reply = _thread_busy_conflict, THREAD_BUSY_MESSAGE
         channel_name = "wechat"
         if method == "create":
             channel_name = "test-fire-and-forget-reply-order"
@@ -1837,7 +1809,7 @@ class TestChannelManager:
         else:
             method, make_exc, stale_pin, _ = self._HANDLED_RUN_ERRORS[case]
         if make_exc == "busy":
-            make_exc = self._thread_busy_conflict
+            make_exc = _thread_busy_conflict
         channel_name = "wechat"
         if method == "create":
             channel_name = "test-fire-and-forget-reply-cancel"
@@ -1880,7 +1852,7 @@ class TestChannelManager:
         """Replying first must not strand the key when the reply itself raises."""
         from app.channels.manager import ChannelManager
 
-        make_exc = self._thread_busy_conflict if case == "wait-thread-busy" else (lambda: RuntimeError("boom"))
+        make_exc = _thread_busy_conflict if case == "wait-thread-busy" else (lambda: RuntimeError("boom"))
 
         def _inbound() -> InboundMessage:
             return InboundMessage(channel_name="wechat", chat_id="wx_user_1", user_id="wx_user_1", text="hi", metadata={"message_id": "m-1"})
@@ -2275,6 +2247,7 @@ class TestChannelManager:
                 }
 
             mock_client = MagicMock()
+            mock_client.aclose = AsyncMock()
             mock_client.threads.create = AsyncMock(return_value={"thread_id": "clarify-thread-1"})
             mock_client.threads.get = AsyncMock(return_value={"thread_id": "clarify-thread-1"})
             mock_client.runs.wait = AsyncMock(side_effect=_runs_wait)
@@ -2704,9 +2677,6 @@ class TestChannelManager:
         _run(go())
 
     def test_handle_feishu_stream_conflict_sends_busy_message(self, monkeypatch, tmp_path):
-        import httpx
-        from langgraph_sdk.errors import ConflictError
-
         from app.channels.manager import THREAD_BUSY_MESSAGE
 
         monkeypatch.setattr("app.channels.manager.STREAM_UPDATE_MIN_INTERVAL_SECONDS", 0.0)
@@ -2722,13 +2692,7 @@ class TestChannelManager:
             bus.subscribe_outbound(capture_outbound)
 
             async def _conflict_stream():
-                request = httpx.Request("POST", "http://127.0.0.1:2024/runs")
-                response = httpx.Response(409, request=request)
-                raise ConflictError(
-                    "Thread is already running a task. Wait for it to finish or choose a different multitask strategy.",
-                    response=response,
-                    body={"message": "Thread is already running a task. Wait for it to finish or choose a different multitask strategy."},
-                )
+                raise _thread_busy_conflict()
                 yield  # pragma: no cover
 
             mock_client = _make_mock_langgraph_client()
@@ -2870,7 +2834,7 @@ class TestChannelManager:
             assert serial_state is not None
             await serial_state.lock.acquire()
 
-            manager._get_client = MagicMock(return_value=object())
+            manager._get_client = AsyncMock(return_value=object())
             manager._get_or_create_thread = AsyncMock(return_value=(thread_id, False))
             manager._update_thread_channel_metadata = AsyncMock()
             manager._load_thread_agent = AsyncMock(return_value=None)
@@ -4343,7 +4307,7 @@ class TestChannelManager:
             store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
             await store.set_thread_id("test", "chat1", "test-thread-123", topic_id="topic1")
             manager = ChannelManager(bus=bus, store=store)
-            manager._client = _make_mock_langgraph_client()
+            manager._client = client = _make_mock_langgraph_client()
 
             async def raising_pin_load(client, msg, thread_id):
                 raise RuntimeError("transient gateway failure")
@@ -4368,7 +4332,7 @@ class TestChannelManager:
             await _wait_for(lambda: len(outbound_received) >= 1)
             await manager.stop()
 
-            manager._client.runs.wait.assert_called_once()
+            client.runs.wait.assert_called_once()
             assert outbound_received[0].text == "Hello from agent!"
 
         _run(go())
@@ -4828,6 +4792,9 @@ class TestChannelManager:
 
             # Unrelated error.
             assert await manager._stale_pin_recovery(msg, RuntimeError("boom"), expected_pin="gone-model", thread_id="thread-1") is None
+            # A proxy echoing a previous error cannot invalidate a saved pin.
+            unavailable = GatewayAPIStatusError(httpx.Response(502, json=_make_allowlist_exc("gone-model").body))
+            assert await manager._stale_pin_recovery(msg, unavailable, expected_pin="gone-model", thread_id="thread-1") is None
             # Allowlist rejection, but the caller cannot name the run's selection.
             assert await manager._stale_pin_recovery(msg, _make_allowlist_exc("gone-model"), expected_pin=None, thread_id="thread-1") is None
             # Allowlist rejection for a selection this thread does not hold
@@ -5727,7 +5694,7 @@ class TestGithubFireAndForget:
     The GitHub channel's outbound ``send`` is log-only by design — the agent
     posts to the issue/PR via the ``gh`` CLI from inside the sandbox. Keeping
     ``client.runs.wait`` on the manager side kept an HTTP stream open for the
-    entire run lifetime, so any run that legitimately exceeded the SDK default
+    entire run lifetime, so any run that legitimately exceeded the client's
     300s read deadline (a routine clone → edit → test → push → PR cycle) blew
     up with ``httpx.ReadTimeout`` and the outer except branch then released the
     dedupe key and emitted a false "internal error" outbound.
@@ -5783,7 +5750,7 @@ class TestGithubFireAndForget:
             mock_client = _make_mock_langgraph_client(thread_id="gh-thread-1")
             # Wire runs.create as an AsyncMock — _make_mock_langgraph_client
             # only wires runs.wait. Returning the same {"thread_id": ...} dict
-            # mirrors what the real SDK returns from POST /threads/{id}/runs.
+            # mirrors what the Gateway returns from POST /threads/{id}/runs.
             mock_client.runs.create = AsyncMock(return_value={"run_id": "run-abc", "status": "pending"})
             manager._client = mock_client
 
@@ -5807,11 +5774,10 @@ class TestGithubFireAndForget:
             assert create_args[0][0] == "gh-thread-1"  # thread_id
             assert create_args[0][1] == "lead_agent"  # assistant_id
             # multitask_strategy must still be ``reject`` — concurrent runs on
-            # the same GitHub thread are surfaced via ConflictError below.
+            # the same GitHub thread are surfaced via GatewayConflictError below.
             assert create_args[1]["multitask_strategy"] == "reject"
             # ``runs.create`` returns as soon as the run is pending, so there is
-            # no long-lived request whose disconnect could cancel the run — and
-            # the SDK's ``create`` has no ``on_disconnect`` parameter at all.
+            # no long-lived request whose disconnect could cancel the run.
             assert "on_disconnect" not in create_args[1]
 
         _run(go())
@@ -5865,16 +5831,13 @@ class TestGithubFireAndForget:
         _run(go())
 
     def test_handle_chat_for_github_busy_thread_still_emits_busy_message(self, tmp_path):
-        """A ``ConflictError`` from ``runs.create`` (the runtime rejected the
+        """A ``GatewayConflictError`` from ``runs.create`` (the runtime rejected the
         run because a previous one on the same thread is still active) must
         still trip the ``THREAD_BUSY_MESSAGE`` outbound path. The GitHub
         channel's ``send`` is log-only, so in practice the operator sees the
         busy message in ``gateway.log`` rather than on the PR — but the manager
         must treat this exactly like the ``runs.wait`` case so any future
         non-github fire-and-forget channel inherits the behavior unchanged."""
-        import httpx
-        from langgraph_sdk.errors import ConflictError
-
         import app.gateway.github.run_policy  # noqa: F401 — register policy
         from app.channels.manager import THREAD_BUSY_MESSAGE
 
@@ -5888,13 +5851,7 @@ class TestGithubFireAndForget:
 
             bus.subscribe_outbound(capture_outbound)
 
-            request = httpx.Request("POST", "http://127.0.0.1:2024/threads/gh-thread-3/runs")
-            response = httpx.Response(409, request=request)
-            conflict = ConflictError(
-                "Thread is already running a task. Wait for it to finish or choose a different multitask strategy.",
-                response=response,
-                body={"message": "Thread is already running a task."},
-            )
+            conflict = _thread_busy_conflict()
 
             mock_client = _make_mock_langgraph_client(thread_id="gh-thread-3")
             mock_client.runs.create = AsyncMock(side_effect=conflict)
@@ -6227,7 +6184,7 @@ class TestGithubFollowupBuffer:
     """Tests for issue #4121 Slice 2: buffer-and-drain of concurrent GitHub
     comments that arrive while a run is already active on the thread.
 
-    Today a ``ConflictError`` on the fire-and-forget path only logs +
+    Today a ``GatewayConflictError`` on the fire-and-forget path only logs +
     replies with ``THREAD_BUSY_MESSAGE`` — since ``GitHubChannel.send`` is
     log-only, the triggering comment is silently dropped from the user's
     point of view. These tests pin the fix: the triggering message is
@@ -6276,12 +6233,9 @@ class TestGithubFollowupBuffer:
         assert github_policy.buffer_followups_on_busy is True
 
     def test_handle_chat_for_github_busy_thread_buffers_triggering_message(self, tmp_path):
-        """On top of the pre-existing busy-message behavior, a ConflictError
+        """On top of the pre-existing busy-message behavior, a GatewayConflictError
         must now also append the triggering message to the thread's
         follow-up buffer (GitHub's policy opts into buffer_followups_on_busy)."""
-        import httpx
-        from langgraph_sdk.errors import ConflictError
-
         import app.gateway.github.run_policy  # noqa: F401 — register policy
         from app.channels.manager import THREAD_BUSY_MESSAGE
 
@@ -6295,13 +6249,7 @@ class TestGithubFollowupBuffer:
 
             bus.subscribe_outbound(capture_outbound)
 
-            request = httpx.Request("POST", "http://127.0.0.1:2024/threads/gh-thread-buf/runs")
-            response = httpx.Response(409, request=request)
-            conflict = ConflictError(
-                "Thread is already running a task.",
-                response=response,
-                body={"message": "Thread is already running a task."},
-            )
+            conflict = _thread_busy_conflict()
 
             mock_client = _make_mock_langgraph_client(thread_id="gh-thread-buf")
             mock_client.runs.create = AsyncMock(side_effect=conflict)
@@ -6334,9 +6282,6 @@ class TestGithubFollowupBuffer:
         """A fire_and_forget channel that has NOT opted into
         buffer_followups_on_busy must keep the exact old silent-drop-with-log
         behavior: busy message still emitted, nothing buffered."""
-        import httpx
-        from langgraph_sdk.errors import ConflictError
-
         from app.channels.manager import THREAD_BUSY_MESSAGE
         from app.channels.run_policy import CHANNEL_RUN_POLICY, ChannelRunPolicy
 
@@ -6359,9 +6304,7 @@ class TestGithubFollowupBuffer:
 
                 bus.subscribe_outbound(capture_outbound)
 
-                request = httpx.Request("POST", "http://127.0.0.1:2024/threads/no-buf-thread/runs")
-                response = httpx.Response(409, request=request)
-                conflict = ConflictError("busy", response=response, body={"message": "busy"})
+                conflict = _thread_busy_conflict()
 
                 mock_client = _make_mock_langgraph_client(thread_id="no-buf-thread")
                 mock_client.runs.create = AsyncMock(side_effect=conflict)
@@ -6489,12 +6432,10 @@ class TestGithubFollowupBuffer:
         _run(go())
 
     def test_drain_conflict_requeues_entries_without_losing_them(self, tmp_path):
-        """If the drain's own runs.create hits ConflictError (a real edge
+        """If the drain's own runs.create hits GatewayConflictError (a real edge
         case — e.g. a manual/scheduled trigger raced onto the same thread),
         the popped batch must be put back rather than lost, and the drain
         must not raise."""
-        import httpx
-        from langgraph_sdk.errors import ConflictError
 
         async def go():
             bus, store, manager = _make_channel_manager(tmp_path)
@@ -6510,9 +6451,7 @@ class TestGithubFollowupBuffer:
             manager._buffer_followup(thread_id, carrier_msg)
             assert len(manager._followup_buffers[thread_id]) == 1
 
-            request = httpx.Request("POST", "http://127.0.0.1:2024/threads/gh-thread-9/runs")
-            response = httpx.Response(409, request=request)
-            conflict = ConflictError("busy", response=response, body={"message": "busy"})
+            conflict = _thread_busy_conflict()
 
             mock_client = MagicMock()
             mock_client.runs.create = AsyncMock(side_effect=conflict)
@@ -6779,9 +6718,6 @@ class TestGithubFollowupBuffer:
         drains the buffer into a new coalesced runs.create call. That
         drained run is itself watched too, so an empty buffer at its own
         END_SENTINEL is a clean no-op (the chain terminates)."""
-        import httpx
-        from langgraph_sdk.errors import ConflictError
-
         import app.gateway.github.run_policy  # noqa: F401 — register policy
         from app.channels.manager import FOLLOWUP_BLOCK_TAG, ChannelManager
         from deerflow.runtime import MemoryStreamBridge
@@ -6792,9 +6728,7 @@ class TestGithubFollowupBuffer:
             bridge = MemoryStreamBridge()
             manager = ChannelManager(bus=bus, store=store, get_stream_bridge=lambda: bridge)
 
-            request = httpx.Request("POST", "http://127.0.0.1:2024/threads/gh-thread-watch/runs")
-            response = httpx.Response(409, request=request)
-            conflict = ConflictError("busy", response=response, body={"message": "busy"})
+            conflict = _thread_busy_conflict()
 
             mock_client = _make_mock_langgraph_client(thread_id="gh-thread-watch")
             mock_client.runs.create = AsyncMock(
@@ -6817,7 +6751,7 @@ class TestGithubFollowupBuffer:
                     metadata={"github": {"delivery_id": "d1"}},
                 )
             )
-            # Second message: thread is busy -> ConflictError -> buffered.
+            # Second message: thread is busy -> GatewayConflictError -> buffered.
             await manager._handle_chat(
                 InboundMessage(
                     channel_name="github",
@@ -7882,8 +7816,6 @@ class TestHandleChatWithArtifacts:
     @pytest.mark.parametrize("channel, cut_stream", [("feishu", False), ("slack", False), ("feishu", True)])
     @pytest.mark.parametrize("retry", [False, True])
     async def test_rejected_batch_contributes_no_uploads_or_filenames(self, tmp_path, monkeypatch, channel, cut_stream, retry):
-        from langgraph_sdk.client import LangGraphClient
-
         from app.gateway.services import format_sse
         from deerflow.config.paths import Paths
         from deerflow.tools.builtins import present_file_tool
@@ -7924,7 +7856,7 @@ class TestHandleChatWithArtifacts:
         bus.subscribe_outbound(capture)
         inbound = InboundMessage(channel_name=channel, chat_id="chat", user_id="user-1", text=messages[0]["content"])
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="http://test/api") as http:
-            await manager._handle_chat_on_thread(LangGraphClient(http), inbound, "thread-1", storage_user_id="user-1")
+            await manager._handle_chat_on_thread(ChannelGatewayClient(http), inbound, "thread-1", storage_user_id="user-1")
 
         reply = capture.await_args.args[0]
         assert reply.is_final
@@ -14541,7 +14473,7 @@ class TestHandleGoalCommand:
                 chats.append((msg, kwargs))
 
             monkeypatch.setattr(manager, "_create_first_thread", _create)
-            monkeypatch.setattr(manager, "_get_client", lambda: object())
+            monkeypatch.setattr(manager, "_get_client", AsyncMock(return_value=object()))
             monkeypatch.setattr(manager, "_handle_chat", _handle_chat)
 
             reply = await manager._handle_goal_command(self._msg("/goal do X"), "do X")
@@ -14651,7 +14583,7 @@ class TestHandleGoalCommand:
         [("finish the work", "PUT", None), ("clear", "DELETE", "Goal cleared.")],
     )
     def test_goal_mutations_pass_gateway_auth_and_csrf_middleware(self, monkeypatch, args, method, expected_reply):
-        """Raw-httpx goal writes must carry the double-submit pair the SDK client sends."""
+        """Raw-httpx goal writes must carry the run client's double-submit pair."""
         from dataclasses import replace
 
         import httpx
@@ -15188,89 +15120,95 @@ async def test_gateway_clients_do_not_proxy_local_gateway(
     assert all(kwargs.get("trust_env") is expected_trust_env for kwargs in seen_kwargs)
 
 
-@pytest.mark.parametrize("langgraph_url", ["http://localhost:8001/api", "http://127.0.0.1:8001/api"])
-def test_run_client_bypasses_env_proxy_for_local_gateway(
-    monkeypatch: pytest.MonkeyPatch,
-    langgraph_url: str,
-) -> None:
-    """``runs.wait`` submissions are control-plane traffic too.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url,trust_env,use_proxy",
+    [
+        ("http://localhost:8001/api", False, False),
+        ("http://127.0.0.1:8001/api", False, False),
+        ("http://10.0.0.5/api", False, False),
+        ("http://gateway:8001/api", False, False),
+        ("http://gateway.example.com/api", True, True),
+        ("http://direct.example.com/api", True, False),
+    ],
+)
+async def test_run_client_gateway_transport_policy(monkeypatch, url, trust_env, use_proxy):
+    from app.channels.manager import _make_channel_gateway_client
 
-    ``langgraph_sdk.get_client()`` builds its own ``httpx.AsyncClient`` with
-    ``trust_env`` left at the default ``True`` and exposes no override, so a
-    loopback Gateway was still reached through ``HTTP_PROXY`` -- the exact hop
-    #7876 reports, and one the Gateway control-plane clients do not cover.
-    """
-    from app.channels import manager as manager_module
-
-    seen_kwargs: list[dict[str, object]] = []
-
-    class RecordingClient:
-        def __init__(self, *args: object, **kwargs: object) -> None:
-            seen_kwargs.append(kwargs)
-
-    monkeypatch.setattr(manager_module.httpx, "AsyncClient", RecordingClient)
-
-    client = manager_module._make_langgraph_client(langgraph_url, {"X-Internal": "1"})
-
-    assert len(seen_kwargs) == 1, "the SDK client must wrap the client we build"
-    client_kwargs = seen_kwargs[0]
-    assert client_kwargs["trust_env"] is False
-    assert client_kwargs["base_url"] == langgraph_url
-    headers = client_kwargs["headers"]
-    assert isinstance(headers, dict)
-    assert headers["X-Internal"] == "1"
-    assert headers["User-Agent"].startswith("langgraph-sdk-py/")
-    assert isinstance(client.http.client, RecordingClient)
+    proxy = "http://proxy.example.com:8080"
+    monkeypatch.setenv("http_proxy", proxy)
+    monkeypatch.setenv("no_proxy", "direct.example.com")
+    monkeypatch.setenv("LANGGRAPH_API_KEY", "external-key")
+    with patch("httpx.AsyncHTTPTransport", wraps=httpx.AsyncHTTPTransport) as transport:
+        client = _make_channel_gateway_client(url, {"X-Internal": "1"})
+    try:
+        assert client.http.trust_env is trust_env
+        assert client.http.timeout == httpx.Timeout(connect=5, read=300, write=300, pool=5)
+        transport.assert_called_once_with(retries=5, proxy=proxy if use_proxy else None)
+        assert client.http.headers["X-Internal"] == "1"
+        assert client.http.headers.get("x-api-key") == ("external-key" if trust_env else None)
+    finally:
+        await client.aclose()
 
 
-def test_run_client_keeps_stock_sdk_client_for_external_gateway(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An external Gateway keeps the SDK's own client, proxy settings included."""
-    import langgraph_sdk
+@pytest.mark.asyncio
+async def test_run_client_private_https_gateway_loads_custom_ca_while_bypassing_proxy(monkeypatch, tmp_path):
+    import certifi
+    import httpcore
 
-    from app.channels import manager as manager_module
+    from app.channels.manager import _make_channel_gateway_client
 
-    calls: list[dict[str, object]] = []
-    sentinel = object()
+    bundle = Path(certifi.where()).read_text(encoding="utf-8")
+    start = bundle.index("-----BEGIN CERTIFICATE-----")
+    end = bundle.index("-----END CERTIFICATE-----", start) + len("-----END CERTIFICATE-----")
+    single_ca = tmp_path / "custom-ca.pem"
+    single_ca.write_text(bundle[start:end] + "\n", encoding="utf-8")
 
-    def fake_get_client(**kwargs: object) -> object:
-        calls.append(kwargs)
-        return sentinel
+    monkeypatch.setenv("SSL_CERT_FILE", str(single_ca))
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.com:8080")
+    monkeypatch.setenv("https_proxy", "http://proxy.example.com:8080")
+    monkeypatch.setenv("LANGGRAPH_API_KEY", "external-key")
 
-    monkeypatch.setattr(langgraph_sdk, "get_client", fake_get_client)
+    client = _make_channel_gateway_client("https://127.0.0.1:8001/api", {"X-Internal": "1"})
+    try:
+        assert client.http.trust_env is False
+        assert client.http.headers.get("x-api-key") is None
+        pool = client.http._transport._pool
+        assert isinstance(pool, httpcore.AsyncConnectionPool)
+        assert pool._ssl_context.cert_store_stats()["x509_ca"] == 1
+    finally:
+        await client.aclose()
 
-    client = manager_module._make_langgraph_client("http://gateway.example.com/api", {"X-Internal": "1"})
 
-    assert client is sentinel
-    assert calls == [{"url": "http://gateway.example.com/api", "headers": {"X-Internal": "1"}}]
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url,no_proxy,expect_proxy",
+    [
+        ("http://gateway.example.com/api", "*,localhost", False),
+        ("http://gateway.example.com/api", "localhost, * ,backend", False),
+        ("http://gateway.example.com/api", ".example.com", False),
+        ("http://example.com/api", ".example.com", True),
+        ("http://gateway.example.com/api", "example.com", False),
+        ("http://badexample.com/api", "example.com", True),
+        ("http://gateway.example.com:8080/api", "http://gateway.example.com:8080", False),
+        ("http://gateway.example.com:9090/api", "http://gateway.example.com:8080", True),
+        ("http://203.0.113.42/api", "203.0.113.0/24", False),
+    ],
+)
+async def test_run_client_matches_httpx_no_proxy_wildcard_and_domain_rules(monkeypatch, url, no_proxy, expect_proxy):
+    from app.channels.manager import _make_channel_gateway_client
 
+    proxy = "http://proxy.example.com:8080"
+    monkeypatch.setenv("http_proxy", proxy)
+    monkeypatch.setenv("no_proxy", no_proxy)
+    monkeypatch.delenv("NO_PROXY", raising=False)
 
-def test_channel_manager_builds_run_client_with_internal_auth_headers(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The run client carries the same internal auth and CSRF pair as control calls."""
-    from app.channels import manager as manager_module
-    from app.channels.manager import ChannelManager
-
-    calls: list[tuple[str, dict[str, str]]] = []
-
-    def fake_make_langgraph_client(base_url: str, headers: dict[str, str]) -> object:
-        calls.append((base_url, dict(headers)))
-        return object()
-
-    monkeypatch.setattr(manager_module, "_make_langgraph_client", fake_make_langgraph_client)
-
-    manager = ChannelManager(
-        bus=MessageBus(),
-        store=JsonChannelStore(path=tmp_path / "store.json"),
-        gateway_url="http://localhost:8001",
-    )
-    manager._get_client()
-
-    assert len(calls) == 1
-    base_url, headers = calls[0]
-    assert base_url == manager_module.DEFAULT_LANGGRAPH_URL
-    assert manager_module.CSRF_HEADER_NAME in headers
+    with patch("httpx.AsyncHTTPTransport", wraps=httpx.AsyncHTTPTransport) as transport:
+        client = _make_channel_gateway_client(url, {})
+    try:
+        transport.assert_called_once_with(retries=5, proxy=proxy if expect_proxy else None)
+    finally:
+        await client.aclose()
 
 
 def test_importing_channel_manager_loads_no_sandbox_provider_stack() -> None:
