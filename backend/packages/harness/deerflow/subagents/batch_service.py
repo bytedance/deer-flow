@@ -934,6 +934,7 @@ class SubagentBatchService:
         batch_id: str,
         user_id: str,
         continuation_authority: Any = _TRUSTED,
+        linked_only: bool = False,
     ) -> dict[str, Any] | None:
         if continuation_authority is not _TRUSTED:
             current = await self._repository.get_batch(batch_id, user_id=user_id)
@@ -949,11 +950,14 @@ class SubagentBatchService:
                     authority=continuation_authority,
                     authorize_only=True,
                 )
-        batch = await self._repository.cancel_batch(batch_id, user_id=user_id)
+        if linked_only:
+            batch = await self._repository.cancel_batch(batch_id, user_id=user_id, linked_only=True)
+        else:
+            batch = await self._repository.cancel_batch(batch_id, user_id=user_id)
         if batch is None:
             return None
         for item_id, execution_id in list(self._execution_ids.items()):
-            if self._item_batches.get(item_id) == batch_id:
+            if batch["status"] == "cancelled" and self._item_batches.get(item_id) == batch_id:
                 request_cancel_background_task(execution_id)
         if batch.get("continuation_status") == "cancelled" and self._cancel_continuation is not None:
             await self._cancel_continuation(batch_id, user_id)
@@ -978,7 +982,6 @@ class SubagentBatchService:
     def _bind_principal_resolver(self, batch: dict[str, Any]) -> Callable[[], Awaitable[Principal]] | None:
         if self._resolve_principal is None:
             return None
-        owner_loop = asyncio.get_running_loop()
 
         async def resolve() -> Principal:
             principal = await self._resolve_principal(batch)
@@ -986,7 +989,13 @@ class SubagentBatchService:
                 raise PermissionError("Batch principal does not match its owner")
             return principal
 
-        async def resolve_on_owner_loop() -> Principal:
+        return self._on_owner_loop(resolve)
+
+    @staticmethod
+    def _on_owner_loop[T](resolve: Callable[[], Coroutine[Any, Any, T]]) -> Callable[[], Awaitable[T]]:
+        owner_loop = asyncio.get_running_loop()
+
+        async def resolve_on_owner_loop() -> T:
             # Native executors use a separate loop; the host's async database
             # pool must stay on the Gateway loop, including after capacity waits.
             if asyncio.get_running_loop() is owner_loop:
@@ -1110,6 +1119,8 @@ class SubagentBatchService:
                 _release_pin_in_background(view_pin)
                 view_pin = None
             executor_kwargs = {}
+            if batch.get("check_source"):
+                executor_kwargs["admission_check"] = self._on_owner_loop(lease.renew)
             if principal_resolver is not None:
                 executor_kwargs["principal_resolver"] = principal_resolver
             if owner is not None and "mcp_agent_auth" in spec:

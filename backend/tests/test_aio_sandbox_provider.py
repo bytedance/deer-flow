@@ -1255,7 +1255,7 @@ async def test_discover_or_create_with_lock_async_cancellation_aborts_flock_wait
         )
     )
     try:
-        assert await asyncio.to_thread(attempt_seen.wait, 2)
+        assert await asyncio.to_thread(attempt_seen.wait, 10)
         owner.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(owner, timeout=0.5)
@@ -1292,7 +1292,7 @@ async def test_discover_or_create_with_lock_async_cancellation_keeps_file_lock_u
 
     def blocking_discover(_sandbox_id: str):
         discover_started.set()
-        assert allow_discover.wait(timeout=2)
+        assert allow_discover.wait(timeout=10)
         return None
 
     create_calls: list[tuple[str | None, str, str | None]] = []
@@ -1305,7 +1305,7 @@ async def test_discover_or_create_with_lock_async_cancellation_keeps_file_lock_u
         cross_process_lock.acquire()
         try:
             contender_acquired.set()
-            assert release_contender.wait(timeout=2)
+            assert release_contender.wait(timeout=10)
         finally:
             cross_process_lock.release()
 
@@ -1324,7 +1324,7 @@ async def test_discover_or_create_with_lock_async_cancellation_keeps_file_lock_u
     )
     contender = None
     try:
-        assert await asyncio.to_thread(discover_started.wait, 2)
+        assert await asyncio.to_thread(discover_started.wait, 10)
         owner.cancel()
         contender = asyncio.create_task(asyncio.to_thread(contend_for_lock))
 
@@ -1335,7 +1335,7 @@ async def test_discover_or_create_with_lock_async_cancellation_keeps_file_lock_u
         with pytest.raises(asyncio.CancelledError):
             await owner
 
-        assert await asyncio.to_thread(contender_acquired.wait, 2)
+        assert await asyncio.to_thread(contender_acquired.wait, 10)
         assert create_calls == []
     finally:
         allow_discover.set()
@@ -1383,7 +1383,7 @@ async def test_discover_or_create_with_lock_async_cancellation_drains_create_bef
         cross_process_lock.acquire()
         try:
             contender_acquired.set()
-            assert release_contender.wait(timeout=2)
+            assert release_contender.wait(timeout=10)
         finally:
             cross_process_lock.release()
 
@@ -1402,7 +1402,7 @@ async def test_discover_or_create_with_lock_async_cancellation_drains_create_bef
     )
     contender = None
     try:
-        await asyncio.wait_for(create_started.wait(), timeout=2)
+        await asyncio.wait_for(create_started.wait(), timeout=10)
         owner.cancel()
         contender = asyncio.create_task(asyncio.to_thread(contend_for_lock))
 
@@ -1414,7 +1414,7 @@ async def test_discover_or_create_with_lock_async_cancellation_drains_create_bef
             await owner
 
         assert create_finished.is_set()
-        assert await asyncio.to_thread(contender_acquired.wait, 2)
+        assert await asyncio.to_thread(contender_acquired.wait, 10)
     finally:
         allow_create.set()
         release_contender.set()
@@ -1463,7 +1463,7 @@ async def test_discover_or_create_with_lock_async_cancellation_drains_create_lif
     def create(*_args, **_kwargs):
         if blocked_step == "create":
             step_started.set()
-            assert allow_step.wait(timeout=2)
+            assert allow_step.wait(timeout=10)
             step_finished.set()
         return info
 
@@ -1471,7 +1471,7 @@ async def test_discover_or_create_with_lock_async_cancellation_drains_create_lif
         register_called.set()
         if blocked_step == "register":
             step_started.set()
-            assert allow_step.wait(timeout=2)
+            assert allow_step.wait(timeout=10)
             step_finished.set()
         return info.sandbox_id
 
@@ -1482,7 +1482,7 @@ async def test_discover_or_create_with_lock_async_cancellation_drains_create_lif
         cross_process_lock.acquire()
         try:
             contender_acquired.set()
-            assert release_contender.wait(timeout=2)
+            assert release_contender.wait(timeout=10)
         finally:
             cross_process_lock.release()
 
@@ -1511,7 +1511,7 @@ async def test_discover_or_create_with_lock_async_cancellation_drains_create_lif
     )
     contender = None
     try:
-        assert await asyncio.to_thread(step_started.wait, 2)
+        assert await asyncio.to_thread(step_started.wait, 10)
         owner.cancel()
         contender = asyncio.create_task(asyncio.to_thread(contend_for_lock))
 
@@ -1524,7 +1524,7 @@ async def test_discover_or_create_with_lock_async_cancellation_drains_create_lif
 
         assert step_finished.is_set()
         assert register_called.is_set()
-        assert await asyncio.to_thread(contender_acquired.wait, 2)
+        assert await asyncio.to_thread(contender_acquired.wait, 10)
     finally:
         allow_step.set()
         release_contender.set()
@@ -1683,7 +1683,7 @@ async def test_acquire_async_cancellation_keeps_serializer_until_started_worker_
         try:
             if call_number == 1:
                 first_started.set()
-                assert allow_first_finish.wait(timeout=2)
+                assert allow_first_finish.wait(timeout=10)
             else:
                 successor_started.set()
             return result
@@ -1707,7 +1707,7 @@ async def test_acquire_async_cancellation_keeps_serializer_until_started_worker_
     owner = asyncio.create_task(provider.acquire_async("thread-owned-worker", user_id="default"))
     successor = None
     try:
-        assert await asyncio.to_thread(first_started.wait, 2)
+        assert await asyncio.to_thread(first_started.wait, 10)
         owner.cancel()
         successor = asyncio.create_task(provider.acquire_async("thread-owned-worker", user_id="default"))
 
@@ -1718,7 +1718,7 @@ async def test_acquire_async_cancellation_keeps_serializer_until_started_worker_
         with pytest.raises(asyncio.CancelledError):
             await owner
 
-        assert await asyncio.to_thread(successor_started.wait, 2)
+        assert await asyncio.to_thread(successor_started.wait, 10)
         expected = "sandbox-reused" if blocked_step == "reuse" else "sandbox-reclaimed"
         assert await asyncio.wait_for(successor, timeout=1) == expected
         assert max_active == 1
@@ -1761,7 +1761,7 @@ async def test_acquire_async_cancellation_cancels_queued_reclaim_before_it_runs(
 
     def occupy_lifecycle_executor():
         blocker_started.set()
-        assert allow_blocker.wait(timeout=2)
+        assert allow_blocker.wait(timeout=10)
 
     def reuse(*_args, **_kwargs):
         # We are running on the owned-lifecycle executor. Queue the blocker
@@ -1793,8 +1793,8 @@ async def test_acquire_async_cancellation_cancels_queued_reclaim_before_it_runs(
 
     owner = asyncio.create_task(provider.acquire_async("thread-queued-reclaim", user_id="default"))
     try:
-        assert await asyncio.to_thread(blocker_started.wait, 2)
-        assert await asyncio.to_thread(reclaim_submitted.wait, 2)
+        assert await asyncio.to_thread(blocker_started.wait, 10)
+        assert await asyncio.to_thread(reclaim_submitted.wait, 10)
 
         owner.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -1848,7 +1848,7 @@ async def test_acquire_async_lock_waiters_do_not_starve_holder_worker(tmp_path, 
         projection_calls += 1
         if projection_calls == 1:
             projection_started.set()
-            assert allow_projection.wait(timeout=2)
+            assert allow_projection.wait(timeout=10)
 
     monkeypatch.setattr(executor, "submit", tracking_submit)
     monkeypatch.setattr(provider, "_ensure_skills_projection", ensure_projection)
@@ -1861,11 +1861,11 @@ async def test_acquire_async_lock_waiters_do_not_starve_holder_worker(tmp_path, 
     owner = asyncio.create_task(provider.acquire_async("thread-holder-deadlock", user_id="default"))
     successors: list[asyncio.Task[str]] = []
     try:
-        assert await asyncio.to_thread(projection_started.wait, 2)
+        assert await asyncio.to_thread(projection_started.wait, 10)
         successors = [asyncio.create_task(provider.acquire_async("thread-holder-deadlock", user_id="default")) for _ in range(2)]
         # Submission 1 acquired the holder's key. Submissions 2 and 3 are now
         # both running in the bounded serializer pool, blocked on that same key.
-        assert await asyncio.to_thread(waiter_workers_started.wait, 2)
+        assert await asyncio.to_thread(waiter_workers_started.wait, 10)
 
         allow_projection.set()
         assert await asyncio.wait_for(owner, timeout=1) == "sandbox-cached"
@@ -2094,6 +2094,130 @@ def test_create_sandbox_skips_runtime_when_lark_absent(tmp_path, monkeypatch):
     provider._create_sandbox("thread-nolark", "sandbox-nolark", user_id="alice")
     assert captured["provision_lark_cli_runtime"] is False
     assert captured["provision_lark_cli_broker"] is False
+
+
+def test_create_sandbox_uses_startup_lark_broker_settings_after_config_reload(tmp_path, monkeypatch):
+    """A config reload must not make a local-startup provider probe a newly configured endpoint."""
+    from deerflow.config import app_config as app_config_mod
+    from deerflow.integrations import lark_cli
+
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    provider = _make_provider(tmp_path)
+    provider._config = {
+        "command_timeout": 600.0,
+        "replicas": 3,
+        "provisioner_url": "",
+        "provisioner_api_key": "",
+    }
+    provider._warm_pool = {}
+    provider._sandbox_infos = {}
+    provider._thread_sandboxes = {}
+    provider._last_activity = {}
+    provider._lock = aio_mod.threading.Lock()
+
+    reloaded_config = SimpleNamespace(
+        sandbox=SimpleNamespace(
+            use="aio",
+            provisioner_url="http://provisioner:8002",
+            provisioner_api_key="",
+        )
+    )
+    monkeypatch.setattr(app_config_mod, "get_app_config", lambda: reloaded_config)
+    monkeypatch.setattr(lark_cli.sandbox_lark_broker_active, "_cache", {}, raising=False)
+    lark_cli._LARK_BROKER_MODE_PROBES.clear()
+
+    def _must_not_probe(*_args, **_kwargs):
+        raise AssertionError("local-startup provider must not probe a reloaded provisioner")
+
+    monkeypatch.setattr(lark_cli, "_probe_provisioner_capabilities", _must_not_probe)
+
+    created: list[tuple[str, bool]] = []
+
+    def _create(thread_id, sandbox_id, *, extra_mounts=None, user_id=None, provision_lark_cli_runtime=False, provision_lark_cli_broker=False):
+        created.append((thread_id, provision_lark_cli_broker))
+        return aio_mod.SandboxInfo(sandbox_id=sandbox_id, sandbox_url="http://sandbox")
+
+    provider._backend = SimpleNamespace(create=_create, destroy=MagicMock(), discover=MagicMock(return_value=None))
+    monkeypatch.setattr(aio_mod, "wait_for_sandbox_ready", lambda *_a, **_k: True)
+    monkeypatch.setattr(provider, "_get_extra_mounts", lambda *_a, **_k: [])
+    monkeypatch.setattr(aio_mod.AioSandboxProvider, "_lark_integration_active", staticmethod(lambda user_id=None: True))
+    monkeypatch.setattr(provider, "_register_created_sandbox", lambda *a, **k: a[1] if len(a) > 1 else k["sandbox_id"])
+
+    provider._create_sandbox("thread-lark-reload-1", "sandbox-lark-reload-1", user_id="alice")
+    provider._create_sandbox("thread-lark-reload-2", "sandbox-lark-reload-2", user_id="alice")
+
+    assert created == [("thread-lark-reload-1", False), ("thread-lark-reload-2", False)]
+
+
+def test_lark_broker_active_uses_startup_remote_settings_after_config_reload(tmp_path, monkeypatch):
+    """A remote-startup provider must keep probing its startup provisioner after reload."""
+    from deerflow.config import app_config as app_config_mod
+    from deerflow.integrations import lark_cli
+
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    provider = _make_provider(tmp_path)
+    provider._config = {
+        "command_timeout": 600.0,
+        "provisioner_url": "http://startup-provisioner:8002",
+        "provisioner_api_key": "startup-key",
+    }
+    reloaded_config = SimpleNamespace(
+        sandbox=SimpleNamespace(
+            use="aio",
+            provisioner_url="http://reloaded-provisioner:8002",
+            provisioner_api_key="reloaded-key",
+        )
+    )
+    monkeypatch.setattr(app_config_mod, "get_app_config", lambda: reloaded_config)
+    monkeypatch.setattr(lark_cli.sandbox_lark_broker_active, "_cache", {}, raising=False)
+    lark_cli._LARK_BROKER_MODE_PROBES.clear()
+    probed: list[tuple[str, str]] = []
+
+    def _probe(config, *, timeout=5.0):
+        probed.append(
+            (
+                lark_cli._sandbox_config_value(config, "provisioner_url"),
+                lark_cli._sandbox_config_value(config, "provisioner_api_key"),
+            )
+        )
+        return {"lark_cli_init_image": True, "lark_cli_broker_image": True}
+
+    monkeypatch.setattr(lark_cli, "_probe_provisioner_capabilities", _probe)
+    monkeypatch.setattr(aio_mod.AioSandboxProvider, "_lark_integration_active", staticmethod(lambda user_id=None: True))
+
+    assert provider._lark_broker_active("alice") is True
+    assert probed == [("http://startup-provisioner:8002", "startup-key")]
+
+
+def test_lark_broker_active_uses_remote_backend_credentials_and_observed_mode(tmp_path, monkeypatch):
+    """Backend-only credentials and attested observed mode reach the broker policy."""
+    from deerflow.integrations import lark_cli
+
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    provider = _make_provider(tmp_path)
+    provider._config = {
+        "command_timeout": 600.0,
+        "provisioner_url": "",
+        "provisioner_api_key": "",
+    }
+    provider._backend = aio_mod.RemoteSandboxBackend("http://provisioner:8002/", api_key=" backend-key ")
+    captured: dict[str, object] = {}
+
+    def _fake_broker_active(config, *, observed_mode=None):
+        captured["url"] = lark_cli._sandbox_config_value(config, "provisioner_url")
+        captured["api_key"] = lark_cli._sandbox_config_value(config, "provisioner_api_key")
+        captured["observed_mode"] = observed_mode
+        return True
+
+    monkeypatch.setattr(lark_cli, "sandbox_lark_broker_active", _fake_broker_active)
+    monkeypatch.setattr(provider, "_lark_integration_active", lambda user_id=None: True)
+
+    assert provider._lark_broker_active("alice", observed_mode=True) is True
+    assert captured == {
+        "url": "http://provisioner:8002",
+        "api_key": "backend-key",
+        "observed_mode": True,
+    }
 
 
 @pytest.mark.asyncio

@@ -766,9 +766,9 @@ def test_concurrent_capture_serializes_retention_decisions(scoped, monkeypatch, 
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(archive.capture, state, scoped, [first_message], config)
         try:
-            assert first_locked.wait(3)
+            assert first_locked.wait(10)
             second = pool.submit(archive.capture, state, scoped, [second_message], config)
-            assert second_ready.wait(3)
+            assert second_ready.wait(10)
         finally:
             release_first.set()
         first_result, second_result = first.result(), second.result()

@@ -1383,6 +1383,38 @@ class TestCheckSandbox:
         results = doctor.check_sandbox(cfg)
         assert any(result.label == "container runtime available" and result.status == "warn" for result in results)
 
+    @pytest.mark.parametrize(
+        "use",
+        [
+            "local",
+            "deerflow.sandbox.local:CustomLocal",
+            "deerflow.sandbox.local.local_sandbox_provider:LocalSandboxProvider",
+        ],
+    )
+    def test_local_short_id_and_namespace_are_reported_as_local(self, tmp_path, use):
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(f"config_version: 5\nsandbox:\n  use: {use}\ntools: []\n")
+        [result] = doctor.check_sandbox(cfg)
+        assert result.status == "ok"
+        assert result.detail == "Local sandbox"
+
+    def test_aio_short_id_is_reported_as_container(self, tmp_path, monkeypatch):
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text("config_version: 5\nsandbox:\n  use: aio\ntools: []\n")
+        monkeypatch.setattr(doctor.shutil, "which", lambda _name: None)
+        results = doctor.check_sandbox(cfg)
+        assert results[0].status == "ok"
+        assert results[0].detail == "Container sandbox"
+        assert any(result.label == "container runtime available" and result.status == "warn" for result in results)
+
+    @pytest.mark.parametrize("use", ["null", "123", "true", "[]"])
+    def test_null_or_non_string_use_fails_without_type_error(self, tmp_path, use):
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(f"config_version: 5\nsandbox:\n  use: {use}\ntools: []\n")
+        [result] = doctor.check_sandbox(cfg)
+        assert result.status == "fail"
+        assert result.detail == "sandbox.use is empty"
+
 
 # ---------------------------------------------------------------------------
 # main() exit code

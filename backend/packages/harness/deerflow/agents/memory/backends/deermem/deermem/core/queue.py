@@ -101,7 +101,7 @@ class MemoryUpdateQueue:
         # Thread currently running ``_process_queue`` (None when idle). ``flush_sync``
         # joins an in-flight worker instead of reporting a false-positive "completed"
         # while contexts it already pulled out of the queue are still being processed
-        # (and would be lost on exit). See ``flush_sync`` step (1).
+        # (and would be lost on exit). See ``flush_sync``.
         self._processing_thread: threading.Thread | None = None
         self._reprocess_pending = False
 
@@ -163,9 +163,15 @@ class MemoryUpdateQueue:
                 signals=frozenset(signals) if signals else frozenset(),
                 bypass_watermark=True,
             )
-            self._schedule_timer(0)
+            if self._processing:
+                # An active worker re-arms on exit; spawning a 0-delay Timer here
+                # would only spin a redundant thread into the busy no-op path.
+                self._reprocess_pending = True
+            else:
+                self._schedule_timer(0)
+            queue_size = len(self._items)
 
-        logger.info("Memory update queued for immediate processing on thread %s, queue size: %d", thread_id, len(self._items))
+        logger.info("Memory update queued for immediate processing on thread %s, queue size: %d", thread_id, queue_size)
 
     def _enqueue_locked(
         self,
@@ -393,71 +399,94 @@ class MemoryUpdateQueue:
         """Best-effort synchronous flush bounded by ``timeout`` seconds.
 
         Unlike :meth:`flush_nowait` (which only schedules a daemon timer that
-        is killed on process exit), this runs :meth:`flush` on a daemon thread
+        is killed on process exit), this drains the queue on daemon thread(s)
         and waits up to ``timeout`` seconds for it to finish. Intended for
         graceful shutdown: without it, any updates enqueued since the last
         timer fire are lost on restart / rolling deploy / SIGTERM, because the
         queue is pure in-memory and the debounce Timer is a daemon thread.
 
-        The drain accounts for two races a naive ``flush()`` would miss:
+        Drains in a loop until one atomic check under ``_lock`` sees the queue
+        empty and no worker processing. Each iteration handles a race a naive
+        ``flush()`` would miss:
 
         - **In-flight worker.** If the debounce Timer already fired, an
           ``_process_queue`` worker is mid-LLM-call holding contexts it already
           pulled out of the queue (``_processing=True``, queue empty). ``flush``
           alone would see ``_processing=True``, no-op, and report success while
           that worker is still running and likely killed on exit. So we join
-          the in-flight worker first (bounded by the remaining budget).
+          the in-flight worker (bounded by the remaining budget), then loop:
+          the worker may have re-armed a follow-up that claimed newly enqueued
+          contexts before our join returned.
+        - **Late arrivals.** Contexts enqueued while the shutdown flush runs
+          keep ``_items`` non-empty; the next iteration cancels their debounce
+          timer and flushes again within the remaining budget. If the budget
+          expires before that iteration, the timer stays armed so the item is
+          not stranded with neither worker nor wakeup.
         - **Failed flush.** ``flush`` makes a synchronous LLM call that can
           raise; success is tracked on the happy path only, so the return value
           matches the docstring's "completed".
 
-        Note: steps (1) and (3) share the same ``deadline`` budget. A slow
-        in-flight worker can consume most/all of it, leaving step (3) to no-op;
-        ``timeout`` must therefore cover both a slow in-flight worker *and* the
-        remaining queue (best-effort: any tail not drained in budget is dropped,
-        same failure direction as no flush, scoped to the tail).
+        All iterations share the same ``deadline`` budget. ``timeout`` must
+        therefore cover every in-flight worker *and* the remaining queue
+        (best-effort: any tail not drained in budget is dropped, same failure
+        direction as no flush, scoped to the tail).
 
         Returns ``True`` only if the drain genuinely finished (queue empty, no
         worker still running, flush did not raise) within ``timeout``.
         """
         deadline = time.monotonic() + timeout
 
-        # (1) Wait for an in-flight _process_queue first (bounded). Otherwise
-        # flush() would see _processing=True, no-op, and we would report
-        # success while that worker is still mid-LLM-call on a daemon thread
-        # that exit will kill - losing the contexts it already pulled out.
-        with self._lock:
-            in_flight = self._processing_thread
-        if in_flight is not None:
-            in_flight.join(timeout=max(0.0, deadline - time.monotonic()))
+        while True:
+            with self._lock:
+                if not self._items and not self._processing:
+                    return True
+                if self._processing:
+                    in_flight = self._processing_thread
+                    if in_flight is None or in_flight is threading.current_thread():
+                        return False
+                else:
+                    in_flight = None
+                    # Check the budget before cancelling the timer: returning
+                    # False after cancelling it would leave pending items with
+                    # neither a worker nor a wakeup. Once cancelled, the
+                    # worker below is launched unconditionally.
+                    if deadline - time.monotonic() <= 0:
+                        return False
+                    if self._timer is not None:
+                        self._timer.cancel()
+                        self._timer = None
+                        self._timer_due_at = None
 
-        # (2) Genuine idle: nothing pending and no worker still running.
-        if self.pending_count == 0 and not self.is_processing:
-            return True
+            if in_flight is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                in_flight.join(timeout=remaining)
+                if in_flight.is_alive():
+                    return False
+                continue
 
-        # (3) Drain the queue on a daemon thread so the timeout is a real hard
-        # stop: flush() makes a synchronous LLM call that cannot be
-        # interrupted, so we wait on Event.wait, not on Thread.join.
-        success = False
-        done = threading.Event()
+            # Drain the queue on a daemon thread so the timeout is a real hard
+            # stop: flush() makes a synchronous LLM call that cannot be
+            # interrupted, so we wait on Event.wait, not on Thread.join.
+            success = False
+            done = threading.Event()
 
-        def _run() -> None:
-            nonlocal success
-            try:
-                self.flush(skip_inter_item_delay=True)
-                success = True
-            except Exception:
-                logger.exception("Memory queue flush failed during shutdown drain")
-            finally:
-                done.set()
+            def _run() -> None:
+                nonlocal success
+                try:
+                    self.flush(skip_inter_item_delay=True)
+                    success = True
+                except Exception:
+                    logger.exception("Memory queue flush failed during shutdown drain")
+                finally:
+                    done.set()
 
-        worker = threading.Thread(target=_run, name="memory-shutdown-flush", daemon=True)
-        worker.start()
-        finished = done.wait(timeout=max(0.0, deadline - time.monotonic()))
-        if not finished:
-            return False
-        # flush() returned; only report success if no worker raced back in.
-        return bool(success) and not self.is_processing and self.pending_count == 0
+            worker = threading.Thread(target=_run, name="memory-shutdown-flush", daemon=True)
+            worker.start()
+            finished = done.wait(timeout=max(0.0, deadline - time.monotonic()))
+            if not finished or not success:
+                return False
 
     def flush_nowait(self) -> None:
         """Start queue processing immediately in a background thread."""
@@ -467,6 +496,11 @@ class MemoryUpdateQueue:
                 context.due_at = min(context.due_at, now)
             # Daemon thread: queued messages may be lost if the process exits
             # before _process_queue completes. Acceptable for best-effort memory updates.
+            if self._processing:
+                # An active worker re-arms on exit; spawning a 0-delay Timer here
+                # would only spin a redundant thread into the busy no-op path.
+                self._reprocess_pending = True
+                return
             self._schedule_timer(0)
 
     def cancel_by_agent(

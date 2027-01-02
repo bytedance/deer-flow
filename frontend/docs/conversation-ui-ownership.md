@@ -29,6 +29,24 @@ This expands the ownership index in `frontend/src/AGENTS.md`.
   frame, and owns object-URL revocation. Keep the Gateway's legacy JSON/base64
   frame path for older clients.
 
+## Leaving a chat
+
+The shared LangGraph client queues thread requests and run requests, four at a
+time each. A chat's history and runs reads and its side-chat lookup need an abort
+signal, or they can start after the next view opens.
+
+- **Abort in a layout-effect cleanup.** It runs in the commit that removes the
+  chat. A passive cleanup can run later, and a queued read can start in between.
+  React Query aborts the runs read when its last observer unsubscribes.
+- **An aborted request is not retried**, because it would keep its queue slot
+  during the backoff and delay the next chat.
+- **An aborted stream is not a finished run.** It throws `AbortError`, so the SDK
+  keeps the reconnect pointer.
+- **The history read that finishes a run is never aborted.** Without it the SDK
+  skips `onFinish`, and with it the notification and the cache refresh.
+- **An aborted side-chat lookup is not "no side chat".** It ends the send, and
+  the composer keeps the draft. Otherwise the send would create a second side chat.
+
 # Sidebar customization
 
 `components/workspace/workspace-sidebar-frame.tsx`: rail/drawer mount one tree;

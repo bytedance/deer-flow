@@ -186,6 +186,143 @@ async def test_startup_sweep_keeps_replacement_at_a_discovered_stage_path(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_worker_records_the_steer_claim_under_its_graph_invocation(tmp_path, monkeypatch):
+    from langchain_core.messages import HumanMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import StateGraph
+
+    from deerflow.agents.middlewares.run_input_middleware import RunInputAdmissionMiddleware
+    from deerflow.agents.thread_state import ThreadState
+    from deerflow.config.app_config import AppConfig
+    from deerflow.runtime.runs import RunContext, RunManager, run_agent
+    from deerflow.runtime.stream_bridge.memory import MemoryStreamBridge
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    manager = RunManager(store=MemoryRunStore())
+    record = await manager.create("thread", user_id=USER_ID)
+    inputs = RunInputs(manager.input_store, record.run_id, USER_ID)
+    await inputs.submit("update", "Add references", "steer")
+    saver = InMemorySaver()
+    graph = StateGraph(ThreadState, context_schema=dict).add_node("deliver", RunInputAdmissionMiddleware().abefore_model).set_entry_point("deliver").compile(checkpointer=saver)
+    config = {"configurable": {"thread_id": "thread"}}
+    app_config = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
+    ctx = RunContext(checkpointer=saver, agent_runs=object(), app_config=app_config)
+    await run_agent(MemoryStreamBridge(), manager, record, ctx=ctx, agent_factory=lambda config: graph, graph_input={"messages": [HumanMessage("Write a report")]}, config=config, stream_modes=["values"])
+    state = await inputs.read()
+    assert state["items"][0]["status"] == "applied"
+    saved = [c async for c in saver.alist(config, filter={"deerflow_graph_invocation_id": state["steer_invocations"]["update"]}, limit=1)]
+    assert saved[0].checkpoint["channel_values"]["applied_run_inputs"] == {"run_id": record.run_id, "ids": ["update"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["list", "direct", "replay", "unavailable", "legacy", "legacy_poll", "late_pause", "deleted"])
+async def test_orphaned_steer_receipts_follow_the_original_graph_invocation(input_backend, monkeypatch, scenario):
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import StateGraph
+
+    from app.gateway import run_inputs
+    from app.gateway.routers import thread_runs
+    from deerflow.agents.thread_state import ThreadState
+    from deerflow.runtime.checkpoint_state import CheckpointStateAccessor
+    from deerflow.runtime.runs.input_control import RunInputControl
+    from deerflow.runtime.runs.manager import ORPHAN_RECOVERY_STOP_REASON, RunManager
+
+    saver = InMemorySaver()
+    manager = RunManager(store=input_backend)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(run_manager=manager, checkpointer=saver)), state=SimpleNamespace())
+    monkeypatch.setattr(run_inputs, "get_current_user", AsyncMock(return_value=USER_ID))
+    monkeypatch.setattr(run_inputs, "get_agent_runs", lambda _: object())
+    create = AsyncMock()
+    monkeypatch.setattr(thread_runs, "create_run", create)
+
+    async def deliver(run_id, input_id):
+        await input_backend.put(run_id, thread_id="thread", user_id=USER_ID, status="running", owner_worker_id="worker")
+        inputs = RunInputs(input_backend, run_id, USER_ID, "worker")
+        await inputs.submit(input_id, "Add a summary", "steer")
+        control = RunInputControl(inputs, agent_runs=None, thread_id="thread", checkpointer=saver)
+        invocation = f"graph-{run_id}"
+        if not scenario.startswith("legacy"):
+            control.invocation_id = invocation
+        graph = StateGraph(ThreadState).add_node("deliver", control.deliver).set_entry_point("deliver").compile(checkpointer=saver)
+        config = {"configurable": {"thread_id": "thread"}, "metadata": {"deerflow_graph_invocation_id": invocation}}
+        await graph.ainvoke({"messages": []}, config, durability="sync")
+        accessor = CheckpointStateAccessor.bind(graph, saver)
+        monkeypatch.setattr("app.gateway.services.build_thread_checkpoint_state_accessor", AsyncMock(return_value=(accessor, {"configurable": {"thread_id": "thread", "checkpoint_ns": ""}})))
+        return control
+
+    control = await deliver("run", "written")
+    # The second delivery was claimed, but its update never reached the saver.
+    await control.inputs.submit("lost", "Add references", "steer")
+    await control.deliver({})
+    assert len(await manager.reconcile_orphaned_inflight_runs(error="restart", stop_reason=ORPHAN_RECOVERY_STOP_REASON)) == 1
+    if scenario != "legacy":
+        later = await deliver("later", "lost")
+        await later.confirm_checkpoint()
+
+    async def statuses():
+        result = await run_inputs.list_thread_inputs("thread", request)
+        return {x["id"]: x["status"] for x in result["items"] if x["target_run_id"] == "run"}
+
+    async def retry(input_id):
+        with pytest.raises(run_inputs.HTTPException) as error:
+            await run_inputs.change_run_input("thread", "run", input_id, request, retry=True)
+        assert error.value.status_code == 409
+        create.assert_not_awaited()
+
+    if scenario == "legacy_poll":
+        # A later Run owns the head, so neither legacy claim can be settled.
+        clock = Mock(return_value=100.0)
+        monkeypatch.setattr(run_inputs, "monotonic", clock)
+        reads = Mock(wraps=saver.alist)
+        monkeypatch.setattr(saver, "alist", reads)
+        for _ in range(5):
+            assert await statuses() == {"written": "applying", "lost": "applying"}
+            clock.return_value += 5
+        assert reads.call_count == 1
+        await retry("written")
+        assert reads.call_count == 2
+        clock.return_value = 130.0
+        await statuses()
+        assert reads.call_count == 3
+        return
+    if scenario == "late_pause":
+        await control.inputs.pause()
+    if scenario == "deleted":
+        original = saver.alist
+
+        async def delete_during_read(*args, **kwargs):
+            async for saved in original(*args, **kwargs):
+                await input_backend.delete("run", user_id=USER_ID)
+                yield saved
+
+        monkeypatch.setattr(saver, "alist", delete_during_read)
+        assert await statuses() == {}
+        assert await input_backend.get("run", user_id=USER_ID) is None
+        return
+    if scenario == "unavailable":
+        with monkeypatch.context() as patch:
+            failure = Mock(side_effect=OSError("offline"))
+            patch.setattr(saver, "alist", failure)
+            assert await statuses() == {"written": "applying", "lost": "applying"}
+            await retry("written")
+            assert failure.called
+    if scenario == "replay":
+        body = run_inputs.RunInputRequest(request_id="written", text="Add a summary", mode="steer")
+        receipt = await run_inputs.submit_run_input("thread", "run", body, request)
+        assert receipt["status"] == "applied" and "steer_invocations" not in receipt
+    if scenario == "direct":
+        await retry("written")
+    expected = {"written": "applied", "lost": "applying" if scenario == "legacy" else "not_applied"}
+    assert await statuses() == expected
+    await retry("written")
+    assert {x["id"]: x["status"] for x in (await control.inputs.read())["items"]} == expected
+    if scenario == "legacy":
+        await retry("lost")
+    else:
+        assert (await control.inputs.claim("lost", retry=True))["status"] == "dispatching"
+
+
+@pytest.mark.asyncio
 async def test_inputs_preserve_mode_and_retries_without_overwriting_history(input_store):
     inputs = RunInputs(input_store, "run", USER_ID, "worker")
     queued = await inputs.submit("q", "Make a presentation", "queue")

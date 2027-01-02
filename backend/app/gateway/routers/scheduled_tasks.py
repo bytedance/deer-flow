@@ -28,7 +28,14 @@ from app.gateway.deps import (
 )
 from app.gateway.routers.auth import require_session_source
 from app.gateway.scheduled_task_errors import active_occurrence_error, active_occurrence_message, repository_error, scheduler_error
-from app.gateway.scheduled_task_validation import expected_schedule_for_update, prepare_resume_updates, validate_scheduled_task_create, validate_scheduled_task_update
+from app.gateway.scheduled_task_validation import (
+    as_utc_datetime,
+    expected_schedule_for_update,
+    prepare_resume_updates,
+    resolve_local_datetime,
+    validate_scheduled_task_create,
+    validate_scheduled_task_update,
+)
 from app.scheduler.service import TASK_CHANGED_ERROR
 from deerflow.config.agents_config import AGENT_NAME_PATTERN, load_agent_config
 from deerflow.persistence.scheduled_tasks import ActiveScheduledTaskMutationConflict, ScheduledTaskQuotaExceeded
@@ -39,6 +46,7 @@ from deerflow.scheduler.schedules import (
 )
 from deerflow.scheduler.schedules import (
     normalize_cron_expression,
+    resolve_timezone,
     validate_timezone,
 )
 from deerflow.trace_context import get_current_trace_id
@@ -163,19 +171,51 @@ async def _ensure_task_mutable(task: dict[str, Any], repo) -> None:
         raise active_occurrence_error(active_status)
 
 
+def _local_times(task: dict[str, Any]) -> dict[str, str]:
+    """Project the stored instants, even when today's rules would schedule them differently."""
+    try:
+        zone = resolve_timezone(task.get("timezone"))
+    except ValueError:
+        return {}
+    result = {}
+    instants = {key: task.get(key) for key in ("next_run_at", "end_at")}
+    spec = task.get("schedule_spec")
+    if task.get("schedule_type") == "once" and instants["next_run_at"] is None and isinstance(spec, dict):
+        # Dispatch clears the cursor. Only an explicit run_at still names an
+        # instant. Never reinterpret a historical wall time under new rules.
+        instants["run_at"] = spec.get("run_at")
+    for key, value in instants.items():
+        try:
+            if key == "run_at":
+                instant = datetime.fromisoformat(value) if isinstance(value, str) else None
+            else:
+                instant = as_utc_datetime(value)
+            if instant is not None and instant.tzinfo is not None:
+                result[key] = instant.astimezone(zone).isoformat()
+        except (ValueError, OverflowError):
+            # A legacy value outside the local calendar range must not hide the task.
+            continue
+    return result
+
+
 async def _with_run_state(repo, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Add ``automatic_runs_used`` and ``active_run_status`` (one query each)."""
     ids = [task["id"] for task in tasks]
     used = await repo.automatic_runs_used_for(ids)
     active = await repo.active_run_status_for(ids)
-    return [{**task, "automatic_runs_used": used.get(task["id"], 0), "active_run_status": active.get(task["id"])} for task in tasks]
+
+    def project() -> list[dict[str, Any]]:
+        return [{**task, "local_times": _local_times(task), "automatic_runs_used": used.get(task["id"], 0), "active_run_status": active.get(task["id"])} for task in tasks]
+
+    # ZoneInfo can read files on a cache miss. Project the whole page off-loop.
+    return await asyncio.to_thread(project)
 
 
 async def _task_response(repo, task: dict[str, Any], *, summary: bool = False) -> dict[str, Any]:
     if summary:
         return _admin_task_summary(task, await repo.get_active_run_status(task["id"]))
     used = await repo.automatic_runs_used_for([task["id"]])
-    return {**task, "automatic_runs_used": used.get(task["id"], 0), "active_run_status": await repo.get_active_run_status(task["id"])}
+    return {**task, "local_times": await asyncio.to_thread(_local_times, task), "automatic_runs_used": used.get(task["id"], 0), "active_run_status": await repo.get_active_run_status(task["id"])}
 
 
 async def _validate_notification_group(request: Request, connection_id: str | None, *, user_id: str) -> str | None:
@@ -226,6 +266,7 @@ class ScheduledTaskCreateRequest(BaseModel):
     schedule_type: str
     schedule_spec: dict[str, Any]
     timezone: str
+    expected_next_run_at: AwareDatetime | None = None
     goal_objective: str | None = None
     # ``bool`` stays a bool here (not 1) so validation can reject it.
     max_runs: int | bool | None = None
@@ -237,6 +278,8 @@ class ScheduledTaskCreateRequest(BaseModel):
 
 
 class ScheduledTaskUpdateRequest(BaseModel):
+    expected_updated_at: AwareDatetime | None = None
+    expected_next_run_at: AwareDatetime | None = None
     context_mode: str | None = None
     thread_id: ThreadId | None = None
     assistant_id: str | None = Field(default=None, min_length=1)
@@ -258,12 +301,23 @@ class ScheduledTaskUpdateRequest(BaseModel):
 class ScheduledTaskResumeRequest(BaseModel):
     """Optional renewal sent with Resume; a field sent as null clears that cap."""
 
+    expected_updated_at: AwareDatetime | None = None
     max_runs: int | bool | None = None
     end_at: datetime | None = None
 
 
+def _check_expected_time(expected: datetime | None, actual: datetime | str | None) -> None:
+    if expected is not None and expected != as_utc_datetime(actual):
+        raise scheduler_error(409, "task_changed", "The task or its preview changed. Refresh and try again.")
+
+
+class TimePreviewRequest(BaseModel):
+    time: str = Field(min_length=1, max_length=64)
+    timezone: str = Field(min_length=1, max_length=128)
+
+
 class CronPreviewRequest(BaseModel):
-    cron: str = Field(min_length=1, max_length=256)
+    cron: str = Field(min_length=1)
     timezone: str = Field(min_length=1, max_length=128)
     count: int = Field(default=5, ge=1, le=10, strict=True)
     start_at: AwareDatetime | None = None
@@ -279,6 +333,27 @@ class CronPreviewResponse(BaseModel):
     timezone: str
     start_at: datetime
     occurrences: list[CronPreviewOccurrence]
+
+
+def _preview_time(body: TimePreviewRequest) -> CronPreviewOccurrence:
+    try:
+        zone = ZoneInfo(validate_timezone(body.timezone))
+    except ValueError as exc:
+        raise scheduler_error(422, "invalid_timezone", str(exc)) from exc
+    try:
+        instant = resolve_local_datetime(datetime.fromisoformat(body.time), body.timezone)
+        return CronPreviewOccurrence(run_at=instant, local_time=instant.astimezone(zone))
+    except (ValueError, OverflowError) as exc:
+        raise scheduler_error(422, "invalid_schedule", f"Cannot preview time: {exc}") from exc
+
+
+@router.post("/scheduled-tasks/preview-time", response_model=CronPreviewOccurrence)
+@require_permission("threads", "read")
+async def preview_schedule_time(request: Request, body: TimePreviewRequest):
+    """Resolve a one-time run or cutoff with the same gap and fold policy as admission."""
+    if await get_optional_user_from_request(request) is None:
+        raise _authentication_required()
+    return await asyncio.to_thread(_preview_time, body)
 
 
 def _preview_cron(body: CronPreviewRequest, reference: datetime) -> CronPreviewResponse:
@@ -350,6 +425,7 @@ async def create_scheduled_task(request: Request, body: ScheduledTaskCreateReque
         assistant_resolver=resolve_scheduled_task_assistant_id,
         now=datetime.now(UTC),
     )
+    _check_expected_time(body.expected_next_run_at, definition["next_run_at"])
     definition["notification_group_connection_id"] = await _validate_notification_group(request, body.notification_group_connection_id, user_id=str(user.id))
     # After validation, so a bad request still reports what to fix: a task
     # created while this process's poller is off would silently never run.
@@ -400,12 +476,13 @@ async def update_scheduled_task(task_id: str, request: Request, body: ScheduledT
     user = await get_optional_user_from_request(request)
     if user is None:
         raise _authentication_required()
-    existing = await repo.get(task_id, user_id=str(user.id))
+    existing = await repo.get(task_id, user_id=str(user.id), for_schedule_change=True)
     if existing is None:
         raise _task_not_found()
     await _ensure_task_mutable(existing, repo)
     used = (await repo.automatic_runs_used_for([task_id])).get(task_id, 0)
-    fields = body.model_dump(exclude_unset=True)
+    _check_expected_time(body.expected_updated_at, existing.get("updated_at"))
+    fields = body.model_dump(exclude_unset=True, exclude={"expected_updated_at", "expected_next_run_at"})
     # Group destination edits are independent of schedule/goal lifecycle rules.
     fields.pop("notification_group_connection_id", None)
     # Only a reused conversation needs the thread store (access check).
@@ -420,6 +497,7 @@ async def update_scheduled_task(task_id: str, request: Request, body: ScheduledT
         used=used,
         now=datetime.now(UTC),
     )
+    _check_expected_time(body.expected_next_run_at, updates.get("next_run_at", existing.get("next_run_at")))
     if "notification_group_connection_id" in body.model_fields_set:
         updates["notification_group_connection_id"] = await _validate_notification_group(request, body.notification_group_connection_id, user_id=str(user.id))
     try:
@@ -429,6 +507,10 @@ async def update_scheduled_task(task_id: str, request: Request, body: ScheduledT
             updates=updates,
             require_mutable=True,
             expected_schedule=expected_schedule_for_update(existing, updates),
+            expected_updated_at=body.expected_updated_at,
+            # A recalculated preview describes the new schedule. Its old
+            # inputs are already protected by expected_schedule.
+            expected_next_run_at=body.expected_next_run_at if "next_run_at" not in updates else None,
         )
     except (ActiveScheduledTaskMutationConflict, ValueError) as exc:
         raise repository_error(exc) from exc
@@ -487,14 +569,16 @@ async def resume_scheduled_task(task_id: str, request: Request, body: ScheduledT
     user = await get_optional_user_from_request(request)
     if user is None:
         raise _authentication_required()
-    existing = await repo.get(task_id, user_id=str(user.id))
+    existing = await repo.get(task_id, user_id=str(user.id), for_schedule_change=True)
     if existing is None:
         raise _task_not_found()
     await _ensure_task_mutable(existing, repo)
+    if body is not None:
+        _check_expected_time(body.expected_updated_at, existing.get("updated_at"))
     if existing.get("status") == "enabled":
         return await _task_response(repo, existing)
     used = (await repo.automatic_runs_used_for([task_id])).get(task_id, 0)
-    renewal = body.model_dump(exclude_unset=True) if body is not None else {}
+    renewal = body.model_dump(exclude_unset=True, exclude={"expected_updated_at"}) if body is not None else {}
     updates = await asyncio.to_thread(prepare_resume_updates, existing, renewal, used=used, now=datetime.now(UTC))
     try:
         updated = await repo.update(
@@ -503,6 +587,7 @@ async def resume_scheduled_task(task_id: str, request: Request, body: ScheduledT
             updates=updates,
             require_mutable=True,
             expected_schedule=existing,
+            expected_updated_at=body.expected_updated_at if body is not None else None,
         )
     except (ActiveScheduledTaskMutationConflict, ValueError) as exc:
         raise repository_error(exc) from exc

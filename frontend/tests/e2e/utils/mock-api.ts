@@ -1216,6 +1216,17 @@ export function mockLangGraphAPI(
     return route.fallback();
   });
 
+  const occurrence = {
+    run_at: "2027-07-02T09:00:00Z",
+    local_time: "2027-07-02T09:00:00Z",
+  };
+  void page.route("**/api/scheduled-tasks/preview-time", (route) =>
+    route.fulfill({ json: occurrence }),
+  );
+  void page.route("**/api/scheduled-tasks/preview-cron", (route) =>
+    route.fulfill({ json: { occurrences: [occurrence] } }),
+  );
+
   void page.route("**/api/threads/*/scheduled-tasks", (route) => {
     if (route.request().method() === "GET") {
       const url = new URL(route.request().url());

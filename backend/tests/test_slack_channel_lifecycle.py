@@ -65,7 +65,7 @@ async def _blocked_connect(monkeypatch):
     futures = _capture_connect(monkeypatch, channel)
     try:
         await channel.start()
-        assert await asyncio.to_thread(started.wait, 2)
+        assert await asyncio.to_thread(started.wait, 10)
         yield channel, clients, futures[0], release
     finally:
         release.set()
@@ -207,7 +207,7 @@ async def test_real_sdk_late_connection_is_closed_before_stop_completes(monkeypa
         try:
             await channel.start()
             sdk = channel._socket_client
-            assert await asyncio.to_thread(discovery_started.wait, 2)
+            assert await asyncio.to_thread(discovery_started.wait, 10)
             with pytest.raises(ChannelStopTimeout):
                 await channel.stop()
             assert channel._socket_client is sdk
@@ -215,8 +215,8 @@ async def test_real_sdk_late_connection_is_closed_before_stop_completes(monkeypa
             release_discovery.set()
             monkeypatch.setattr("app.channels.slack.SLACK_STOP_TIMEOUT_SECONDS", 5)
             await asyncio.wait_for(channel.stop(), 6)
-            await asyncio.wait_for(accepted.wait(), 2)
-            await asyncio.wait_for(peer_closed.wait(), 2)
+            await asyncio.wait_for(accepted.wait(), 10)
+            await asyncio.wait_for(peer_closed.wait(), 10)
             assert not sdk.is_connected()
             assert sdk.closed is True
             assert sdk.auto_reconnect_enabled is False

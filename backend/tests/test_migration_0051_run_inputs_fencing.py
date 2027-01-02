@@ -15,7 +15,8 @@ from deerflow.persistence import bootstrap
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"])
-@pytest.mark.parametrize("previous", ["0049_run_inputs", "0049_run_producer_fencing", "0050_history_seed_authority"])
+# Upgrading from 0049_run_producer_fencing also passes through 0050_history_seed_authority.
+@pytest.mark.parametrize("previous", ["0049_run_inputs", "0049_run_producer_fencing"])
 async def test_both_migration_branches_upgrade_to_one_head(tmp_path, backend, previous):
     schema = None
     if backend == "postgres":

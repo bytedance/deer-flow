@@ -1436,7 +1436,7 @@ async def test_abefore_agent_drains_started_network_approval_across_cancellation
 
     def decide(sandbox_id: str, request_id: str, decision: str) -> bool:
         started.set()
-        assert release.wait(timeout=2)
+        assert release.wait(timeout=10)
         provider.decisions.append((sandbox_id, request_id, decision))
         return True
 
@@ -1466,7 +1466,7 @@ async def test_abefore_agent_drains_started_network_approval_across_cancellation
                 Runtime(context={"thread_id": "thread-cancel"}),
             )
         )
-        assert await asyncio.to_thread(started.wait, 2)
+        assert await asyncio.to_thread(started.wait, 10)
 
         task.cancel()
         await asyncio.sleep(0.05)

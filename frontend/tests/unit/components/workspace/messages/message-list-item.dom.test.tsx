@@ -364,6 +364,69 @@ describe("MessageListItem edit lock while a goal is set", () => {
 });
 
 describe("MessageListItem worker references during edit replay", () => {
+  it.each(["execution", "original"])(
+    "keeps the second same-title worker when editing a model control with %s offsets",
+    async (coordinates) => {
+      const prefix = "这次用 ds： ";
+      const body = "取消 @日报 并保留 @日报";
+      const original = prefix + body;
+      const text = coordinates === "execution" ? body : original;
+      const workers = [text.indexOf("@"), text.lastIndexOf("@")].map(
+        (start, index) => ({
+          task_id: `task-${index + 1}`,
+          title: "日报",
+          mention_spans: [{ start, end: start + 3 }],
+        }),
+      );
+      const onEditAndRegenerate = rs.fn(async () => true);
+      render(
+        withI18n(
+          <MessageListItem
+            message={{
+              type: "human",
+              content: [{ type: "text", text: body }],
+              additional_kwargs: {
+                model_control: {
+                  version: 1,
+                  original_text: original,
+                  execution_text: body,
+                  ...(coordinates === "execution"
+                    ? { worker_span_offset: prefix.length }
+                    : {}),
+                },
+                worker_references: workers,
+              },
+            }}
+            threadId="parent"
+            canEdit
+            onEditAndRegenerate={onEditAndRegenerate}
+          />,
+        ),
+      );
+      expect(screen.getByText(original)).toBeDefined();
+      expect(screen.getAllByTestId("worker-reference-chip")).toHaveLength(2);
+      fireEvent.click(
+        screen.getByRole("button", { name: enUS.common.editAndRerun }),
+      );
+      const edited = prefix + "保留 @日报";
+      fireEvent.change(screen.getByDisplayValue(original), {
+        target: { value: edited },
+      });
+      await act(async () =>
+        fireEvent.click(
+          screen.getByRole("button", { name: enUS.common.updateAndRerun }),
+        ),
+      );
+      expect(onEditAndRegenerate).toHaveBeenCalledExactlyOnceWith(edited, [
+        {
+          task_id: "task-2",
+          title: "日报",
+          mention_spans: [{ start: edited.indexOf("@"), end: edited.length }],
+        },
+      ]);
+    },
+  );
+
   it.each([" then ask @bootstrap", ""])(
     "submits the legacy worker without claiming the skill in 'Use @bootstrap%s'",
     async (suffix) => {

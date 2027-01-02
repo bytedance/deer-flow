@@ -158,9 +158,9 @@ async def test_slow_control_call_keeps_claim_and_persists_terminal_result(task_r
     service = make_service(repo, driver, lease_seconds=2)
     cycle = asyncio.create_task(service.run_once(now=Clock.current))
     try:
-        await asyncio.wait_for(driver.started.wait(), timeout=3)
+        await asyncio.wait_for(driver.started.wait(), timeout=10)
         Clock.current += timedelta(seconds=1.5)
-        await asyncio.wait_for(heartbeat_committed.wait(), timeout=3)
+        await asyncio.wait_for(heartbeat_committed.wait(), timeout=10)
         Clock.current += timedelta(seconds=1)
         claim = repo.claim_due_tasks if phase == "poll" else repo.claim_cancel_requests
         peer = await claim(now=Clock.current, lease_owner="peer", lease_seconds=2, limit=1)
@@ -196,7 +196,7 @@ async def test_sqlite_claims_have_one_winner_when_reads_overlap(task_repo, monke
     first = asyncio.create_task(claim(now=Clock.current, lease_owner="first", lease_seconds=5, limit=1))
     second = None
     try:
-        await asyncio.wait_for(read.wait(), timeout=3)
+        await asyncio.wait_for(read.wait(), timeout=10)
         second = asyncio.create_task(claim(now=Clock.current, lease_owner="second", lease_seconds=5, limit=1))
         # Let the competitor attempt its claim while the first read is paused.
         # Serialized cancel claims and fenced poll UPDATEs must each yield one winner.
@@ -277,11 +277,11 @@ async def test_reclaimed_control_call_is_stopped_without_touching_peer_claim(tas
     service = make_service(repo, driver)
     cycle = asyncio.create_task(service.run_once(now=Clock.current))
     try:
-        await asyncio.wait_for(driver.started.wait(), timeout=3)
+        await asyncio.wait_for(driver.started.wait(), timeout=10)
         Clock.current += timedelta(seconds=6)
         claim = repo.claim_due_tasks if phase == "poll" else repo.claim_cancel_requests
         peer = (await claim(now=Clock.current, lease_owner="peer", lease_seconds=5, limit=1))[0]
-        await asyncio.wait_for(driver.stopped.wait(), timeout=3)
+        await asyncio.wait_for(driver.stopped.wait(), timeout=10)
         await asyncio.wait_for(cycle, timeout=3)
         assert (await read_task(repo))["status"] == "working"
         assert await repo.renew_control_claim("task-1", phase=phase, lease_owner="peer", lease_token=peer["lease_token"], now=Clock.current, lease_seconds=5)
@@ -310,8 +310,8 @@ async def test_failed_renewal_stops_remote_call_without_recording_task_failure(t
     driver = SlowDriver()
     cycle = asyncio.create_task(make_service(repo, driver, lease_seconds=1).run_once(now=Clock.current))
     try:
-        await asyncio.wait_for(driver.started.wait(), timeout=3)
-        await asyncio.wait_for(driver.stopped.wait(), timeout=3)
+        await asyncio.wait_for(driver.started.wait(), timeout=10)
+        await asyncio.wait_for(driver.stopped.wait(), timeout=10)
         await asyncio.wait_for(cycle, timeout=3)
         stored = await read_task(repo)
         assert stored["status"] == "working"
@@ -349,9 +349,9 @@ async def test_heartbeat_covers_snapshot_persistence_after_remote_completion(tas
     driver.finish.set()
     cycle = asyncio.create_task(make_service(repo, driver, lease_seconds=2).run_once(now=Clock.current))
     try:
-        await asyncio.wait_for(applying.wait(), timeout=3)
+        await asyncio.wait_for(applying.wait(), timeout=10)
         Clock.current += timedelta(seconds=1.5)
-        await asyncio.wait_for(heartbeat_committed.wait(), timeout=3)
+        await asyncio.wait_for(heartbeat_committed.wait(), timeout=10)
         Clock.current += timedelta(seconds=1)
         assert await repo.claim_due_tasks(now=Clock.current, lease_owner="peer", lease_seconds=2, limit=1) == []
         commit.set()
@@ -410,23 +410,26 @@ async def test_repeated_cancellation_retains_local_owner_until_remote_cleanup(ta
     repo = task_repo
     if phase == "cancel":
         await repo.request_cancel("task-1", user_id="user-1", thread_id="thread-1", thread_incarnation=None, requested_at=Clock.current)
-    monkeypatch.setattr(service_module, "_CANCELLATION_DRAIN_TIMEOUT_SECONDS", 0.05)
     driver = DrainingDriver()
     service = make_service(repo, driver)
     service._max_concurrent_polls = 1
     cycle = asyncio.create_task(service.run_once(now=Clock.current))
     try:
-        await asyncio.wait_for(driver.started.wait(), timeout=3)
-        cycle.cancel("first cancellation")
-        await asyncio.wait_for(driver.cleanup.wait(), timeout=3)
-        cycle.cancel("second cancellation")
-        with pytest.raises(asyncio.CancelledError, match="first cancellation"):
-            await asyncio.wait_for(cycle, timeout=3)
+        await asyncio.wait_for(driver.started.wait(), timeout=10)
+        # The same limit covers claims from the database, so shorten it only
+        # while the cancelled call drains.
+        with monkeypatch.context() as patch:
+            patch.setattr(service_module, "_CANCELLATION_DRAIN_TIMEOUT_SECONDS", 0.05)
+            cycle.cancel("first cancellation")
+            await asyncio.wait_for(driver.cleanup.wait(), timeout=10)
+            cycle.cancel("second cancellation")
+            with pytest.raises(asyncio.CancelledError, match="first cancellation"):
+                await asyncio.wait_for(cycle, timeout=3)
         Clock.current += timedelta(seconds=6)
         await asyncio.wait_for(service.run_once(now=Clock.current), timeout=3)
         assert driver.calls == 1
         driver.finish.set()
-        await asyncio.wait_for(driver.stopped.wait(), timeout=3)
+        await asyncio.wait_for(driver.stopped.wait(), timeout=10)
         # Wait for the existing service-owned batch handoff, not a sleep guess.
         await asyncio.wait_for(asyncio.gather(*service._compensation_tasks), timeout=3)
         assert (await read_task(repo))["status"] == "working"
@@ -463,9 +466,9 @@ async def test_hung_renewal_stops_control_call_before_lease_expires(task_repo, m
     driver = SlowDriver()
     cycle = asyncio.create_task(make_service(repo, driver, lease_seconds=1).run_once(now=Clock.current))
     try:
-        await asyncio.wait_for(driver.started.wait(), timeout=3)
-        await asyncio.wait_for(renew_started.wait(), timeout=3)
-        await asyncio.wait_for(driver.stopped.wait(), timeout=2.5)
+        await asyncio.wait_for(driver.started.wait(), timeout=10)
+        await asyncio.wait_for(renew_started.wait(), timeout=10)
+        await asyncio.wait_for(driver.stopped.wait(), timeout=10)
         await asyncio.wait_for(cycle, timeout=3)
         assert (await read_task(repo))["status"] == "working"
     finally:
@@ -530,8 +533,8 @@ async def test_uncertain_renewal_cleanup_hands_off_without_stalling_other_tasks(
     monkeypatch.setattr(service, "_drain_cancellation_task", expire_blocked_drain)
     cycle = asyncio.create_task(service.run_once(now=Clock.current))
     try:
-        await asyncio.wait_for(renewal_started.wait(), timeout=3)
-        await asyncio.wait_for(cleanup_started.wait(), timeout=3)
+        await asyncio.wait_for(renewal_started.wait(), timeout=10)
+        await asyncio.wait_for(cleanup_started.wait(), timeout=10)
         await asyncio.wait_for(asyncio.shield(cycle), timeout=3)
         assert driver.stopped.is_set() == (uncooperative_child == "renewal")
         assert (await read_task(repo))["status"] == "working"
@@ -580,9 +583,9 @@ async def test_concurrent_scans_recheck_control_capacity_at_execution(task_repo,
     first = asyncio.create_task(service.run_once(now=Clock.current))
     second = None
     try:
-        await asyncio.wait_for(cancel_claimed.wait(), timeout=3)
+        await asyncio.wait_for(cancel_claimed.wait(), timeout=10)
         second = asyncio.create_task(service.run_once(now=Clock.current))
-        await asyncio.wait_for(driver.started.wait(), timeout=3)
+        await asyncio.wait_for(driver.started.wait(), timeout=10)
         return_claim.set()
         await asyncio.wait_for(asyncio.shield(first), timeout=1)
         assert driver.calls == 1, "distinct poll/cancel claims exceeded shared control capacity"

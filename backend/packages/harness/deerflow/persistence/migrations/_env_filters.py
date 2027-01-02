@@ -1,8 +1,9 @@
 """Object filters used by ``env.py`` to scope alembic to DeerFlow tables.
 
-LangGraph checkpointer tables live in the same database but are owned by
-LangGraph. Without this filter, ``alembic revision --autogenerate`` would
-reflect them and emit spurious ``drop_table`` ops every revision.
+The tables of the LangGraph checkpointer and Store live in the same database
+but are owned by LangGraph. Without this filter, ``alembic revision
+--autogenerate`` would reflect them and emit spurious ``drop_table`` ops every
+revision.
 
 Extensions that persist data follow the same shape: they own their own
 ``MetaData`` and their own migration chain, so their tables share the
@@ -26,13 +27,25 @@ unit-tested without dragging in alembic's import-time machinery.
 
 from __future__ import annotations
 
-# Tables owned by LangGraph -- alembic must never propose DDL for them.
+# Tables owned by LangGraph -- alembic must never propose DDL for them. The
+# checkpointer names its tables differently per backend. The Store uses the same
+# names on both. A host table must never take one of these names: the filter
+# would hide it from autogenerate.
 LANGGRAPH_OWNED_TABLES: frozenset[str] = frozenset(
     {
+        # Checkpointer, Postgres and SQLite.
         "checkpoints",
+        # Checkpointer, Postgres only.
         "checkpoint_blobs",
         "checkpoint_writes",
         "checkpoint_migrations",
+        # Checkpointer, SQLite only.
+        "writes",
+        # Store, Postgres and SQLite. The vector tables exist only with an index.
+        "store",
+        "store_migrations",
+        "store_vectors",
+        "vector_migrations",
     }
 )
 

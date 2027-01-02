@@ -213,6 +213,28 @@ def _parse_json_object(value: object) -> dict | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _is_valid_structured_tool_call(tool_call: object) -> bool:
+    return isinstance(tool_call, dict) and "id" in tool_call and "name" in tool_call and "args" in tool_call
+
+
+def _is_valid_invalid_tool_call(tool_call: object) -> bool:
+    return isinstance(tool_call, dict) and "id" in tool_call and "name" in tool_call and "args" in tool_call
+
+
+def _is_valid_raw_tool_call(raw_tool_call: object) -> bool:
+    return isinstance(raw_tool_call, dict) and raw_tool_call.get("type", "function") == "function" and isinstance(raw_tool_call.get("function"), dict)
+
+
+def _is_json_serializable_dict(value: object) -> bool:
+    if not isinstance(value, dict):
+        return False
+    try:
+        json.dumps(value, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return True
+
+
 def _normalize_tool_arguments(arguments: object) -> str:
     """Return a JSON-object string safe for OpenAI-compatible replay."""
     if isinstance(arguments, dict):
@@ -258,11 +280,9 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
         """
         normalized: list[dict] = []
 
-        tool_calls = getattr(msg, "tool_calls", None) or []
+        raw_structured = getattr(msg, "tool_calls", None)
+        tool_calls = [tc for tc in raw_structured if _is_valid_structured_tool_call(tc)] if isinstance(raw_structured, list) else []
         for tool_call in tool_calls:
-            if not isinstance(tool_call, dict):
-                logger.debug("Skipping malformed non-dict tool_call in AIMessage: %r", tool_call)
-                continue
             original_name = tool_call.get("name")
             normalized_call = dict(tool_call)
             normalized_call["name"] = _normalize_tool_name(original_name)
@@ -270,25 +290,29 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
                 normalized_call["invalid_tool_name"] = True
             normalized.append(normalized_call)
 
-        raw_tool_calls = (getattr(msg, "additional_kwargs", None) or {}).get("tool_calls") or []
+        raw_invalid = getattr(msg, "invalid_tool_calls", None)
+        invalid_tool_calls = [tc for tc in raw_invalid if _is_valid_invalid_tool_call(tc)] if isinstance(raw_invalid, list) else []
+
+        additional_kwargs = getattr(msg, "additional_kwargs", None)
+        raw_tool_calls = additional_kwargs.get("tool_calls") if isinstance(additional_kwargs, dict) else None
         # The raw payload is a fallback serialization of the same calls: the
         # OpenAI serializer reaches for it only once BOTH structured views are
         # empty (mirrors the gating in _normalize_tool_call_ids).  Collecting
         # it while invalid_tool_calls is non-empty would count the same call
         # twice and emit two ToolMessages for one id — the exact duplicate-id
         # shape strict providers reject.
-        if not tool_calls and not getattr(msg, "invalid_tool_calls", None):
+        if not tool_calls and not invalid_tool_calls and isinstance(raw_tool_calls, list):
             for raw_tc in raw_tool_calls:
-                if not isinstance(raw_tc, dict):
+                if not _is_valid_raw_tool_call(raw_tc):
                     continue
 
-                function = raw_tc.get("function")
+                function = raw_tc["function"]
                 name = raw_tc.get("name")
-                if not name and isinstance(function, dict):
+                if not _valid_tool_name(name):
                     name = function.get("name")
 
                 args = raw_tc.get("args", {})
-                if not args and isinstance(function, dict):
+                if not args:
                     parsed_args = _parse_json_object(function.get("arguments"))
                     args = parsed_args if parsed_args is not None else {}
 
@@ -301,9 +325,7 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
                     normalized_call["invalid_tool_name"] = True
                 normalized.append(normalized_call)
 
-        for invalid_tc in getattr(msg, "invalid_tool_calls", None) or []:
-            if not isinstance(invalid_tc, dict):
-                continue
+        for invalid_tc in invalid_tool_calls:
             original_name = invalid_tc.get("name")
             normalized_call = {
                 "id": invalid_tc.get("id"),
@@ -346,6 +368,60 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
         return "[Tool call was interrupted and did not return a result.]"
 
     @staticmethod
+    def _strip_malformed_tool_calls(messages: list) -> list:
+        """Remove malformed tool-call entries and containers before pairing.
+
+        Filtering corrupted entries before ID recovery and pairing guarantees
+        they never receive synthetic ToolMessages and any persisted ToolMessage
+        pointing at their IDs is dropped as an orphan.
+        """
+        rewritten: dict[int, object] = {}
+        for index, msg in enumerate(messages):
+            if getattr(msg, "type", None) != "ai":
+                continue
+
+            update: dict[str, Any] = {}
+
+            tool_calls = getattr(msg, "tool_calls", None)
+            if tool_calls is not None and not isinstance(tool_calls, list):
+                update["tool_calls"] = []
+            elif isinstance(tool_calls, list):
+                kept_tool_calls = [tc for tc in tool_calls if _is_valid_structured_tool_call(tc)]
+                if len(kept_tool_calls) != len(tool_calls):
+                    update["tool_calls"] = kept_tool_calls
+
+            invalid_tool_calls = getattr(msg, "invalid_tool_calls", None)
+            if invalid_tool_calls is not None and not isinstance(invalid_tool_calls, list):
+                update["invalid_tool_calls"] = []
+            elif isinstance(invalid_tool_calls, list):
+                kept_invalid = [tc for tc in invalid_tool_calls if _is_valid_invalid_tool_call(tc)]
+                if len(kept_invalid) != len(invalid_tool_calls):
+                    update["invalid_tool_calls"] = kept_invalid
+
+            additional_kwargs = getattr(msg, "additional_kwargs", None)
+            if isinstance(additional_kwargs, dict) and "tool_calls" in additional_kwargs:
+                raw_tool_calls = additional_kwargs["tool_calls"]
+                if not isinstance(raw_tool_calls, list):
+                    cleaned_kwargs = dict(additional_kwargs)
+                    cleaned_kwargs.pop("tool_calls", None)
+                    update["additional_kwargs"] = cleaned_kwargs
+                else:
+                    kept_raw = [tc for tc in raw_tool_calls if _is_valid_raw_tool_call(tc)]
+                    if not kept_raw:
+                        cleaned_kwargs = dict(additional_kwargs)
+                        cleaned_kwargs.pop("tool_calls", None)
+                        update["additional_kwargs"] = cleaned_kwargs
+                    elif len(kept_raw) != len(raw_tool_calls):
+                        update["additional_kwargs"] = {**additional_kwargs, "tool_calls": kept_raw}
+
+            if update:
+                rewritten[index] = msg.model_copy(update=update)
+
+        if not rewritten:
+            return messages
+        return [rewritten.get(index, msg) for index, msg in enumerate(messages)]
+
+    @staticmethod
     def _sanitize_ai_message_tool_calls(msg):
         """Return an AIMessage with model-bound tool calls safe to serialize."""
         if getattr(msg, "type", None) != "ai":
@@ -355,18 +431,23 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
         update: dict = {}
 
         tool_calls = getattr(msg, "tool_calls", None)
-        if tool_calls:
+        if tool_calls is not None and not isinstance(tool_calls, list):
+            update["tool_calls"] = []
+            changed = True
+        elif isinstance(tool_calls, list) and tool_calls:
             structured_changed = False
             sanitized_tool_calls = []
             for tool_call in tool_calls:
-                if not isinstance(tool_call, dict):
-                    sanitized_tool_calls.append(tool_call)
+                if not _is_valid_structured_tool_call(tool_call):
+                    structured_changed = True
                     continue
-                name = tool_call.get("name")
                 sanitized = dict(tool_call)
-                normalized_name = _normalize_tool_name(name)
+                normalized_name = _normalize_tool_name(sanitized.get("name"))
                 if sanitized.get("name") != normalized_name:
                     sanitized["name"] = normalized_name
+                    structured_changed = True
+                if not _is_json_serializable_dict(sanitized.get("args")):
+                    sanitized["args"] = {}
                     structured_changed = True
                 sanitized_tool_calls.append(sanitized)
             if structured_changed:
@@ -374,12 +455,15 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
                 changed = True
 
         invalid_tool_calls = getattr(msg, "invalid_tool_calls", None)
-        if invalid_tool_calls:
+        if invalid_tool_calls is not None and not isinstance(invalid_tool_calls, list):
+            update["invalid_tool_calls"] = []
+            changed = True
+        elif isinstance(invalid_tool_calls, list) and invalid_tool_calls:
             invalid_changed = False
             sanitized_invalid_tool_calls = []
             for invalid_tool_call in invalid_tool_calls:
-                if not isinstance(invalid_tool_call, dict):
-                    sanitized_invalid_tool_calls.append(invalid_tool_call)
+                if not _is_valid_invalid_tool_call(invalid_tool_call):
+                    invalid_changed = True
                     continue
                 sanitized = dict(invalid_tool_call)
                 normalized_name = _normalize_tool_name(sanitized.get("name"))
@@ -396,18 +480,25 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
                 changed = True
 
         additional_kwargs = dict(getattr(msg, "additional_kwargs", {}) or {})
-        raw_tool_calls = additional_kwargs.get("tool_calls")
-        if isinstance(raw_tool_calls, list):
-            raw_changed = False
-            sanitized_raw_tool_calls = []
-            for raw_tool_call in raw_tool_calls:
-                if not isinstance(raw_tool_call, dict):
-                    sanitized_raw_tool_calls.append(raw_tool_call)
-                    continue
+        if "tool_calls" in additional_kwargs:
+            raw_tool_calls = additional_kwargs["tool_calls"]
+            if not isinstance(raw_tool_calls, list):
+                additional_kwargs.pop("tool_calls", None)
+                update["additional_kwargs"] = additional_kwargs
+                changed = True
+            else:
+                raw_changed = False
+                sanitized_raw_tool_calls = []
+                for raw_tool_call in raw_tool_calls:
+                    if not _is_valid_raw_tool_call(raw_tool_call):
+                        raw_changed = True
+                        continue
 
-                sanitized_raw = dict(raw_tool_call)
-                function = sanitized_raw.get("function")
-                if isinstance(function, dict):
+                    sanitized_raw = dict(raw_tool_call)
+                    if "type" not in sanitized_raw:
+                        sanitized_raw["type"] = "function"
+                        raw_changed = True
+                    function = sanitized_raw["function"]
                     sanitized_function = dict(function)
                     normalized_name = _normalize_tool_name(sanitized_function.get("name"))
                     normalized_arguments = _normalize_tool_arguments(sanitized_function.get("arguments"))
@@ -419,17 +510,16 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
                         raw_changed = True
                     if sanitized_function != function:
                         sanitized_raw["function"] = sanitized_function
-                else:
-                    normalized_name = _normalize_tool_name(sanitized_raw.get("name"))
-                    if sanitized_raw.get("name") != normalized_name:
-                        sanitized_raw["name"] = normalized_name
-                        raw_changed = True
-                sanitized_raw_tool_calls.append(sanitized_raw)
+                    sanitized_raw_tool_calls.append(sanitized_raw)
 
-            if raw_changed:
-                additional_kwargs["tool_calls"] = sanitized_raw_tool_calls
-                update["additional_kwargs"] = additional_kwargs
-                changed = True
+                if not sanitized_raw_tool_calls:
+                    additional_kwargs.pop("tool_calls", None)
+                    update["additional_kwargs"] = additional_kwargs
+                    changed = True
+                elif raw_changed:
+                    additional_kwargs["tool_calls"] = sanitized_raw_tool_calls
+                    update["additional_kwargs"] = additional_kwargs
+                    changed = True
 
         if not changed:
             return msg
@@ -458,11 +548,13 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
             if getattr(msg, "type", None) == "ai":
                 update: dict = {}
                 assigned: list[dict] = []
-                structured = getattr(msg, "tool_calls", None) or []
+                raw_structured = getattr(msg, "tool_calls", None)
+                structured = raw_structured if isinstance(raw_structured, list) else []
                 additional_kwargs = getattr(msg, "additional_kwargs", None) or {}
-                raw_tool_calls = additional_kwargs.get("tool_calls")
+                raw_tool_calls = additional_kwargs.get("tool_calls") if isinstance(additional_kwargs, dict) else None
 
-                invalid = getattr(msg, "invalid_tool_calls", None) or []
+                raw_invalid = getattr(msg, "invalid_tool_calls", None)
+                invalid = raw_invalid if isinstance(raw_invalid, list) else []
                 sources: list[tuple[str, list, str]] = [
                     ("call", structured, "tool_calls"),
                     ("invalid", invalid, "invalid_tool_calls"),
@@ -615,7 +707,8 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
         This normalizes model-bound causal order before provider serialization while
         preserving already-valid transcripts unchanged.
         """
-        normalized = self._normalize_tool_call_ids(messages)
+        cleaned = self._strip_malformed_tool_calls(messages)
+        normalized = self._normalize_tool_call_ids(cleaned)
         results_by_call, paired_results = self._pair_tool_results(normalized)
 
         patched: list = []

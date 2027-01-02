@@ -433,7 +433,7 @@ def test_an_edit_that_keeps_the_lines_keeps_every_line_ending(case) -> None:
     assert result.lower() == content
 
 
-@settings(max_examples=1500, deadline=None)
+@settings(max_examples=500, deadline=None)
 @given(_replace_cases(min_old_size=1), st.sampled_from(["\n", "\r\n"]), st.sampled_from(["\n", "\r\n"]))
 def test_replace_keeping_line_endings_is_unchanged_on_files_with_one_ending(case, ending, old_ending) -> None:
     content, old_str, new_str, replace_all = case

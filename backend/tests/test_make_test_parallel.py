@@ -100,6 +100,64 @@ def test_ci_can_still_run_one_shard(test_project: Path) -> None:
     assert {path.stem for path in test_project.glob("*.finished")} == {"8"}
 
 
+@pytest.mark.parametrize(("fail_file", "recovers"), [("", False), ("test_3", False), ("test_3", True)])
+def test_ci_runner_isolates_its_workers_and_reports_any_failure(real_pytest: Path, fail_file: str, recovers: bool, monkeypatch, capfd) -> None:
+    from scripts import ci_test_workers
+
+    shutil.copyfile(BACKEND_ROOT / "scripts/pytest_file_shards.py", real_pytest / "scripts/pytest_file_shards.py")
+    for index in range(4):
+        (real_pytest / f"tests/test_{index}.py").write_text(
+            """import os
+from pathlib import Path
+
+def test_one():
+    name = Path(__file__).stem
+    marker = Path(f"{name}.redis")
+    again = marker.exists()
+    if not again:
+        marker.write_text(os.environ["DEER_FLOW_TEST_REDIS_URL"])
+    assert name != os.environ["FAIL_FILE"] or (again and os.environ["RECOVERS"])
+""",
+            encoding="utf-8",
+        )
+    monkeypatch.chdir(real_pytest)
+    monkeypatch.setattr(ci_test_workers.os, "cpu_count", lambda: 2)
+    monkeypatch.delenv("TEST_POSTGRES_URI", raising=False)
+    monkeypatch.setenv("PATH", str(real_pytest / "bin") + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("TEST_WORKER_PYTHON", sys.executable)
+    monkeypatch.setenv("FAIL_FILE", fail_file)
+    monkeypatch.setenv("RECOVERS", "1" if recovers else "")
+    for name in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES"):
+        monkeypatch.delenv(name, raising=False)
+
+    results = [ci_test_workers.main(runner, 2) for runner in (1, 2)]
+
+    # Four files over two runners with two workers: each file runs once, and the
+    # workers that share a runner never share a Redis database.
+    seen = [path.read_text(encoding="utf-8") for path in real_pytest.glob("*.redis")]
+    assert sorted(seen) == ["redis://localhost:6379/14"] * 2 + ["redis://localhost:6379/15"] * 2
+    assert sum(results) == (bool(fail_file) and not recovers)
+    output = capfd.readouterr().out
+    assert ("FAILED tests/test_3.py::test_one" in output) == bool(fail_file)
+    assert ("::warning title=Flaky test::tests/test_3.py::test_one" in output) == recovers
+
+
+@pytest.mark.parametrize(
+    ("log", "expected"),
+    [
+        ("FAILED tests/test_a.py::test_x[a b] - boom - bang\n1 failed, 3 passed in 2.10s\nmake: *** [Makefile:62: test-shard] Error 1\n", ["tests/test_a.py::test_x[a b]"]),
+        ("ERROR tests/test_a.py - ImportError\n1 error in 0.10s\nmake: *** [Makefile:62: test-shard] Error 2\n", []),
+        ("FAILED tests/test_a.py::test_x\n2 failed in 2.10s\nmake: *** [Makefile:62: test-shard] Error 1\n", []),
+        ("FAILED tests/test_a.py::test_x\n", []),
+    ],
+    ids=["failed-test", "collection-error", "incomplete-summary", "killed"],
+)
+def test_ci_runner_retries_only_complete_lists_of_failed_tests(log: str, expected: list[str]) -> None:
+    from scripts import ci_test_workers
+
+    assert ci_test_workers.failed_tests(log) == expected
+
+
 def test_make_test_can_limit_concurrency(test_project: Path) -> None:
     result = run_make(test_project, "test", "TEST_JOBS=1", parallel=False)
 
@@ -221,16 +279,12 @@ def unit_job():
     return yaml.safe_load((WORKFLOWS / "backend-unit-tests.yml").read_text(encoding="utf-8"))["jobs"]["backend-unit-tests"]
 
 
-def test_step_ratio_recognizes_the_unit_workflow_matrix(test_project: Path, unit_job):
+def test_step_ratio_recognizes_the_unit_workflow_matrix(unit_job):
     from scripts.shard_durations import step_ratio
 
-    result = run_make(test_project, "test-shard-manifest", "MANIFEST=manifest.json")
-    assert result.returncode == 0, result.stderr
-    args = json.loads((test_project / "0.started").read_text(encoding="utf-8"))
-    splits = int(args[args.index("--shard-manifest") + 2])
     matrix = unit_job["strategy"]["matrix"]
-    assert matrix == {"shard": list(range(1, splits + 1))}
-    template = next(step["name"] for step in unit_job["steps"] if step.get("run", "").startswith("make test-shard "))
+    splits = len(matrix["shard"])
+    template = next(step["name"] for step in unit_job["steps"] if "ci_test_workers.py" in step.get("run", ""))
 
     jobs = []
     for shard in matrix["shard"]:
@@ -238,9 +292,9 @@ def test_step_ratio_recognizes_the_unit_workflow_matrix(test_project: Path, unit
         seconds = 12 if shard == 1 else 10
         step = {"name": name, "started_at": "2026-01-01T00:00:00Z", "completed_at": f"2026-01-01T00:00:{seconds}Z", "conclusion": "success"}
         jobs.append({"conclusion": "success", "steps": [{"name": "Install backend dependencies"}, step]})
-    assert step_ratio(jobs, splits) == 1.2
-    assert step_ratio(jobs[:-1], splits) is None
-    assert step_ratio(jobs + jobs, splits) is None
+    assert step_ratio(jobs) == 1.2
+    assert step_ratio(jobs[:-1]) is None
+    assert step_ratio(jobs + jobs) is None
 
 
 def test_refresh_only_on_drift_or_age():

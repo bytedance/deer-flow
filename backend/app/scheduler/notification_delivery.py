@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -70,6 +71,12 @@ _STALE_SENDING_TIMEOUT_SECONDS = 600
 _STOP_TIMEOUT_SECONDS = 5.0
 
 
+def _cancellation_count() -> int:
+    """Compare around each await because handled cancellations can leave a nonzero count."""
+    task = asyncio.current_task()
+    return task.cancelling() if task is not None else 0
+
+
 class NotificationDeliveryWorker:
     """Polls the notification outbox and pushes due deliveries over IM."""
 
@@ -113,12 +120,13 @@ class NotificationDeliveryWorker:
 
     async def start(self) -> None:
         async with self._lifecycle_lock:
-            if self._task is not None:
+            if self._task is not None and not self._task.done():
                 return
             self._stop.clear()
             self._task = asyncio.create_task(self._run_loop())
 
     async def stop(self) -> None:
+        cancellations_before = _cancellation_count()
         async with self._lifecycle_lock:
             task = self._task
             if task is None:
@@ -133,34 +141,61 @@ class NotificationDeliveryWorker:
                         self._stop_timeout_seconds,
                     )
                     task.cancel()
-                    try:
-                        await task
-                    except asyncio.CancelledError:
-                        pass
+                    await task
+            except asyncio.CancelledError:
+                if _cancellation_count() > cancellations_before:
+                    raise
             finally:
                 if self._task is task:
                     self._task = None
 
     async def run_once(self, *, now: datetime) -> None:
-        await self._recover_stale_sending(now)
+        # A handled TaskGroup failure can leave a cancellation request on its
+        # parent. Keep recovery's count out of the subsequent claim.
+        await asyncio.create_task(self._recover_stale_sending(now))
         excluded = self._current_exclusions()
         if excluded is None:
             rows = await self._delivery_repo.claim_due_deliveries(now=now, limit=self._batch_size)
         else:
             rows = await self._delivery_repo.claim_due_deliveries(now=now, limit=self._batch_size, exclude_providers=excluded)
-        for row in rows:
+        remaining = deque(rows)
+
+        async def deliver_next() -> None:
+            # Cancellation before this task starts must release its claim too.
+            await self._deliver_isolated(remaining.popleft())
+
+        while remaining:
+            row = remaining[0]
+            cancellations_before = _cancellation_count()
             try:
-                await self._deliver(row)
+                # Isolate retry cancellation counts while keeping the send
+                # attached to the worker for shutdown.
+                await asyncio.create_task(deliver_next())
+            except asyncio.CancelledError:
+                if _cancellation_count() <= cancellations_before:
+                    # A cancelled ACK leaves delivery uncertain. Let stale recovery
+                    # handle this claim while we continue with the other rows.
+                    logger.warning("Dependency cancelled during notification delivery %s; leaving claim for stale recovery", row.get("id"))
+                    continue
+                # The interrupted send may already have reached the provider. Only return untouched claims.
+                unstarted = [(item["id"], item["claim_token"]) for item in remaining if item.get("claim_token")]
+                if unstarted:
+                    try:
+                        async with asyncio.timeout(1):
+                            await self._delivery_repo.release_unstarted_deliveries(unstarted)
+                    except Exception:
+                        logger.warning("Could not release unstarted deliveries; stale reset will recover them", exc_info=True)
+                raise
+
+    async def _deliver_isolated(self, row: dict[str, Any]) -> None:
+        try:
+            await self._deliver(row)
+        except Exception:
+            logger.exception("Notification delivery %s crashed; isolating from the rest of the batch", row.get("id"))
+            try:
+                await self._delivery_repo.mark_failed(row["id"], claim_token=row.get("claim_token"), error="delivery crashed before completion")
             except Exception:
-                # One poisoned row must not abort the loop and strand the
-                # rest of the claimed batch in "sending". Best-effort
-                # mark_failed; if even that raises, the stale reset above
-                # reclaims the row on a later poll.
-                logger.exception("Notification delivery %s crashed; isolating from the rest of the batch", row.get("id"))
-                try:
-                    await self._delivery_repo.mark_failed(row["id"], claim_token=row.get("claim_token"), error="delivery crashed before completion")
-                except Exception:
-                    logger.warning("Could not mark crashed delivery %s as failed; stale reset will recover it", row.get("id"), exc_info=True)
+                logger.warning("Could not mark crashed delivery %s as failed; stale reset will recover it", row.get("id"), exc_info=True)
 
     def _current_exclusions(self) -> frozenset[str] | None:
         """Providers to leave to the instance holding their transport (read fresh every poll)."""
@@ -496,8 +531,13 @@ class NotificationDeliveryWorker:
 
     async def _run_loop(self) -> None:
         while not self._stop.is_set():
+            cancellations_before = _cancellation_count()
             try:
                 await self.run_once(now=datetime.now(UTC))
+            except asyncio.CancelledError:
+                if _cancellation_count() > cancellations_before:
+                    raise
+                logger.warning("Notification poll dependency was cancelled; retrying next interval")
             except Exception:
                 # A transient DB error must not kill the poller task for the
                 # rest of the process life (same policy as the scheduler).

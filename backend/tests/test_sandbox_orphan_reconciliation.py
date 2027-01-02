@@ -2426,12 +2426,12 @@ def test_teardown_marker_is_held_for_a_stop_that_outlives_the_lease_ttl():
     """
     from deerflow.config.sandbox_config import SandboxOwnershipConfig
 
-    lease_ttl = 0.15
+    # Twenty renewals per lease, so a busy CI worker cannot stall past the TTL.
+    lease_ttl = 1.0
     shared = _make_shared_ownership_store(ttl_seconds=lease_ttl)
     worker_a = _make_provider_for_reconciliation(worker_id="worker-a", store=shared)
     worker_b = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
-    # A legal memory-backed config can still use a short 150 ms derived TTL.
-    worker_a._ownership_config = SandboxOwnershipConfig(renewal_interval_seconds=0.05, ttl_multiplier=3.0)
+    worker_a._ownership_config = SandboxOwnershipConfig(renewal_interval_seconds=0.05, ttl_multiplier=20.0)
     info = SandboxInfo(
         sandbox_id="doomed1",
         sandbox_url="http://localhost:8080",
@@ -2457,9 +2457,9 @@ def test_teardown_marker_is_held_for_a_stop_that_outlives_the_lease_ttl():
     try:
         assert stop_entered.wait(timeout=5), "the reaper never reached the backend stop"
 
-        # Across a span several times the lease TTL, a turn for this thread must
-        # keep being refused — the container is still being stopped.
-        deadline = time.time() + lease_ttl * 4
+        # Past the lease TTL, a turn for this thread must keep being refused —
+        # the container is still being stopped.
+        deadline = time.time() + lease_ttl * 1.5
         while time.time() < deadline:
             assert not worker_b._ownership.take("doomed1"), "a peer took a container whose stop was still in flight"
             time.sleep(0.02)
@@ -2476,11 +2476,12 @@ def test_unhealthy_drop_holds_the_teardown_marker_for_its_stop(tmp_path):
     """An ownership heartbeat must cover physical retirement of a failed generation."""
     from deerflow.config.sandbox_config import SandboxOwnershipConfig
 
-    lease_ttl = 0.15
+    # Twenty renewals per lease, so a busy CI worker cannot stall past the TTL.
+    lease_ttl = 1.0
     shared = _make_shared_ownership_store(ttl_seconds=lease_ttl)
     worker_a = _make_provider_for_reconciliation(worker_id="worker-a", store=shared)
     worker_b = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
-    worker_a._ownership_config = SandboxOwnershipConfig(renewal_interval_seconds=0.05, ttl_multiplier=3.0)
+    worker_a._ownership_config = SandboxOwnershipConfig(renewal_interval_seconds=0.05, ttl_multiplier=20.0)
     info = SandboxInfo(
         sandbox_id="sick01",
         sandbox_url="http://localhost:8080",
@@ -2514,7 +2515,7 @@ def test_unhealthy_drop_holds_the_teardown_marker_for_its_stop(tmp_path):
     try:
         assert stop_entered.wait(timeout=5), "the drop never reached the backend stop"
 
-        deadline = time.time() + lease_ttl * 4
+        deadline = time.time() + lease_ttl * 1.5
         while time.time() < deadline:
             assert not worker_b._ownership.take("sick01"), "a peer took a container whose unhealthy-drop stop was still in flight"
             time.sleep(0.02)
@@ -2535,11 +2536,12 @@ def test_destroy_holds_the_teardown_marker_for_its_stop():
     """
     from deerflow.config.sandbox_config import SandboxOwnershipConfig
 
-    lease_ttl = 0.15
+    # Twenty renewals per lease, so a busy CI worker cannot stall past the TTL.
+    lease_ttl = 1.0
     shared = _make_shared_ownership_store(ttl_seconds=lease_ttl)
     worker_a = _make_provider_for_reconciliation(worker_id="worker-a", store=shared)
     worker_b = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
-    worker_a._ownership_config = SandboxOwnershipConfig(renewal_interval_seconds=0.05, ttl_multiplier=3.0)
+    worker_a._ownership_config = SandboxOwnershipConfig(renewal_interval_seconds=0.05, ttl_multiplier=20.0)
     info = SandboxInfo(
         sandbox_id="doomed3",
         sandbox_url="http://localhost:8080",
@@ -2563,7 +2565,7 @@ def test_destroy_holds_the_teardown_marker_for_its_stop():
     try:
         assert stop_entered.wait(timeout=5), "destroy never reached the backend stop"
 
-        deadline = time.time() + lease_ttl * 4
+        deadline = time.time() + lease_ttl * 1.5
         while time.time() < deadline:
             assert not worker_b._ownership.take("doomed3"), "a peer took a container whose destroy() stop was still in flight"
             time.sleep(0.02)

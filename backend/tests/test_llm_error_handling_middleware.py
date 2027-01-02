@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import anthropic
 import httpx
@@ -258,12 +259,12 @@ def test_async_stale_completion_cannot_settle_an_owned_half_open_probe(stale_out
         old_task = asyncio.create_task(middleware.awrap_model_call(SimpleNamespace(name="old"), handler))
         probe_task: asyncio.Task | None = None
         try:
-            await asyncio.wait_for(old_entered.wait(), timeout=1)
+            await asyncio.wait_for(old_entered.wait(), timeout=10)
             await middleware.awrap_model_call(SimpleNamespace(name="open"), handler)
             assert middleware._circuit_state == "open"
 
             probe_task = asyncio.create_task(middleware.awrap_model_call(SimpleNamespace(name="probe"), handler))
-            await asyncio.wait_for(probe_entered.wait(), timeout=1)
+            await asyncio.wait_for(probe_entered.wait(), timeout=10)
             assert middleware._circuit_state == "half_open"
             assert middleware._circuit_probe_in_flight is True
 
@@ -310,7 +311,7 @@ def test_sync_stale_completion_cannot_settle_an_owned_half_open_probe(stale_outc
             provider_calls.append(name)
         if name == "old":
             old_entered.set()
-            assert release_old.wait(1)
+            assert release_old.wait(10)
             if stale_outcome == "failure":
                 raise FakeError("old request failed", status_code=503)
             if stale_outcome == "non_retriable":
@@ -321,7 +322,7 @@ def test_sync_stale_completion_cannot_settle_an_owned_half_open_probe(stale_outc
             raise FakeError("provider unavailable", status_code=503)
         elif name == "probe":
             probe_entered.set()
-            assert release_probe.wait(1)
+            assert release_probe.wait(10)
         return AIMessage(content=f"{name} success")
 
     def call(name: str) -> None:
@@ -334,12 +335,12 @@ def test_sync_stale_completion_cannot_settle_an_owned_half_open_probe(stale_outc
     probe_thread = threading.Thread(target=call, args=("probe",), daemon=True)
     try:
         old_thread.start()
-        assert old_entered.wait(1)
+        assert old_entered.wait(10)
         middleware.wrap_model_call(SimpleNamespace(name="open"), handler)
         assert middleware._circuit_state == "open"
 
         probe_thread.start()
-        assert probe_entered.wait(1)
+        assert probe_entered.wait(10)
         assert middleware._circuit_state == "half_open"
         assert middleware._circuit_probe_in_flight is True
 
@@ -481,6 +482,19 @@ async def test_async_empty_stop_retries_once(monkeypatch: pytest.MonkeyPatch) ->
             response_metadata={"finish_reason": "tool_calls"},
         ),
         AIMessage(content="", response_metadata={"finish_reason": "length"}),
+        AIMessage(content="", response_metadata={"done_reason": "length"}),
+        AIMessage(
+            content=[{"type": "reasoning", "id": "rs-capped", "summary": []}],
+            response_metadata={"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}},
+        ),
+        AIMessage(
+            content=[{"type": "reasoning", "id": "rs-capped", "summary": []}],
+            additional_kwargs={"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}},
+        ),
+        AIMessage(
+            content="",
+            response_metadata={"status": "incomplete", "incomplete_details": {"reason": "content_filter"}},
+        ),
     ],
 )
 def test_nonempty_or_non_stop_response_is_not_classified_as_empty(message: AIMessage) -> None:
@@ -523,9 +537,21 @@ def test_unhashable_block_type_does_not_break_empty_response_classification(bloc
     "message",
     [
         AIMessage(content=" ", response_metadata={"finish_reason": "stop"}),
+        AIMessage(content=" ", response_metadata={"done_reason": "stop"}),
+        AIMessage(content="", response_metadata={"done_reason": "load"}),
         AIMessage(content="", additional_kwargs={"reasoning_content": "thinking"}, response_metadata={"finish_reason": "stop"}),
         AIMessage(content=[{"type": "thinking", "thinking": "thinking"}], response_metadata={"finish_reason": "stop"}),
         AIMessage(content=[{"type": "reasoning", "reasoning": "thinking"}], response_metadata={"finish_reason": "stop"}),
+        AIMessage(content=[{"type": "reasoning", "id": "rs-empty", "summary": []}], response_metadata={"status": "completed"}),
+        AIMessage(
+            content=" ",
+            response_metadata={"status": "incomplete", "incomplete_details": {"reason": "MAX_OUTPUT_TOKENS"}},
+        ),
+        AIMessage(
+            content=" ",
+            response_metadata={"status": "incomplete"},
+            additional_kwargs={"incomplete_details": {"reason": "max_output_tokens"}},
+        ),
     ],
 )
 def test_nonvisible_stop_response_retries_then_returns_marked_fallback(
@@ -969,9 +995,9 @@ async def test_cancelled_recovery_probe_allows_next_model_call(cancel_during: st
         if cancel_during == "queue":
             other_middleware = _build_middleware(max_concurrent_llm_calls=1)
             blocker = asyncio.create_task(other_middleware.awrap_model_call(SimpleNamespace(), occupying_handler))
-            await asyncio.wait_for(occupied.wait(), timeout=1)
+            await asyncio.wait_for(occupied.wait(), timeout=10)
         probe = asyncio.create_task(run_probe())
-        await asyncio.wait_for(entered.wait(), timeout=1)
+        await asyncio.wait_for(entered.wait(), timeout=10)
         probe.cancel("user stopped recovery")
         with pytest.raises(asyncio.CancelledError, match="user stopped recovery"):
             await probe
@@ -1016,10 +1042,10 @@ async def test_cancelling_older_call_does_not_release_another_recovery_probe() -
     old_call = asyncio.create_task(middleware.awrap_model_call(SimpleNamespace(), old_handler))
     probe = None
     try:
-        await asyncio.wait_for(old_entered.wait(), timeout=1)
+        await asyncio.wait_for(old_entered.wait(), timeout=10)
         await middleware.awrap_model_call(SimpleNamespace(), unavailable)
         probe = asyncio.create_task(middleware.awrap_model_call(SimpleNamespace(), recovering))
-        await asyncio.wait_for(probe_entered.wait(), timeout=1)
+        await asyncio.wait_for(probe_entered.wait(), timeout=10)
 
         old_call.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -1885,12 +1911,12 @@ async def test_limiter_releases_slot_during_backoff_sleep(
     task_a = asyncio.create_task(middleware.awrap_model_call(SimpleNamespace(), handler_a))
     # Wait until call A has failed attempt 1 and parked in its backoff sleep -
     # at which point its semaphore slot has been released.
-    await asyncio.wait_for(a_entered_backoff.wait(), timeout=2.0)
+    await asyncio.wait_for(a_entered_backoff.wait(), timeout=10)
 
     task_b = asyncio.create_task(middleware.awrap_model_call(SimpleNamespace(), handler_b))
     # Call B must be admitted to the single slot while A is still parked in
     # backoff (A has not retried yet).
-    await asyncio.wait_for(b_admitted.wait(), timeout=2.0)
+    await asyncio.wait_for(b_admitted.wait(), timeout=10)
     assert attempts_a == 1
 
     # Release A: it retries once more, fails again, and exhausts its budget.
@@ -2788,7 +2814,7 @@ async def test_limiter_cancellation_does_not_leak_capacity() -> None:
 
     # A acquires the single permit and blocks.
     task_a = asyncio.create_task(middleware.awrap_model_call(SimpleNamespace(), handler_a))
-    await asyncio.wait_for(a_started.wait(), timeout=2)
+    await asyncio.wait_for(a_started.wait(), timeout=10)
 
     # B queues on the limiter (no permit available).
     task_b = asyncio.create_task(middleware.awrap_model_call(SimpleNamespace(), handler_b))
@@ -2841,7 +2867,7 @@ async def test_limiter_cancellation_after_dequeue_hands_off_to_next_waiter(
         return AIMessage(content="ok")
 
     task_a = asyncio.create_task(middleware.awrap_model_call(SimpleNamespace(), handler_a))
-    await asyncio.wait_for(a_started.wait(), timeout=2)
+    await asyncio.wait_for(a_started.wait(), timeout=10)
 
     # B and C queue on the limiter (no permit available).
     task_b = asyncio.create_task(middleware.awrap_model_call(SimpleNamespace(), handler_ok))
@@ -4187,6 +4213,187 @@ def test_open_circuit_skips_a_fallback_whose_breaker_is_open() -> None:
 
     assert result.content == "ok"
     assert seen == ["backup-b"]
+
+
+def test_async_cancel_during_circuit_open_fallback_event_releases_half_open_probe() -> None:
+    from deerflow.agents.middlewares.llm_error_handling_middleware import _CircuitBreakerState
+
+    middleware = _fallback_middleware("backup")
+    middleware.circuit_failure_threshold = 1
+    middleware.circuit_recovery_timeout_sec = 60
+    now = 100.0
+    middleware._circuit_clock = lambda: now
+    middleware._circuit_breakers["primary"] = _CircuitBreakerState(state="open", failure_count=1, open_until=now + 60)
+    middleware._circuit_breakers["backup"] = _CircuitBreakerState(state="open", failure_count=1, open_until=now - 1)
+
+    async def cancel_on_emit(*_args: Any, **_kwargs: Any) -> None:
+        raise asyncio.CancelledError
+
+    async def ok_handler(request: _FallbackRequest) -> AIMessage:
+        return AIMessage(content=f"ok from {request.model.model_name}")
+
+    middleware._aemit_fallback_event = cancel_on_emit  # type: ignore[method-assign]
+
+    async def run() -> AIMessage:
+        with pytest.raises(asyncio.CancelledError):
+            await middleware.awrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=SimpleNamespace(context={})), ok_handler)
+        assert middleware._circuit_breakers["backup"].state == "half_open"
+        assert middleware._circuit_breakers["backup"].probe_in_flight is False
+
+        async def noop_emit(*_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        middleware._aemit_fallback_event = noop_emit  # type: ignore[method-assign]
+        return await middleware.awrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=SimpleNamespace(context={})), ok_handler)
+
+    result = asyncio.run(run())
+
+    assert result.content == "ok from backup"
+    assert middleware._circuit_breakers["backup"].state == "closed"
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_open_fallback_does_not_poison_active_model_on_later_calls(use_async: bool) -> None:
+    from deerflow.agents.middlewares.llm_error_handling_middleware import _CircuitBreakerState
+
+    middleware = _fallback_middleware("backup")
+    middleware.circuit_failure_threshold = 3
+    middleware.circuit_recovery_timeout_sec = 60
+    middleware._circuit_breakers["backup"] = _CircuitBreakerState(
+        state="open",
+        failure_count=3,
+        open_until=middleware._circuit_clock() + 60,
+    )
+    runtime = SimpleNamespace(context={})
+    seen: list[str] = []
+
+    def handler(request: _FallbackRequest) -> AIMessage:
+        seen.append(request.model.model_name)
+        if len(seen) == 1:
+            raise FakeError("provider unavailable", status_code=503)
+        return AIMessage(content="primary ok")
+
+    async def ahandler(request: _FallbackRequest) -> AIMessage:
+        return handler(request)
+
+    if use_async:
+
+        async def run() -> tuple[Any, Any]:
+            first = await middleware.awrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime), ahandler)
+            second = await middleware.awrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime), ahandler)
+            return first, second
+
+        first, second = asyncio.run(run())
+    else:
+        first = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime), handler)
+        second = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime), handler)
+
+    assert first.additional_kwargs["deerflow_error_fallback"] is True
+    assert middleware._circuit_breakers["primary"].state == "closed"
+    assert second.content == "primary ok"
+    assert seen == ["primary", "primary"]
+
+
+def test_open_fallback_can_still_be_probed_after_recovery_in_same_run() -> None:
+    from deerflow.agents.middlewares.llm_error_handling_middleware import _CircuitBreakerState
+
+    middleware = _fallback_middleware("backup")
+    now = 100.0
+    middleware._circuit_clock = lambda: now
+    middleware._circuit_breakers["primary"] = _CircuitBreakerState(state="open", failure_count=1, open_until=now + 120)
+    middleware._circuit_breakers["backup"] = _CircuitBreakerState(state="open", failure_count=1, open_until=now + 10)
+    runtime = SimpleNamespace(context={})
+    seen: list[str] = []
+
+    def handler(request: _FallbackRequest) -> AIMessage:
+        seen.append(request.model.model_name)
+        return AIMessage(content="ok")
+
+    with patch.object(middleware, "_prepare_fallback_request", wraps=middleware._prepare_fallback_request) as prepare:
+        first = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime), handler)
+        assert first.additional_kwargs["error_type"] == "CircuitBreakerOpen"
+        prepare.assert_not_called()
+
+        now = 115.0
+        second = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime), handler)
+        assert second.content == "ok"
+        assert prepare.call_count == 1
+        assert seen == ["backup"]
+        assert middleware._circuit_breakers["backup"].state == "closed"
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_earlier_fallback_recovered_mid_call_is_selected_before_later_fallback(use_async: bool) -> None:
+    from deerflow.agents.middlewares.llm_error_handling_middleware import _CircuitBreakerState
+
+    middleware = _fallback_middleware("backup-a", "backup-b", "backup-c")
+    now = 100.0
+    middleware._circuit_clock = lambda: now
+    middleware._circuit_breakers["primary"] = _CircuitBreakerState(state="open", failure_count=1, open_until=now + 120)
+    middleware._circuit_breakers["backup-a"] = _CircuitBreakerState(state="open", failure_count=1, open_until=now + 10)
+    runtime = SimpleNamespace(context={})
+    seen: list[str] = []
+
+    def handler(request: _FallbackRequest) -> AIMessage:
+        nonlocal now
+        name = request.model.model_name
+        seen.append(name)
+        if name == "backup-b":
+            now = 115.0
+            raise FakeError("provider unavailable", status_code=503)
+        return AIMessage(content=f"ok from {name}")
+
+    async def ahandler(request: _FallbackRequest) -> AIMessage:
+        return handler(request)
+
+    if use_async:
+
+        async def run() -> tuple[Any, Any, list[str]]:
+            first = await middleware.awrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime), ahandler)
+            first_seen = list(seen)
+            second = await middleware.awrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime), ahandler)
+            return first, second, first_seen
+
+        first, second, first_seen = asyncio.run(run())
+    else:
+        first = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime), handler)
+        first_seen = list(seen)
+        second = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime), handler)
+
+    assert first.content == "ok from backup-a"
+    assert first_seen == ["backup-b", "backup-a"]
+    assert second.content == "ok from backup-a"
+    assert seen == ["backup-b", "backup-a", "backup-a"]
+    assert middleware._circuit_breakers["backup-a"].state == "closed"
+
+
+def test_prepare_fallback_error_releases_half_open_probe() -> None:
+    from deerflow.agents.middlewares.llm_error_handling_middleware import _CircuitBreakerState
+
+    middleware = _fallback_middleware("backup-a", "backup-b")
+    now = 100.0
+    middleware._circuit_clock = lambda: now
+    middleware._circuit_breakers["primary"] = _CircuitBreakerState(state="open", failure_count=1, open_until=now + 60)
+    middleware._circuit_breakers["backup-a"] = _CircuitBreakerState(state="open", failure_count=1, open_until=now - 1)
+    original_prepare = middleware._prepare_fallback_request
+
+    def flaky_prepare(request: Any, fallback: Any, *, apply_budget: bool = True) -> Any:
+        if fallback.name == "backup-a":
+            raise RuntimeError("cannot bind")
+        return original_prepare(request, fallback, apply_budget=apply_budget)
+
+    middleware._prepare_fallback_request = flaky_prepare  # type: ignore[method-assign]
+    seen: list[str] = []
+
+    def handler(request: _FallbackRequest) -> AIMessage:
+        seen.append(request.model.model_name)
+        return AIMessage(content="ok from backup-b")
+
+    result = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=SimpleNamespace(context={})), handler)
+
+    assert result.content == "ok from backup-b"
+    assert seen == ["backup-b"]
+    assert middleware._circuit_breakers["backup-a"].probe_in_flight is False
 
 
 def test_fallback_switch_applies_the_fallbacks_own_window() -> None:

@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from deerflow.constants import BUILTIN_RUN_EVENT_BACKENDS
-from deerflow.runtime.events.store.base import RunEventStore, RunEventStoreNotCommittedError
+from deerflow.runtime.events.store.base import RunEventSequenceExhaustedError, RunEventStore, RunEventStoreNotCommittedError
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
 
 if TYPE_CHECKING:
@@ -76,4 +76,4 @@ def _make_extension_store(config, extensions: LoadedExtensions | None) -> RunEve
     raise ValueError(f"Unknown run_events backend: run_events.backend {backend!r} is not a built-in ({', '.join(BUILTIN_RUN_EVENT_BACKENDS)}) and no loaded extension provides it; extension-provided backends: {provided}")
 
 
-__all__ = ["BUILTIN_RUN_EVENT_BACKENDS", "MemoryRunEventStore", "RunEventStore", "RunEventStoreNotCommittedError", "make_run_event_store"]
+__all__ = ["BUILTIN_RUN_EVENT_BACKENDS", "MemoryRunEventStore", "RunEventSequenceExhaustedError", "RunEventStore", "RunEventStoreNotCommittedError", "make_run_event_store"]

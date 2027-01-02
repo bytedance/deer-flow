@@ -302,17 +302,20 @@ describe("TaskDetail", () => {
       .spyOn(Intl.DateTimeFormat.prototype, "resolvedOptions")
       .mockReturnValue({ ...browserOptions, timeZone: "Asia/Shanghai" });
     try {
+      // Keep the recorded October 2026 run in a different year on every test run.
+      rs.useFakeTimers({ toFake: ["Date"] });
+      rs.setSystemTime(new Date("2027-01-01T00:00:00Z"));
       const { task: live, runs } = loadLiveMinuteTask();
       renderDetail(live, { locale: "zh-CN", runs });
       const notice = await screen.findByTestId("scheduled-task-outcome");
       await waitFor(() =>
         expect(notice.textContent).toContain("16:48 的运行中"),
       );
-      expect(notice.textContent).toMatch(
-        /在(今天|昨天|\d+月\d+日) 16:48 的运行中，智能体判断停止条件已满足/,
+      expect(notice.textContent).toContain(
+        "在2026年10月6日 16:48 的运行中，智能体判断停止条件已满足",
       );
       const stops = screen.getByTestId("scheduled-task-stops-when").textContent;
-      expect(stops).toMatch(/✓ 已于(今天|昨天|\d+月\d+日) 16:48 满足$/);
+      expect(stops).toMatch(/✓ 已于2026年10月6日 16:48 满足$/);
       for (const text of [notice.textContent, stops]) {
         // No time runs straight into the Chinese after it ("16:48满足").
         expect(text).not.toMatch(/\d{2}:\d{2}[一-龥]/);
@@ -323,6 +326,7 @@ describe("TaskDetail", () => {
         "清单中还有 2 项未完成：Publish the Docker image — 负责人：Sam Okafor；Post the release notes — 负责人：Nora Lind",
       );
     } finally {
+      rs.useRealTimers();
       viewerZone.mockRestore();
     }
   });
@@ -342,6 +346,29 @@ describe("TaskDetail", () => {
         true,
       );
     }
+  });
+
+  test("an unsupported timezone does not make the last safety cap removable", async () => {
+    renderDetail(
+      task({
+        status: "completed",
+        next_run_at: null,
+        timezone: "Not/AZone",
+        schedule_spec: { cron: "*/5 * * * *" },
+        origin_thread_id: "chat",
+        end_at: "2020-01-01T10:00:31Z",
+      }),
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Extend limit" }),
+    );
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByLabelText(/end by/)).toHaveProperty("disabled", true);
+    expect(dialog.getByRole("checkbox")).toHaveProperty("disabled", true);
+    expect(dialog.getByRole("button", { name: "Resume" })).toHaveProperty(
+      "disabled",
+      true,
+    );
   });
 
   test("a task finished by its run limit offers Extend limit and no Pause", async () => {

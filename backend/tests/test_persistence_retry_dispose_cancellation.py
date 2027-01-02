@@ -50,7 +50,7 @@ async def test_postgres_auto_create_retry_drains_provisional_engine_dispose_acro
         )
     )
     try:
-        await asyncio.wait_for(engine.dispose_started.wait(), timeout=2)
+        await asyncio.wait_for(engine.dispose_started.wait(), timeout=10)
 
         task.cancel()
         for _ in range(5):

@@ -229,7 +229,7 @@ async def test_cancellation_during_service_start_propagates_after_cleanup(monkey
             pytest.fail("runtime must not yield while service start is blocked")
 
     task = asyncio.create_task(run_runtime())
-    await asyncio.wait_for(blocking_start_entered.wait(), timeout=1.0)
+    await asyncio.wait_for(blocking_start_entered.wait(), timeout=10)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -287,7 +287,7 @@ async def test_host_cancellation_does_not_abandon_extension_service_shutdown(mon
             pytest.fail("runtime must not yield")
 
     task = asyncio.create_task(run_runtime())
-    await asyncio.wait_for(blocking_stop_entered.wait(), timeout=1.0)
+    await asyncio.wait_for(blocking_stop_entered.wait(), timeout=10)
 
     task.cancel()
     await asyncio.sleep(0)

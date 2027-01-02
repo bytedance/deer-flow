@@ -123,16 +123,16 @@ def test_shutdown_snapshot_includes_dispatch_already_admitted(monkeypatch) -> No
     shutdown = threading.Thread(target=_drain, daemon=True)
     try:
         dispatcher.start()
-        assert submit_entered.wait(timeout=1)
+        assert submit_entered.wait(timeout=10)
         shutdown.start()
-        assert suspend_entered.wait(timeout=1)
+        assert suspend_entered.wait(timeout=10)
         assert not drain_done.wait(timeout=0.05), "shutdown returned while an admitted dispatch had not been registered"
 
         release_submit.set()
-        assert dispatch_done.wait(timeout=1)
+        assert dispatch_done.wait(timeout=10)
         assert pending in _pending_dispatches
         pending.set_result(None)
-        assert drain_done.wait(timeout=1)
+        assert drain_done.wait(timeout=10)
         assert pending not in _pending_dispatches
     finally:
         release_submit.set()

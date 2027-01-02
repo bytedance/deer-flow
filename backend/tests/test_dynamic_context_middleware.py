@@ -15,7 +15,12 @@ from langgraph.graph.message import add_messages
 
 from deerflow.agents.middlewares.dynamic_context_middleware import (
     _DYNAMIC_CONTEXT_REMINDER_KEY,
+    DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY,
     DynamicContextMiddleware,
+    _read_response_fingerprints,
+    _replay_request_if_context_precedes_chain,
+    _request_only_context_fingerprint,
+    _with_recorded_context_fingerprint,
 )
 from deerflow.runtime.context_keys import CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY
 
@@ -51,12 +56,13 @@ def _reminder_msg(content: str, msg_id: str) -> HumanMessage:
 class _FakeRequest:
     """Minimal ModelRequest stand-in for the wrap_model_call hooks."""
 
-    def __init__(self, messages, runtime):
+    def __init__(self, messages, runtime, *, state=None):
         self.messages = list(messages)
         self.runtime = runtime
+        self.state = state
 
     def override(self, **kwargs):
-        return _FakeRequest(kwargs.get("messages", self.messages), self.runtime)
+        return _FakeRequest(kwargs.get("messages", self.messages), self.runtime, state=kwargs.get("state", self.state))
 
 
 def _drive_first_model_call(mw: DynamicContextMiddleware, messages, runtime):
@@ -70,6 +76,314 @@ def _drive_first_model_call(mw: DynamicContextMiddleware, messages, runtime):
     result = mw.wrap_model_call(_FakeRequest(messages, runtime), _handler)
     assert result == "response"
     return captured["messages"]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_request_only_context_before_the_response_chain_replays_history(asynchronous):
+    mw = DynamicContextMiddleware(memory_enabled=False)
+    ai = AIMessage(content="old reply", id="a-1", response_metadata={"id": "resp_1"})
+    messages = [
+        SystemMessage(content="system", id="sys"),
+        HumanMessage(content="old turn", id="u-1"),
+        ai,
+        HumanMessage(content="next turn", id="u-2"),
+    ]
+    runtime = SimpleNamespace(context={"locale": "zh-CN"})
+    captured = []
+
+    def capture(request):
+        captured.append(list(request.messages))
+        return "response"
+
+    async def acapture(request):
+        return capture(request)
+
+    if asynchronous:
+        asyncio.run(mw.awrap_model_call(_FakeRequest(messages, runtime), acapture))
+    else:
+        mw.wrap_model_call(_FakeRequest(messages, runtime), capture)
+
+    delivered = captured[0]
+    assert any("response_language_preference" in str(message.content) for message in delivered)
+    delivered_ai = next(message for message in delivered if isinstance(message, AIMessage))
+    assert delivered_ai.id == ai.id
+    assert "id" not in delivered_ai.response_metadata
+    assert ai.response_metadata == {"id": "resp_1"}
+
+
+def test_current_turn_project_context_after_the_response_chain_keeps_continuation():
+    from deerflow.projects.context import is_project_context_message
+    from deerflow.runtime.context_keys import PROJECT_CONTEXT_KEY
+
+    mw = DynamicContextMiddleware(memory_enabled=False)
+    ai = AIMessage(content="old reply", id="a-1", response_metadata={"id": "resp_1"})
+    messages = [
+        SystemMessage(content="system", id="sys"),
+        HumanMessage(content="old turn", id="u-1"),
+        ai,
+        HumanMessage(content="current turn", id="u-2"),
+    ]
+    runtime = SimpleNamespace(
+        context={
+            PROJECT_CONTEXT_KEY: {"project_id": "p-1", "name": "Roadmap", "instructions": "Prefer boring solutions."},
+            CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY: frozenset({"sys", "u-1", "a-1"}),
+        }
+    )
+    captured = []
+
+    def capture(request):
+        captured.append(list(request.messages))
+        return "response"
+
+    probe = []
+    mw.wrap_model_call(_FakeRequest(messages, runtime), lambda request: probe.extend(request.messages))
+    state = {DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY: {"resp_1": _request_only_context_fingerprint(probe)}}
+    mw.wrap_model_call(_FakeRequest(messages, runtime, state=state), capture)
+
+    delivered = captured[0]
+    project_index = next(index for index, message in enumerate(delivered) if is_project_context_message(message))
+    assert project_index == 3
+    assert next(message for message in delivered if isinstance(message, AIMessage)) is ai
+    assert ai.response_metadata == {"id": "resp_1"}
+
+
+def test_missing_recorded_fingerprint_replays_existing_chain():
+    mw = DynamicContextMiddleware(memory_enabled=False)
+    ai = AIMessage(content="old reply", id="a-1", response_metadata={"id": "resp_1"})
+    messages = [
+        SystemMessage(content="system", id="sys"),
+        HumanMessage(content="old turn", id="u-1"),
+        ai,
+        HumanMessage(content="next turn", id="u-2"),
+    ]
+    captured = []
+
+    def capture(request):
+        captured.append(list(request.messages))
+        return "response"
+
+    # An older checkpoint or a caller without persisted state has no fingerprint
+    # for the response being continued, so the stored context cannot be trusted.
+    mw.wrap_model_call(_FakeRequest(messages, SimpleNamespace(context={}), state={"messages": messages}), capture)
+
+    delivered_ai = next(message for message in captured[0] if isinstance(message, AIMessage))
+    assert delivered_ai.response_metadata == {}
+    assert ai.response_metadata == {"id": "resp_1"}
+
+
+def test_legacy_state_replays_when_current_turn_project_context_replaces_chain_copy():
+    from deerflow.projects.context import is_project_context_message
+    from deerflow.runtime.context_keys import PROJECT_CONTEXT_KEY
+
+    mw = DynamicContextMiddleware(memory_enabled=False)
+    ai = AIMessage(content="old reply", id="a-1", response_metadata={"id": "resp_1"})
+    messages = [
+        SystemMessage(content="system", id="sys"),
+        HumanMessage(content="old turn", id="u-1"),
+        ai,
+        HumanMessage(content="current turn", id="u-2"),
+    ]
+    runtime = SimpleNamespace(
+        context={
+            PROJECT_CONTEXT_KEY: {"project_id": "p-1", "name": "Roadmap", "instructions": "Prefer boring solutions."},
+            CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY: frozenset({"sys", "u-1", "a-1"}),
+        }
+    )
+    captured = []
+
+    def capture(request):
+        captured.append(list(request.messages))
+        return "response"
+
+    mw.wrap_model_call(_FakeRequest(messages, runtime, state={"messages": messages}), capture)
+
+    delivered = captured[0]
+    project_index = next(index for index, message in enumerate(delivered) if is_project_context_message(message))
+    assert project_index == 3
+    delivered_ai = next(message for message in delivered if isinstance(message, AIMessage))
+    assert delivered_ai.response_metadata == {}
+    assert ai.response_metadata == {"id": "resp_1"}
+
+
+def test_unchanged_copied_prefix_keeps_continuation_with_matching_fingerprint():
+    ai = AIMessage(content="old reply", id="a-1", response_metadata={"id": "resp_1"})
+    previous_messages = [
+        SystemMessage(content="system", id="sys"),
+        HumanMessage(content="old turn", id="u-1"),
+        ai,
+        HumanMessage(content="next turn", id="u-2"),
+    ]
+    messages = [previous_messages[0].model_copy(), previous_messages[1].model_copy(), ai, HumanMessage(content="next turn", id="u-2")]
+    state = {DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY: {"resp_1": _request_only_context_fingerprint(messages)}}
+
+    replayed = _replay_request_if_context_precedes_chain(_FakeRequest(messages, SimpleNamespace(context={}), state=state), previous_messages=previous_messages)
+
+    delivered_ai = next(message for message in replayed.messages if isinstance(message, AIMessage))
+    assert delivered_ai is ai
+    assert ai.response_metadata == {"id": "resp_1"}
+
+
+def test_read_response_fingerprints_ignores_malformed_and_prunes():
+    assert _read_response_fingerprints(None) == {}
+    assert _read_response_fingerprints({"state": "bad"}) == {}
+    assert _read_response_fingerprints({DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY: "bad"}) == {}
+    assert _read_response_fingerprints(
+        {
+            DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY: {
+                "other": "ignored",
+                "resp_bad_value": 7,
+                "resp_good": "digest",
+            }
+        }
+    ) == {"resp_good": "digest"}
+
+    many = {f"resp_{index}": str(index) for index in range(70)}
+    pruned = _read_response_fingerprints({DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY: many})
+    assert len(pruned) == 64
+    assert next(iter(pruned)) == "resp_6"
+
+
+def test_recorded_fingerprint_preserves_extended_response_command_updates():
+    from langchain.agents.middleware.types import ExtendedModelResponse, ModelResponse
+    from langgraph.types import Command
+
+    for inner_update, goto in (
+        ({"durable_context_snapshot": {"content": "snapshot"}}, None),
+        ([("summary_text", "summary")], None),
+        (None, "tools"),
+    ):
+        response = ExtendedModelResponse(
+            model_response=ModelResponse(result=[AIMessage(content="done", response_metadata={"id": "resp_1"})]),
+            command=Command(update=inner_update, goto=goto),
+        )
+
+        recorded = _with_recorded_context_fingerprint(response, fingerprint="digest", state=None)
+
+        if isinstance(inner_update, list):
+            updates = dict(recorded.command.update)
+            assert updates[DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY] == {"resp_1": "digest"}
+            assert updates["summary_text"] == "summary"
+        else:
+            assert recorded.command.update[DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY] == {"resp_1": "digest"}
+            if isinstance(inner_update, dict):
+                assert recorded.command.update["durable_context_snapshot"] == {"content": "snapshot"}
+        assert recorded.command.goto == goto
+
+
+def test_recorded_fingerprint_handles_response_shapes_and_unknown_update():
+    from langchain.agents.middleware.types import ExtendedModelResponse, ModelResponse
+    from langgraph.types import Command
+
+    ai = AIMessage(content="done", response_metadata={"id": "resp_1"})
+    recorded_ai = _with_recorded_context_fingerprint(ai, fingerprint="digest", state=None)
+    assert isinstance(recorded_ai, ExtendedModelResponse)
+    assert recorded_ai.model_response.result[0] is ai
+    assert recorded_ai.command.update[DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY] == {"resp_1": "digest"}
+
+    model_response = ModelResponse(result=[AIMessage(content="done", response_metadata={"id": "resp_2"})])
+    recorded_model = _with_recorded_context_fingerprint(model_response, fingerprint="digest", state=None)
+    assert isinstance(recorded_model, ExtendedModelResponse)
+    assert recorded_model.command.update[DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY] == {"resp_2": "digest"}
+
+    commandless = ExtendedModelResponse(
+        model_response=ModelResponse(result=[AIMessage(content="done", response_metadata={"id": "resp_3"})]),
+        command=None,
+    )
+    recorded_commandless = _with_recorded_context_fingerprint(commandless, fingerprint="digest", state=None)
+    assert recorded_commandless.command.update[DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY] == {"resp_3": "digest"}
+
+    class UnknownUpdate:
+        pass
+
+    unknown_update = UnknownUpdate()
+    unknown_response = ExtendedModelResponse(
+        model_response=ModelResponse(result=[AIMessage(content="done", response_metadata={"id": "resp_4"})]),
+        command=Command(update=unknown_update),
+    )
+    recorded_unknown = _with_recorded_context_fingerprint(unknown_response, fingerprint="digest", state=None)
+    assert recorded_unknown is unknown_response
+    assert recorded_unknown.command.update is unknown_update
+
+
+def test_recorded_fingerprint_keeps_existing_response_ids():
+    from langchain.agents.middleware.types import ModelResponse
+
+    existing = {DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY: {"resp_old": "old-digest"}}
+    mixed = ModelResponse(
+        result=[
+            AIMessage(content="old", response_metadata={"id": "resp_old"}),
+            AIMessage(content="new", response_metadata={"id": "resp_new"}),
+        ]
+    )
+
+    recorded = _with_recorded_context_fingerprint(mixed, fingerprint="new-digest", state=existing)
+
+    assert recorded.command.update[DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY] == {"resp_old": "old-digest", "resp_new": "new-digest"}
+
+    old_only = ModelResponse(result=[AIMessage(content="old", response_metadata={"id": "resp_old"})])
+    assert _with_recorded_context_fingerprint(old_only, fingerprint="changed-digest", state=existing) is old_only
+
+    trimmed_state = {DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY: {f"resp_{index}": str(index) for index in range(64)}}
+    new_response = ModelResponse(result=[AIMessage(content="new", response_metadata={"id": "resp_new"})])
+    trimmed = _with_recorded_context_fingerprint(new_response, fingerprint="new-digest", state=trimmed_state)
+    stored = trimmed.command.update[DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY]
+    assert len(stored) == 64
+    assert next(iter(stored)) == "resp_1"
+    assert stored["resp_new"] == "new-digest"
+
+
+def test_tool_loop_replays_project_context_before_each_response_chain_step():
+    import json
+
+    import httpx
+    from langchain.agents import create_agent
+    from langchain_core.tools import tool
+    from langchain_openai import ChatOpenAI
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from deerflow.agents.middlewares.input_sanitization_middleware import InputSanitizationMiddleware
+    from deerflow.runtime.context_keys import PROJECT_CONTEXT_KEY
+
+    @tool
+    def lookup(value: str) -> str:
+        """Return a value."""
+        return f"found {value}"
+
+    payloads = []
+
+    def respond(request):
+        assert request.url.path == "/v1/responses"
+        payloads.append(json.loads(request.content))
+        step = len(payloads)
+        if step == 1:
+            output = [{"type": "function_call", "id": "fc_1", "call_id": "call-1", "name": "lookup", "arguments": json.dumps({"value": "x"}), "status": "completed"}]
+        else:
+            output = [{"type": "message", "id": f"msg_{step}", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Done", "annotations": []}]}]
+        return httpx.Response(200, json={"id": f"resp_{step}", "object": "response", "model": "gpt-4.1", "created_at": 0, "status": "completed", "output": output})
+
+    config = {"configurable": {"thread_id": "project-tool-loop-replay"}}
+    snapshot = {"project_id": "p-1", "name": "Roadmap", "instructions": "Prefer boring solutions."}
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", http_client=client, use_responses_api=True, use_previous_response_id=True)
+        graph = create_agent(
+            model,
+            tools=[lookup],
+            system_prompt="Server-owned instructions",
+            middleware=[InputSanitizationMiddleware(), DynamicContextMiddleware(memory_enabled=False)],
+            checkpointer=InMemorySaver(),
+        )
+        graph.invoke({"messages": [{"role": "user", "content": "run"}]}, config, context={PROJECT_CONTEXT_KEY: snapshot})
+        stored = graph.get_state(config).values["messages"]
+
+    first, second = payloads
+    assert "previous_response_id" not in first
+    assert "Prefer boring solutions." in json.dumps(first["input"])
+    assert "previous_response_id" not in second
+    second_input = json.dumps(second["input"])
+    assert "Prefer boring solutions." in second_input
+    assert any(item.get("type") == "function_call" for item in second["input"])
+    assert any(item.get("type") == "function_call_output" for item in second["input"])
+    assert [message.response_metadata.get("id") for message in stored if isinstance(message, AIMessage)] == ["resp_1", "resp_2"]
 
 
 def _date_reminder_msg(date_str: str, msg_id: str) -> SystemMessage:
@@ -887,6 +1201,222 @@ def test_legacy_summary_message_is_not_injection_target():
     assert _is_user_injection_target(summary_msg) is False
 
 
+def test_hidden_reference_message_is_not_injection_target():
+    mw = _make_middleware()
+    state = {
+        "messages": [
+            HumanMessage(content="What did we decide about the Q4 budget?", id="u1"),
+            HumanMessage(
+                content='Read-only conversation references for this run: ["thread-source"]',
+                id="ref-1",
+                additional_kwargs={"hide_from_ui": True},
+            ),
+        ]
+    }
+    seen = {}
+
+    def fake_memory(agent_name=None, **kwargs):
+        seen["query"] = kwargs.get("query")
+        return "<memory>User's budget note</memory>"
+
+    with (
+        mock.patch("deerflow.agents.lead_agent.prompt._get_memory_context", side_effect=fake_memory),
+        mock.patch("deerflow.agents.middlewares.dynamic_context_middleware.datetime") as mock_dt,
+    ):
+        mock_dt.now.return_value.strftime.return_value = "2026-05-08, Friday"
+        result = mw.before_agent(state, _fake_runtime())
+
+    assert result is not None
+    merged = add_messages(state["messages"], result["messages"])
+    assert seen.get("query") == "What did we decide about the Q4 budget?"
+    assert any(isinstance(m, SystemMessage) and m.id == "u1" for m in result["messages"])
+    user_owned = [m for m in result["messages"] if isinstance(m, HumanMessage) and m.id == "u1__user"]
+    assert user_owned and user_owned[0].content == "What did we decide about the Q4 budget?"
+    assert all(m.id != "ref-1__user" for m in result["messages"])
+    assert any(isinstance(m, HumanMessage) and m.id == "ref-1" for m in merged)
+
+
+@pytest.mark.parametrize(
+    ("name", "message_id"),
+    [
+        ("subagent-result", "run-input-result-run-1-call-1"),
+        ("extension-input", "extension-input-1"),
+    ],
+)
+def test_hidden_framework_messages_are_not_injection_targets(name, message_id):
+    mw = _make_middleware()
+    state = {
+        "messages": [
+            HumanMessage(content="Summarize the repo", id="u1"),
+            HumanMessage(
+                content='{"source": "framework", "result": "hidden receipt"}',
+                id=message_id,
+                name=name,
+                additional_kwargs={"hide_from_ui": True, "untrusted_input": True},
+            ),
+        ]
+    }
+    with (
+        mock.patch("deerflow.agents.lead_agent.prompt._get_memory_context", return_value=""),
+        mock.patch("deerflow.agents.middlewares.dynamic_context_middleware.datetime") as mock_dt,
+    ):
+        mock_dt.now.return_value.strftime.return_value = "2026-05-08, Friday"
+        result = mw.before_agent(state, _fake_runtime())
+
+    assert result is not None
+    assert not any(isinstance(m, SystemMessage) and m.id == message_id for m in result["messages"])
+    assert any(isinstance(m, SystemMessage) and m.id == "u1" for m in result["messages"])
+    assert any(isinstance(m, HumanMessage) and m.id == "u1__user" for m in result["messages"])
+
+
+def test_hidden_human_input_response_remains_injection_target():
+    from deerflow.agents.middlewares.dynamic_context_middleware import _is_user_injection_target
+
+    response = HumanMessage(
+        content="my answer",
+        id="answer-1",
+        additional_kwargs={
+            "hide_from_ui": True,
+            "human_input_response": {
+                "version": 1,
+                "kind": "human_input_response",
+                "source": "ask_clarification",
+                "request_id": "clarification:call-abc",
+                "response_kind": "text",
+                "value": "my answer",
+            },
+        },
+    )
+    assert _is_user_injection_target(response) is True
+
+
+def test_hidden_only_turn_skips_first_turn_injection_when_boundary_pinned():
+    mw = _make_middleware()
+    state = {
+        "messages": [
+            HumanMessage(content="Start the worker", id="u2"),
+            AIMessage(content="Started", id="a2"),
+            HumanMessage(
+                content='{"source": "worker", "status": "done"}',
+                id="wake-1",
+                name="worker-wake",
+                additional_kwargs={"hide_from_ui": True, "untrusted_input": True},
+            ),
+        ]
+    }
+    runtime = _fake_runtime(pre_existing_message_ids={"u2", "a2"})
+
+    with (
+        mock.patch(
+            "deerflow.agents.lead_agent.prompt._get_memory_context",
+            side_effect=AssertionError("hidden-only turn must not query memory"),
+        ),
+        mock.patch("deerflow.agents.middlewares.dynamic_context_middleware.datetime") as mock_dt,
+    ):
+        mock_dt.now.return_value.strftime.return_value = "2026-05-08, Friday"
+        result = mw.before_agent(state, runtime)
+
+    assert result is None
+    merged = add_messages(state["messages"], result["messages"] if result else [])
+    assert [message.id for message in merged] == ["u2", "a2", "wake-1"]
+
+
+def test_hidden_only_turn_skips_midnight_update_when_boundary_pinned():
+    mw = _make_middleware()
+    state = {
+        "messages": [
+            _date_reminder_msg("2026-05-08, Friday", "rem-1"),
+            HumanMessage(content="Start the worker", id="u2"),
+            AIMessage(content="Started", id="a2"),
+            HumanMessage(
+                content='{"source": "worker", "status": "done"}',
+                id="wake-1",
+                name="worker-wake",
+                additional_kwargs={"hide_from_ui": True, "untrusted_input": True},
+            ),
+        ]
+    }
+    runtime = _fake_runtime(pre_existing_message_ids={"rem-1", "u2", "a2"})
+
+    with mock.patch("deerflow.agents.middlewares.dynamic_context_middleware.datetime") as mock_dt:
+        mock_dt.now.return_value.strftime.return_value = "2026-05-09, Saturday"
+        result = mw.before_agent(state, runtime)
+
+    assert result is None
+
+
+def test_pre_existing_boundary_targets_current_run_user_message():
+    mw = _make_middleware()
+    state = {
+        "messages": [
+            HumanMessage(content="Old question", id="u1"),
+            AIMessage(content="Old answer", id="a1"),
+            HumanMessage(content="New question", id="u2"),
+        ]
+    }
+    runtime = _fake_runtime(pre_existing_message_ids={"u1", "a1"})
+    seen = {}
+
+    def fake_memory(agent_name=None, **kwargs):
+        seen["query"] = kwargs.get("query")
+        return ""
+
+    with (
+        mock.patch("deerflow.agents.lead_agent.prompt._get_memory_context", side_effect=fake_memory),
+        mock.patch("deerflow.agents.middlewares.dynamic_context_middleware.datetime") as mock_dt,
+    ):
+        mock_dt.now.return_value.strftime.return_value = "2026-05-08, Friday"
+        result = mw.before_agent(state, runtime)
+
+    assert result is not None
+    assert seen.get("query") == "New question"
+    assert any(isinstance(m, SystemMessage) and m.id == "u2" for m in result["messages"])
+    assert any(isinstance(m, HumanMessage) and m.id == "u2__user" for m in result["messages"])
+    assert all(m.id != "u1__user" for m in result["messages"])
+
+
+def test_empty_pre_existing_boundary_allows_first_run_user_message():
+    mw = _make_middleware()
+    state = {"messages": [HumanMessage(content="First question", id="u1")]}
+    runtime = _fake_runtime()
+    runtime.context[CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY] = frozenset()
+
+    with (
+        mock.patch("deerflow.agents.lead_agent.prompt._get_memory_context", return_value=""),
+        mock.patch("deerflow.agents.middlewares.dynamic_context_middleware.datetime") as mock_dt,
+    ):
+        mock_dt.now.return_value.strftime.return_value = "2026-05-08, Friday"
+        result = mw.before_agent(state, runtime)
+
+    assert result is not None
+    assert any(isinstance(m, SystemMessage) and m.id == "u1" for m in result["messages"])
+    assert any(isinstance(m, HumanMessage) and m.id == "u1__user" for m in result["messages"])
+
+
+def test_checkpoint_replay_reused_id_with_selected_boundary_injects():
+    """Regenerate replays the user message with its original ID from the selected base."""
+    mw = _make_middleware()
+    state = {"messages": [HumanMessage(content="Regenerate me", id="human-1")]}
+    runtime = _fake_runtime(pre_existing_message_ids={"u0", "a0"})
+    seen = {}
+
+    def fake_memory(agent_name=None, **kwargs):
+        seen["query"] = kwargs.get("query")
+        return "<memory>remembered</memory>"
+
+    with (
+        mock.patch("deerflow.agents.lead_agent.prompt._get_memory_context", side_effect=fake_memory),
+        mock.patch("deerflow.agents.middlewares.dynamic_context_middleware.datetime") as mock_dt,
+    ):
+        mock_dt.now.return_value.strftime.return_value = "2026-05-08, Friday"
+        result = mw.before_agent(state, runtime)
+
+    assert result is not None
+    assert seen.get("query") == "Regenerate me"
+    assert any(isinstance(m, SystemMessage) and m.id == "human-1" for m in result["messages"])
+    assert any(isinstance(m, HumanMessage) and m.id == "human-1__user" for m in result["messages"])
+
+
 def test_endswith_not_substring_prevents_false_positive():
     """``endswith("__user")`` must NOT reject messages whose ID merely contains
     ``__user`` somewhere in the middle (e.g. ``user__question-123``).
@@ -1041,6 +1571,7 @@ _REQUEST_CONTEXT_POLICY = {
     "client_context_pii_redaction": False,
     "worker_reference_delivery": "untrusted_human_message_before_current_turn",
     "worker_reference_limit": 8,
+    "response_continuation_replay": "full_history_on_pre_boundary_context_rewrite_or_after_boundary_context_change_or_missing_fingerprint",
 }
 
 

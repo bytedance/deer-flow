@@ -238,10 +238,7 @@ def test_documentation_matches_live_test_commands() -> None:
 def test_default_ci_workflow_does_not_opt_in_to_live_tests() -> None:
     workflow = (REPO_ROOT / ".github" / "workflows" / "backend-unit-tests.yml").read_text(encoding="utf-8")
 
-    # Assert the exact sharded caller, not the substring `make test` (which
-    # `make test-shard` also contains). Otherwise a regression that re-points the
-    # workflow at live tests could slip through as a vacuous substring check.
-    assert "make test-shard" in workflow
+    assert "scripts/ci_test_workers.py" in workflow
     assert LIVE_OPT_IN not in workflow
 
 
@@ -250,8 +247,8 @@ def test_ci_unit_test_workflow_runs_duration_aware_shards() -> None:
 
     workflow = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "backend-unit-tests.yml").read_text(encoding="utf-8"))
     job = workflow["jobs"]["backend-unit-tests"]
-    assert job["strategy"]["matrix"] == {"shard": list(range(1, 9))}
-    command = "make test-shard SPLITS=${{ strategy.job-total }} GROUP=${{ matrix.shard }}"
+    assert job["strategy"]["matrix"] == {"shard": list(range(1, 5))}
+    command = "uv run --no-sync python scripts/ci_test_workers.py ${{ matrix.shard }} ${{ strategy.job-total }}"
     assert any(step.get("run") == command for step in job["steps"])
 
     # The sharded command must select the offline suite and balance the shards by

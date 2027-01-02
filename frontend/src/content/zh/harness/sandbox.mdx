@@ -164,14 +164,16 @@ sandbox:
 
 ## 路径映射
 
-沙箱使用路径映射来桥接主机文件系统和容器的虚拟文件系统。始终配置两个关键映射：
+使用本地沙箱或基于 Docker 的 AIO 沙箱时，线程文件的宿主机路径相对于运行时根目录。
 
-| 主机路径                                    | 容器路径                                      | 访问权限 |
-| ------------------------------------------- | --------------------------------------------- | -------- |
-| `skills/`（来自 `skills.path`）             | `/mnt/skills`（来自 `skills.container_path`） | 只读     |
-| `.deer-flow/threads/{thread_id}/user-data/` | `/mnt/user-data/`                             | 读写     |
+| 主机路径                                                | 沙箱内路径                                    | 访问权限 |
+| ------------------------------------------------------- | --------------------------------------------- | -------- |
+| `skills/`（来自 `skills.path`）                         | `/mnt/skills`（来自 `skills.container_path`） | 只读     |
+| `users/{user_id}/threads/{thread_directory}/user-data/` | `/mnt/user-data/`                             | 读写     |
 
-技能目录始终以只读方式挂载。线程将其工作数据（上传文件、输出、中间文件）写入 `/mnt/user-data/`。
+省略 `user_id` 时，两种沙箱都优先使用当前用户的 ID，其次使用嵌入式 SDK 为本次调用指定的存储用户。两者都未指定时，沙箱使用默认用户 `default`。含大写字母的线程 ID 示例见[线程数据目录](/docs/application/agents-and-threads#线程数据目录)。
+
+直接调用 `Paths.thread_dir` 并省略用户 ID 时，文件位于旧路径 `threads/{thread_id}/user-data/` 下。
 
 ### 自定义挂载
 

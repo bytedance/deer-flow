@@ -378,10 +378,10 @@ async def test_aio_acquire_waits_for_concurrent_cached_crash_teardown(lazy_aio_e
         replacement = asyncio.create_task(ensure_sandbox_initialized_async(runtime))
         contender = None
         try:
-            await asyncio.wait_for(destroying.wait(), timeout=3)
+            await asyncio.wait_for(destroying.wait(), timeout=10)
             race.setattr(env.provider._acquire_serializer, "hold_async", mark_waiting)
             contender = asyncio.create_task(env.provider.acquire_async(thread_id, user_id="alice"))
-            await asyncio.wait_for(waiting.wait(), timeout=3)
+            await asyncio.wait_for(waiting.wait(), timeout=10)
             assert len(env.backend.discovered) == 1
             assert not contender.done()
         finally:

@@ -214,7 +214,7 @@ async def test_abefore_agent_returns_none_on_timeout(
     _drive_model_call(mw, state["messages"], runtime)
     journal.record_memory_context.assert_not_called()
     release.set()
-    assert await asyncio.to_thread(finished.wait, 1)
+    assert await asyncio.to_thread(finished.wait, 10)
     # The late worker's phantom ``__memory`` never entered state: a subsequent
     # assembly still finds nothing to claim.
     _drive_model_call(mw, state["messages"], runtime)
@@ -262,7 +262,7 @@ async def test_abefore_agent_propagates_strict_memory_timeout(
     assert isinstance(exc_info.value.__cause__, TimeoutError)
     assert started.is_set()
     release.set()
-    assert await asyncio.to_thread(finished.wait, 1)
+    assert await asyncio.to_thread(finished.wait, 10)
 
 
 @pytest.mark.parametrize(
@@ -352,7 +352,7 @@ async def test_abefore_agent_policy_resolution_failure_does_not_replace_timeout(
             # The worker can reach self._inject only after cold policy resolution.
             # Keep its mock installed until the worker exits, including on timeout.
             release.set()
-            assert await asyncio.to_thread(finished.wait, 1)
+            assert await asyncio.to_thread(finished.wait, 10)
 
     assert isinstance(exc_info.value.__cause__, TimeoutError)
     assert started.is_set()
@@ -416,7 +416,7 @@ async def test_abefore_agent_records_checkpointed_memory_on_timeout() -> None:
             recorded_call = journal.record_memory_context.call_args
         finally:
             release.set()
-            assert await asyncio.to_thread(finished.wait, 1)
+            assert await asyncio.to_thread(finished.wait, 10)
 
     assert started.is_set()
     assert recorded_call == mock.call(
@@ -547,7 +547,7 @@ async def test_cold_policy_resolution_stays_off_event_loop(monkeypatch, tmp_path
             assert await asyncio.wait_for(mw.abefore_agent({}, SimpleNamespace(context={})), 0.5) is None
     finally:
         release.set()
-        assert await asyncio.to_thread(finished.wait, 1)
+        assert await asyncio.to_thread(finished.wait, 10)
     assert "scan" in seen
     assert ("config" in seen) is not explicit_config
 

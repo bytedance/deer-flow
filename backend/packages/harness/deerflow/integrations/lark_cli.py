@@ -86,6 +86,7 @@ except ImportError:  # pragma: no cover - Windows fallback
 from deerflow.config.app_config import AppConfig
 from deerflow.config.paths import Paths, get_paths
 from deerflow.integrations.lark_broker import LARK_BROKER_URL_ENV
+from deerflow.sandbox.catalog import LarkCliRuntimeMode, resolve_sandbox_capabilities
 from deerflow.skills.frontmatter import split_skill_markdown
 from deerflow.skills.installer import is_symlink_member, is_unsafe_zip_member
 from deerflow.skills.package_files import EXEC_SNIFF_BYTES, is_executable_binary_prefix
@@ -1887,10 +1888,8 @@ def _resolve_sandbox_runtime_readiness(
     drift apart; every other mode resolves readiness deterministically or via
     a real probe, so it reports True.
     """
-    if not _uses_aio_sandbox(config):
-        return "none", False, "Sandbox does not run lark-cli in this configuration.", True
-
-    if _uses_remote_provisioner(config):
+    mode = _lark_cli_sandbox_runtime_mode(config)
+    if mode == "remote_probe":
         if not probe:
             return "init-container", False, None, False
         caps = _probe_provisioner_capabilities(config)
@@ -1904,13 +1903,17 @@ def _resolve_sandbox_runtime_readiness(
             return "init-container", True, None, True
         return "init-container", False, "The provisioner has no lark-cli runtime image configured (LARK_CLI_INIT_IMAGE / LARK_CLI_BROKER_IMAGE).", True
 
-    # Local AIO: Gateway-download runtime dir.
-    runtime_dir = lark_cli_managed_sandbox_dir()
-    try:
-        _validate_lark_cli_sandbox_runtime(runtime_dir)
-    except (ValueError, OSError):
-        return "gateway-download", False, "The managed sandbox lark-cli runtime is not installed.", True
-    return "gateway-download", True, None, True
+    if mode == "local_mount":
+        # Local AIO: Gateway-download runtime dir.
+        runtime_dir = lark_cli_managed_sandbox_dir()
+        try:
+            _validate_lark_cli_sandbox_runtime(runtime_dir)
+        except (ValueError, OSError):
+            return "gateway-download", False, "The managed sandbox lark-cli runtime is not installed.", True
+        return "gateway-download", True, None, True
+
+    # "none" or an unrecognized mode fails closed.
+    return "none", False, "Sandbox does not run lark-cli in this configuration.", True
 
 
 # Machine-readable marker the provisioner attaches to a lark
@@ -1989,7 +1992,7 @@ def sandbox_lark_broker_active(config: AppConfig | None = None, *, observed_mode
 
         config = get_app_config()
 
-    if not (_uses_aio_sandbox(config) and _uses_remote_provisioner(config)):
+    if _lark_cli_sandbox_runtime_mode(config) != "remote_probe":
         return False
 
     cache_key = (_sandbox_config_value(config, "provisioner_url").rstrip("/"), _sandbox_config_value(config, "provisioner_api_key"))
@@ -2254,7 +2257,7 @@ def install_lark_integration(
                 with suppress(OSError):
                     archive_path.unlink(missing_ok=True)
 
-        if _uses_aio_sandbox(config) and not _uses_remote_provisioner(config):
+        if _lark_cli_sandbox_runtime_mode(config) == "local_mount":
             _ensure_managed_sandbox_lark_cli(version, update)
 
     # Install does not change credentials, but it shares the mutation-status
@@ -2280,12 +2283,15 @@ def install_lark_integration(
     )
 
 
-def _uses_aio_sandbox(config: AppConfig) -> bool:
-    sandbox = getattr(config, "sandbox", None)
-    use = getattr(sandbox, "use", None)
-    if use is None and isinstance(sandbox, dict):
-        use = sandbox.get("use")
-    return isinstance(use, str) and "aio_sandbox" in use.lower()
+def _lark_cli_sandbox_runtime_mode(config: AppConfig) -> LarkCliRuntimeMode:
+    """Resolve the lark-cli runtime mode from the supplied sandbox config.
+
+    The supplied config is authoritative. Provider runtime checks pass their
+    pinned startup sandbox config here, while config-less install, diagnostic,
+    and status callers follow the current config, including after a
+    ``config.yaml`` hot reload.
+    """
+    return resolve_sandbox_capabilities(getattr(config, "sandbox", None)).lark_cli_runtime_mode
 
 
 def _sandbox_config_value(config: AppConfig, key: str) -> str:
@@ -2295,11 +2301,6 @@ def _sandbox_config_value(config: AppConfig, key: str) -> str:
     if value is None and isinstance(sandbox, dict):
         value = sandbox.get(key)
     return str(value).strip() if value else ""
-
-
-def _uses_remote_provisioner(config: AppConfig) -> bool:
-    """True when sandboxes are provisioned by a remote provisioner (K8s mode)."""
-    return bool(_sandbox_config_value(config, "provisioner_url"))
 
 
 def _probe_provisioner_capabilities(config: AppConfig, *, timeout: float = 5.0) -> dict[str, bool] | None:

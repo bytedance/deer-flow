@@ -85,6 +85,19 @@ def test_whitespace_only_piped_message_is_rejected(monkeypatch, capsys, mode):
     assert "No message provided." in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("mode", ["--print", "--json"])
+def test_undecodable_piped_message_reports_a_headless_error(monkeypatch, capsys, mode):
+    monkeypatch.setattr(cli.sys, "stdin", io.TextIOWrapper(io.BytesIO(b"\xff"), encoding="utf-8"))
+    monkeypatch.setattr(cli, "_make_session", lambda: pytest.fail("invalid input should not start a session"))
+    assert cli.main([mode]) == 1
+    captured = capsys.readouterr()
+    assert "utf-8" in captured.err and "Traceback" not in captured.err
+    if mode == "--json":
+        assert json.loads(captured.out) == {"type": "error", "data": {"message": captured.err.removeprefix("Error: ").strip()}}
+    else:
+        assert captured.out == ""
+
+
 def test_main_print_passes_explicit_recursion_limit(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_make_session", _FakeSession)
     rc = cli.main(["--recursion-limit", "250", "--print", "hello"])
@@ -296,6 +309,11 @@ def _ai(msg_id, content, **additional_kwargs):
     return StreamEvent(type="messages-tuple", data=data)
 
 
+def _tool(name, content, msg_id="tool-1"):
+    data = {"type": "tool", "content": content, "name": name, "tool_call_id": "call-1", "id": msg_id}
+    return StreamEvent(type="messages-tuple", data=data)
+
+
 class _ScriptedClient:
     def __init__(self, events):
         self._events = events
@@ -393,6 +411,52 @@ def test_print_outputs_only_last_ai_message(run_headless, capsys):
     assert capsys.readouterr().out == "final\n"
 
 
+def test_print_outputs_clarification_question_instead_of_an_empty_line(run_headless, capsys):
+    events = [_ai("m1", ""), _ai("m2", ""), _tool("ask_clarification", "❓ Which city?")]
+    assert run_headless(["--print", "Plan a trip."], events) == 0
+    assert capsys.readouterr().out == "❓ Which city?\n"
+
+
+def test_print_clarification_question_supersedes_earlier_ai_text(run_headless, capsys):
+    events = [_ai("m1", "Let me check."), _tool("ask_clarification", "❓ Which city?")]
+    assert run_headless(["--print", "Plan a trip."], events) == 0
+    assert capsys.readouterr().out == "❓ Which city?\n"
+
+
+def test_print_joins_multiple_clarification_questions_in_order(run_headless, capsys):
+    events = [
+        _ai("m1", ""),
+        _tool("ask_clarification", "❓ Which city?", msg_id="tool-1"),
+        _tool("ask_clarification", "❓ Which month?", msg_id="tool-2"),
+    ]
+    assert run_headless(["--print", "Plan a trip."], events) == 0
+    assert capsys.readouterr().out == "❓ Which city?\n❓ Which month?\n"
+
+
+def test_print_deduplicates_repeated_clarification_message_ids(run_headless, capsys):
+    events = [
+        _tool("ask_clarification", "❓ Which city?", msg_id="tool-1"),
+        _tool("ask_clarification", "❓ Which city?", msg_id="tool-1"),
+        _tool("ask_clarification", "❓ Which month?", msg_id="tool-2"),
+        _tool("ask_clarification", "❓ Which city?", msg_id="tool-1"),
+    ]
+    assert run_headless(["--print", "Plan a trip."], events) == 0
+    assert capsys.readouterr().out == "❓ Which city?\n❓ Which month?\n"
+
+
+def test_print_ignores_other_tool_results(run_headless, capsys):
+    assert run_headless(["--print", "hello"], [_tool("bash", "command output")]) == 0
+    assert capsys.readouterr().out == "\n"
+
+
+def test_json_still_emits_the_clarification_tool_event(run_headless, capsys):
+    events = [_ai("m1", ""), _tool("ask_clarification", "❓ Which city?")]
+    assert run_headless(["--json", "Plan a trip."], events) == 0
+    payloads = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert payloads[-1]["data"]["name"] == "ask_clarification"
+    assert payloads[-1]["data"]["content"] == "❓ Which city?"
+
+
 @pytest.mark.parametrize("mode", ["--print", "--json"])
 def test_headless_recovered_run_is_not_a_failure(mode, run_headless):
     # A fallback earlier in the thread does not fail a run whose final answer succeeded.
@@ -444,6 +508,16 @@ def test_main_threads_list_prints_ids_titles_and_update_times(monkeypatch, capsy
     assert "thread-bbbb" in lines[2]
     assert "(untitled)" in lines[2]
     assert session.calls == [(20, "updated_at")]
+
+
+@pytest.mark.parametrize(("encoding", "expected"), [("gbk", "进展 ?"), ("utf-8", "进展 📊")])
+def test_main_threads_list_replaces_only_unencodable_title_characters(monkeypatch, encoding, expected):
+    document = {"thread_list": [{"thread_id": "work", "title": "进展 📊"}]}
+    monkeypatch.setattr(cli, "_make_session", lambda: _ThreadListingSession(document))
+    raw = io.BytesIO()
+    monkeypatch.setattr(cli.sys, "stdout", io.TextIOWrapper(raw, encoding=encoding, newline="\n"))
+    assert cli.main(["threads", "list"]) == 0
+    assert raw.getvalue().decode(encoding).splitlines()[1].endswith(expected)
 
 
 def test_main_help_advertises_thread_listing(capsys):

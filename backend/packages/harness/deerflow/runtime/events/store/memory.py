@@ -13,7 +13,7 @@ from copy import deepcopy
 from datetime import UTC, datetime
 
 from deerflow.runtime.events.message_identity import message_identity
-from deerflow.runtime.events.store.base import RunEventLifecycleRejected, RunEventStore
+from deerflow.runtime.events.store.base import RunEventLifecycleRejected, RunEventStore, allocate_event_seq
 from deerflow.runtime.user_context import AUTO, _AutoSentinel
 
 
@@ -45,8 +45,7 @@ class MemoryRunEventStore(RunEventStore):
         return lock
 
     def _next_seq(self, thread_id: str) -> int:
-        current = self._seq_counters.get(thread_id, 0)
-        next_val = current + 1
+        next_val = allocate_event_seq(self._seq_counters.get(thread_id, 0))
         self._seq_counters[thread_id] = next_val
         return next_val
 
@@ -103,6 +102,11 @@ class MemoryRunEventStore(RunEventStore):
         )
 
     async def put_batch(self, events):
+        counts: dict[str, int] = {}
+        for ev in events:
+            counts[ev["thread_id"]] = counts.get(ev["thread_id"], 0) + 1
+        for thread_id, count in counts.items():
+            allocate_event_seq(self._seq_counters.get(thread_id, 0), count=count)
         results = []
         for ev in events:
             record = self._put_one(**ev)

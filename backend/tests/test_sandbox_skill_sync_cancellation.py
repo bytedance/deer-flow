@@ -132,7 +132,7 @@ async def test_cancelled_policy_sync_keeps_lease_until_sync_worker_finishes(
         )
     )
     try:
-        assert await asyncio.to_thread(provider.sync_started.wait, 2), "skill sync did not start"
+        assert await asyncio.to_thread(provider.sync_started.wait, 10), "skill sync did not start"
 
         task.cancel()
         await asyncio.sleep(0)

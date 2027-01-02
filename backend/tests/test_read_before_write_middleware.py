@@ -1,9 +1,11 @@
 """Tests for the read-before-write gate (issue #3857, output layer)."""
 
+import asyncio
 import errno
 import hashlib
 import logging
 import posixpath
+import threading
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -96,6 +98,133 @@ async def test_serial_and_batch_tool_counts_and_file_bytes(batch_file, size, mis
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("async_run", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("source", "args", "expected"),
+    [
+        (b"anchor\ntail\nanchor\ntail\n", {"old_str": "anchor\ntail", "new_str": "new\nend"}, b"new\nend\nanchor\ntail\n"),
+        (b"anchor\r\ntail\r\nanchor\ntail\n", {"old_str": "anchor\ntail", "new_str": "new\nend", "replace_all": True}, b"new\r\nend\r\nnew\nend\n"),
+        (b"anchor\r\ntail\r\n", {"old_str": "anchor\n", "new_str": ""}, b"tail\r\n"),
+        (b"anchor\r\ntail\n", {"old_str": "", "new_str": "new"}, b"anchor\r\ntail\n"),
+    ],
+    ids=["first", "all-mixed", "delete-crlf", "empty-anchor"],
+)
+async def test_single_edit_reads_once_after_read_mark(batch_file, async_run, source, args, expected):
+    target, reads, writes, state = batch_file
+    target.write_bytes(source)
+    context = {"thread_id": "batch-test"}
+    reader = _batch_test_graph([("read_file", {})])
+    read_state = await reader.ainvoke(state, context=context) if async_run else reader.invoke(state, context=context)
+    reads.reset_mock()
+
+    editor = _batch_test_graph([("str_replace", args)])
+    result = await editor.ainvoke(read_state, context=context) if async_run else editor.invoke(read_state, context=context)
+    message = [m for m in result["messages"] if isinstance(m, ToolMessage)][-1]
+    assert message.content == "OK"
+    assert target.read_bytes() == expected
+    assert writes.call_count == int(expected != source)
+    reads.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_single_edit_rejects_version_changed_by_lock_holder(batch_file, monkeypatch):
+    from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY
+    from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
+    from deerflow.sandbox import tools
+    from deerflow.sandbox.local.local_sandbox import LocalSandbox
+
+    target, reads, writes, state = batch_file
+    target.write_bytes(b"anchor\noriginal\n")
+    context = {"thread_id": "batch-test"}
+    read_state = await _batch_test_graph([("read_file", {})]).ainvoke(state, context=context)
+    reads.reset_mock()
+
+    lock = tools.get_file_operation_lock(LocalSandbox(state["sandbox"]["sandbox_id"]), str(target))
+    editor_at_lock = threading.Event()
+    get_lock = tools.get_file_operation_lock
+
+    def observe_editor(sandbox, path):
+        actual_lock = get_lock(sandbox, path)
+        assert actual_lock is lock
+        editor_at_lock.set()
+        return actual_lock
+
+    monkeypatch.setattr(tools, "get_file_operation_lock", observe_editor)
+    editor = _batch_test_graph([("str_replace", {"old_str": "anchor", "new_str": "edited"})])
+    changed = b"anchor\nchanged\n"
+    edit = asyncio.create_task(editor.ainvoke(read_state, context=context))
+    try:
+        with lock:
+            assert await asyncio.to_thread(editor_at_lock.wait, 5)
+            target.write_bytes(changed)
+    finally:
+        result = await edit
+
+    message = [m for m in result["messages"] if isinstance(m, ToolMessage)][-1]
+    assert message.status == "error"
+    assert message.additional_kwargs[WRITE_BLOCK_KEY] == {"path": TEST_PATH, "tool": "str_replace"}
+    assert message.additional_kwargs[TOOL_META_KEY]["recommended_next_action"] == "try_alternative"
+    writes.assert_not_called()
+    reads.assert_called_once()
+    assert target.read_bytes() == changed
+
+
+def test_single_edit_keeps_an_injected_reader_for_preflight(batch_file):
+    from _agent_e2e_helpers import build_single_tool_call_model
+
+    from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY, ReadBeforeWriteMiddleware
+
+    target, reads, writes, state = batch_file
+    target.write_bytes(b"anchor\n")
+    context = {"thread_id": "batch-test"}
+    read_state = _batch_test_graph([("read_file", {})]).invoke(state, context=context)
+    reads.reset_mock()
+
+    reader = MagicMock(return_value="anchor\nversion from injected reader\n")
+    model = build_single_tool_call_model(tool_name="str_replace", tool_args={"path": TEST_PATH, "old_str": "anchor", "new_str": "edited"})
+    result = edit_agent(model, ReadBeforeWriteMiddleware(content_reader=reader)).invoke(read_state, context=context)
+
+    message = [m for m in result["messages"] if isinstance(m, ToolMessage)][-1]
+    assert message.additional_kwargs[WRITE_BLOCK_KEY] == {"path": TEST_PATH, "tool": "str_replace"}
+    reader.assert_called_once()
+    reads.assert_not_called()
+    writes.assert_not_called()
+    assert target.read_bytes() == b"anchor\n"
+
+
+@pytest.mark.parametrize("rejection", ["invalid-args", "placeholder", "read-only"])
+def test_single_edit_rejects_input_before_reading(batch_file, rejection):
+    from _agent_e2e_helpers import build_single_tool_call_model
+
+    from deerflow.agents.middlewares.harness_guard_middleware import HarnessGuardMiddleware
+    from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
+    from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+    from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
+    from deerflow.config.harness_guard_config import HarnessGuardConfig
+    from deerflow.constants import READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE
+
+    target, reads, writes, state = batch_file
+    target = target.with_suffix(".py")
+    source = b"value = 1\n"
+    target.write_bytes(source)
+    args = {"path": TEST_PATH.removesuffix(".txt") + ".py", "old_str": "1", "new_str": "2"}
+    if rejection == "invalid-args":
+        args["replace_all"] = "true"
+    elif rejection == "placeholder":
+        args["new_str"] = READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=900, tool_name="str_replace")
+    else:
+        args["path"] = "/mnt/skills/test.py"
+    model = build_single_tool_call_model(tool_name="str_replace", tool_args=args)
+    guard = HarnessGuardMiddleware(HarnessGuardConfig(write_verify_syntax=True, block_on_syntax_error=True))
+    result = edit_agent(model, ReadBeforeWriteMiddleware(), guard, ToolErrorHandlingMiddleware()).invoke(state, context={"thread_id": "batch-test"})
+    message = [m for m in result["messages"] if isinstance(m, ToolMessage)][-1]
+    assert message.additional_kwargs[TOOL_META_KEY]["status"] == "error"
+    reads.assert_not_called()
+    writes.assert_not_called()
+    assert target.read_bytes() == source
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("gate", [True, False])
 async def test_batch_without_read_mark_and_model_side_elision(batch_file, gate):
     from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY, elide_blocked_write_payloads
@@ -133,7 +262,8 @@ async def test_batch_without_read_mark_and_model_side_elision(batch_file, gate):
 
 @pytest.mark.parametrize("check", ["read-before-write", "syntax"])
 @pytest.mark.parametrize("mismatch", ["call_id", "path"])
-def test_batch_with_mismatched_guard_stops_before_writing(batch_file, caplog, check, mismatch):
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+def test_str_replace_with_mismatched_guard_stops_before_reading(batch_file, caplog, check, mismatch, batch):
     from _agent_e2e_helpers import build_single_tool_call_model
     from langchain.agents.middleware import AgentMiddleware
 
@@ -156,7 +286,8 @@ def test_batch_with_mismatched_guard_stops_before_writing(batch_file, caplog, ch
     source = b"value = 1\n"
     target.write_bytes(source)
     # A syntax error could block the edit even if the guard identity check were missing.
-    args = {"path": "/mnt/user-data/workspace/test.py", "edits": [{"old_str": "1", "new_str": "2"}]}
+    edit = {"old_str": "1", "new_str": "2"}
+    args = {"path": "/mnt/user-data/workspace/test.py", **({"edits": [edit]} if batch else edit)}
     model = build_single_tool_call_model(tool_name="str_replace", tool_args=args)
     if check == "syntax":
         guard = HarnessGuardMiddleware(HarnessGuardConfig(write_verify_syntax=True, block_on_syntax_error=True))
@@ -174,7 +305,8 @@ def test_batch_with_mismatched_guard_stops_before_writing(batch_file, caplog, ch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("read_errno", [None, errno.EACCES, errno.EPERM, errno.EIO, errno.EFBIG], ids=["utf8", "eacces", "eperm", "eio", "efbig"])
-async def test_batch_classifies_unreadable_locked_snapshot(batch_file, read_errno):
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+async def test_str_replace_classifies_unreadable_locked_snapshot(batch_file, read_errno, batch):
     from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY
     from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
 
@@ -183,7 +315,8 @@ async def test_batch_classifies_unreadable_locked_snapshot(batch_file, read_errn
     target.write_bytes(source)
     if read_errno is not None:
         reads.side_effect = OSError(read_errno, "provider refused read")
-    graph = _batch_test_graph([("str_replace", {"edits": [{"old_str": "anchor", "new_str": "edited"}]})])
+    edit = {"old_str": "anchor", "new_str": "edited"}
+    graph = _batch_test_graph([("str_replace", {"edits": [edit]} if batch else edit)])
     result = await graph.ainvoke(state, context={"thread_id": "batch-test"})
     message = next(m for m in result["messages"] if isinstance(m, ToolMessage))
     reads.assert_called_once()
@@ -213,7 +346,8 @@ async def test_two_same_turn_batches_cannot_both_use_the_same_read_mark(batch_fi
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_run", [False, True], ids=["sync", "async"])
-async def test_configured_str_replace_checks_the_read_mark_for_batch_args(batch_file, monkeypatch, async_run):
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+async def test_configured_str_replace_checks_the_read_mark(batch_file, monkeypatch, async_run, batch):
     from langchain.tools import tool
 
     from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY
@@ -225,10 +359,10 @@ async def test_configured_str_replace_checks_the_read_mark_for_batch_args(batch_
     target.write_bytes(b"anchor\r\noriginal\n")
 
     @tool("str_replace")
-    def custom_replace(path: str, edits: list[dict[str, str]]) -> str:
-        """Apply a batch without any internal read-version check."""
+    def custom_replace(path: str, edits: list[dict[str, str]] | None = None, old_str: str = "", new_str: str = "") -> str:
+        """Apply replacements without an internal read-version check."""
         content = target.read_bytes()
-        for edit in edits:
+        for edit in edits if edits is not None else [{"old_str": old_str, "new_str": new_str}]:
             content = content.replace(edit["old_str"].encode(), edit["new_str"].encode(), 1)
         target.write_bytes(content)
         return "OK"
@@ -245,7 +379,8 @@ async def test_configured_str_replace_checks_the_read_mark_for_batch_args(batch_
     externally_changed = b"anchor\r\nchanged\n"
     target.write_bytes(externally_changed)
 
-    args = {"edits": [{"old_str": "anchor", "new_str": "edited"}]}
+    edit = {"old_str": "anchor", "new_str": "edited"}
+    args = {"edits": [edit]} if batch else edit
     editor = _batch_test_graph([("str_replace", args)], replacement_tool=replacement_tool)
     result = await editor.ainvoke(read_state, context=context) if async_run else editor.invoke(read_state, context=context)
     message = next(m for m in result["messages"] if isinstance(m, ToolMessage) and m.name == "str_replace")

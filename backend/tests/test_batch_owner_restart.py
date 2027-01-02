@@ -33,7 +33,7 @@ def _until(check, timeout=40):
     raise AssertionError(f"Timed out waiting for {check}")
 
 
-@pytest.fixture(params=["sqlite", "postgres"])
+@pytest.fixture
 def database(request, tmp_path):
     schema = None
     if request.param == "postgres":
@@ -105,8 +105,26 @@ def _gateway(root, client, port, generation):
             process.wait(timeout=10)
 
 
-@pytest.mark.parametrize(("dispatch", "recovery_policy"), [("batch_queue", "retry"), ("restart", "retry"), ("batch_queue", "conservative")])
-@pytest.mark.parametrize("change", ["disabled", "demoted", "promoted", "unchanged_admin", "unchanged_user"])
+# Each case boots real Gateways, so this is a covering subset, not a product:
+# every account change runs once per database, and every dispatch path sees both
+# a refused and an accepted owner. test_batch_owner_identity.py covers the
+# account rules themselves, which see neither the dispatch path nor the policy.
+@pytest.mark.parametrize(
+    ("database", "change", "dispatch", "recovery_policy"),
+    [
+        ("sqlite", "disabled", "batch_queue", "retry"),
+        ("sqlite", "unchanged_admin", "batch_queue", "retry"),
+        ("sqlite", "promoted", "batch_queue", "conservative"),
+        ("sqlite", "demoted", "restart", "retry"),
+        ("sqlite", "unchanged_user", "restart", "retry"),
+        ("postgres", "promoted", "batch_queue", "retry"),
+        ("postgres", "demoted", "batch_queue", "conservative"),
+        ("postgres", "unchanged_user", "batch_queue", "conservative"),
+        ("postgres", "disabled", "restart", "retry"),
+        ("postgres", "unchanged_admin", "restart", "retry"),
+    ],
+    indirect=["database"],
+)
 def test_batch_revalidates_owner_at_execution(tmp_path, database, dispatch, recovery_policy, change):
     database_config, read = database
     config = {

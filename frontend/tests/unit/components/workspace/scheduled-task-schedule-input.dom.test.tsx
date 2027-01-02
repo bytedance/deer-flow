@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "@rstest/core";
+import { afterAll, afterEach, describe, expect, rs, test } from "@rstest/core";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import {
@@ -6,7 +6,13 @@ import {
   type ScheduleValue,
 } from "@/components/workspace/scheduled-task-schedule-input";
 import { I18nProvider } from "@/core/i18n/context";
+import * as timezones from "@/core/scheduled-tasks/timezones";
 
+// Playwright covers the full menu. Only mount the selected option here.
+const menu = rs
+  .spyOn(timezones, "timezoneOptions")
+  .mockImplementation((zone) => [zone]);
+afterAll(() => menu.mockRestore());
 afterEach(cleanup);
 
 describe("ScheduledTaskScheduleInput", () => {

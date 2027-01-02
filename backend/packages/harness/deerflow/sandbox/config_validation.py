@@ -63,6 +63,33 @@ class SandboxConfigValidationError(ValueError):
     """
 
 
+def _is_mock_object(obj: Any) -> bool:
+    """Return True if *obj* is a ``unittest.mock`` double without importing ``unittest.mock``."""
+    return any(isinstance(cls.__module__, str) and (cls.__module__ == "unittest.mock" or cls.__module__.startswith("unittest.mock.")) for cls in type(obj).__mro__)
+
+
+def _extract_object_attrs(obj: Any, *, declared_fields: set[str]) -> dict[str, Any]:
+    """Collect declared ``SandboxConfig`` class attributes overlaid with instance ``__dict__``.
+
+    Scoping class-attribute fallback to *declared_fields* preserves compatibility
+    with class-attribute test doubles (``class _Sb: use = ...`` and
+    ``_ClassOnlyDouble``) without pulling unrelated class constants such as
+    ``logger`` into ``raw_extras`` or the config fingerprint.
+    """
+    attrs: dict[str, Any] = {}
+    for cls in reversed(type(obj).__mro__):
+        if cls is object:
+            continue
+        for key, val in cls.__dict__.items():
+            if key not in declared_fields:
+                continue
+            if callable(val) or isinstance(val, (classmethod, staticmethod, property)) or hasattr(val, "__get__"):
+                continue
+            attrs[key] = val
+    attrs.update(vars(obj))
+    return attrs
+
+
 def _is_valid_utf8(text: str) -> bool:
     try:
         text.encode("utf-8")
@@ -572,7 +599,7 @@ def _extract_config_inputs(
         return explicit_declared, explicit_declared_values, effective_declared_values, raw_extras, raw_options
 
     is_mapping = isinstance(sandbox_config, Mapping)
-    raw_data = dict(sandbox_config) if is_mapping else dict(vars(sandbox_config))
+    raw_data = dict(sandbox_config) if is_mapping else _extract_object_attrs(sandbox_config, declared_fields=all_declared_fields)
     _require_valid_top_level_keys(raw_data)
     raw_options = _validate_raw_options(raw_data.get("options"))
     explicit_declared = set(raw_data.keys()) & comparable_declared_fields
@@ -782,15 +809,18 @@ def resolve_and_validate_sandbox_config(
     """
     if sandbox_config is None:
         raise SandboxConfigValidationError("Sandbox configuration must not be None.")
+    if _is_mock_object(sandbox_config):
+        raise SandboxConfigValidationError("Sandbox configuration must be a SandboxConfig, mapping, or namespace object.")
 
     from deerflow.config.sandbox_config import SandboxConfig
 
+    all_declared_fields = set(SandboxConfig.model_fields)
     if isinstance(sandbox_config, Mapping):
         raw_use = sandbox_config.get("use")
     elif isinstance(sandbox_config, BaseModel):
         raw_use = getattr(sandbox_config, "use", None)
     elif not isinstance(sandbox_config, type) and hasattr(sandbox_config, "__dict__"):
-        raw_use = vars(sandbox_config).get("use")
+        raw_use = _extract_object_attrs(sandbox_config, declared_fields=all_declared_fields).get("use")
     else:
         raise SandboxConfigValidationError("Sandbox configuration must be a SandboxConfig, mapping, or namespace object.")
 
@@ -802,7 +832,6 @@ def resolve_and_validate_sandbox_config(
 
     descriptor, factory_path = _resolve_descriptor_and_factory(normalized_use, descriptor)
 
-    all_declared_fields = set(SandboxConfig.model_fields)
     comparable_declared_fields = all_declared_fields - {"use", "options"}
     (
         explicit_declared,
@@ -955,9 +984,14 @@ def resolve_and_validate_sandbox_config(
     if descriptor is not None:
         _invoke_validate_hook(descriptor, validator_config_view, frozen_effective_options)
 
+    fingerprint_common = normalized_common
+    if isinstance(normalized_common, dict) and normalized_common.get("ownership") is not None:
+        fingerprint_common = dict(normalized_common)
+        fingerprint_common["ownership"] = _canonicalize_ownership_for_fingerprint(normalized_common["ownership"])
+
     payload = {
         "factory_path": factory_path,
-        "common": normalized_common,
+        "common": fingerprint_common,
         "legacy_extras": normalized_extras,
         "options": normalized_options,
     }
@@ -981,6 +1015,87 @@ def resolve_and_validate_sandbox_config(
         effective_options=frozen_effective_options,
         config_fingerprint=config_fingerprint,
     )
+
+
+def _normalize_redis_url_for_comparison(raw_url: str | None) -> str | None:
+    """Canonicalize semantically equivalent Redis URLs (host case, port, ``/0``, distinct query order).
+
+    Keeps scheme case strict because ``redis-py``'s ``parse_url()`` only accepts
+    lowercase ``redis`` / ``rediss``. Uses a stable sort by query parameter name
+    only so distinct keys reorder canonically (``?b=2&a=1`` == ``?a=1&b=2``)
+    while repeated keys keep their original order (``?db=1&db=2`` != ``?db=2&db=1``),
+    matching redis-py's first-value semantics.
+    """
+    if raw_url is None:
+        return None
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+    try:
+        parts = urlsplit(raw_url)
+    except ValueError:
+        return raw_url
+    scheme = raw_url.partition("://")[0] if "://" in raw_url else parts.scheme
+    if scheme not in {"redis", "rediss"} or not parts.hostname:
+        return raw_url
+    # Preserve credentials verbatim while normalizing host case, IPv6 form, and numeric/default port 6379.
+    userinfo, sep, hostport = parts.netloc.rpartition("@")
+    host, colon, raw_port = hostport.rpartition(":") if ":" in hostport and not hostport.endswith("]") else (hostport, "", "")
+    normalized_host = host.lower()
+    if normalized_host.startswith("[") and normalized_host.endswith("]"):
+        import ipaddress
+
+        try:
+            normalized_host = f"[{ipaddress.IPv6Address(normalized_host[1:-1])}]"
+        except ValueError:
+            pass
+    if raw_port.isascii() and raw_port.isdigit():
+        port_num = int(raw_port)
+        normalized_port = "" if port_num == 6379 else f":{port_num}"
+    else:
+        normalized_port = f"{colon}{raw_port}"
+    netloc = f"{userinfo}{sep}{normalized_host}{normalized_port}"
+    stripped_path = parts.path.rstrip("/")
+    if stripped_path in {"", "/0"}:
+        path = "/0"
+    elif stripped_path.startswith("/") and stripped_path[1:].isascii() and stripped_path[1:].isdigit():
+        path = stripped_path
+    else:
+        path = parts.path
+    query = urlencode(sorted(parse_qsl(parts.query, keep_blank_values=True), key=lambda pair: pair[0])) if parts.query else ""
+    return urlunsplit((scheme, netloc, path, query, parts.fragment))
+
+
+def _canonicalize_cluster_nodes(nodes: Any) -> list[str]:
+    """Canonicalize Redis Cluster node addresses (IPv6 expansion, host case, port, order)."""
+    from deerflow.config.sandbox_config import parse_cluster_node
+
+    canonical: list[str] = []
+    for node in nodes:
+        if not isinstance(node, str):
+            canonical.append(str(node))
+            continue
+        try:
+            host, port = parse_cluster_node(node)
+            host_lower = host.lower()
+            canonical.append(f"[{host_lower}]:{port}" if ":" in host_lower else f"{host_lower}:{port}")
+        except ValueError:
+            canonical.append(node.lower())
+    return sorted(canonical)
+
+
+def _canonicalize_ownership_for_fingerprint(ownership: Any) -> Any:
+    """Normalize equivalent explicit ``sandbox.ownership`` Redis settings for binding equality."""
+    if not isinstance(ownership, Mapping):
+        return ownership
+    canonical = dict(ownership)
+    if canonical.get("type") == "redis":
+        raw_url = canonical.get("redis_url")
+        if isinstance(raw_url, str):
+            canonical["redis_url"] = _normalize_redis_url_for_comparison(raw_url)
+        raw_nodes = canonical.get("redis_cluster_nodes")
+        if isinstance(raw_nodes, list):
+            canonical["redis_cluster_nodes"] = _canonicalize_cluster_nodes(raw_nodes)
+    return canonical
 
 
 __all__ = [

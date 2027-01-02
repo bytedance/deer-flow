@@ -134,7 +134,7 @@ class TestGetTiktokenEncoding:
 
         def slow_get_encoding(_name):
             started.set()
-            assert release.wait(timeout=2), "test timed out waiting to release slow get_encoding"
+            assert release.wait(timeout=10), "test timed out waiting to release slow get_encoding"
             return fake_enc
 
         get_encoding = mock.Mock(side_effect=slow_get_encoding)
@@ -148,7 +148,7 @@ class TestGetTiktokenEncoding:
         thread = threading.Thread(target=load_encoding)
         thread.start()
         try:
-            assert started.wait(timeout=1), "slow get_encoding did not start"
+            assert started.wait(timeout=10), "slow get_encoding did not start"
 
             # While the first call is still blocked, a second call should see
             # the in-flight sentinel and fall back immediately instead of

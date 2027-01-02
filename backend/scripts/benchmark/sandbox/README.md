@@ -126,10 +126,12 @@ limit is a soft cap, not global admission control. `--fault-inject` and nonzero
 implement the existing BoxLite/AIO fault and health-skip adapters.
 
 The benchmark retains production lifecycle behavior but records reported cleanup
-failures instead of accepting them as success. A final cleanup failure exits nonzero
-and appends a failed `shutdown` / `cleanup` row, so `summarize.py` also exits nonzero.
-These rows are cleanup diagnostics, not command latency samples. Inspect the remote
-IDs in the error and clean up unconfirmed resources through the test service.
+failures instead of accepting them as success. With `--no-warmpool`, a cleanup failure
+fails only the iteration that used that remote. Any cleanup failure makes the run exit
+nonzero and appends a failed `shutdown` / `cleanup` row, so `summarize.py` also exits
+nonzero. These rows are cleanup diagnostics, not command latency samples. The error
+lists `cleanup unconfirmed` remote IDs, which you must clean up through the test service,
+separately from IDs whose deletion a retry confirmed, which need no action.
 The benchmark cannot establish physical deletion beyond the provider's destroy
 contract. The Docker-prefix resource sampler below does not measure remote
 OpenSandbox resources; collect server-side metrics separately.

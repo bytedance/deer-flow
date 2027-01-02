@@ -74,20 +74,29 @@ def test_empty_embedded_resource_keeps_successful_result(mime_type, with_text):
         assert content[0]["text"] == "here is your report"
 
 
+# with_text, with_resource, structured, blank_text
+EMPTY_RESULTS = [
+    (True, True, None, None),
+    (False, True, {"rows": 0, "report_status": "ready"}, None),
+    (False, False, {"rows": 0, "report_status": "ready"}, None),
+    (True, True, {"rows": 0, "report_status": "ready"}, None),
+    (False, True, {}, None),
+    (False, False, {"rows": 0, "report_status": "ready"}, ""),
+    (False, False, {}, " \n\t"),
+]
+
+
+def _empty_result(with_text, with_resource, structured, blank_text) -> CallToolResult:
+    content = [TextContent(type="text", text="Read completed")] if with_text else []
+    if blank_text is not None:
+        content.append(TextContent(type="text", text=blank_text))
+    if with_resource:
+        content.append(EmbeddedResource(type="resource", resource=BlobResourceContents(uri="file:///empty.txt", blob="", mimeType="text/plain")))
+    return CallToolResult(content=content, structuredContent=structured)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "with_text, with_resource, structured, blank_text",
-    [
-        (True, True, None, None),
-        (False, True, {"rows": 0, "report_status": "ready"}, None),
-        (False, False, {"rows": 0, "report_status": "ready"}, None),
-        (True, True, {"rows": 0, "report_status": "ready"}, None),
-        (False, True, {}, None),
-        (False, False, {"rows": 0, "report_status": "ready"}, ""),
-        (False, False, {}, " \n\t"),
-    ],
-)
-async def test_empty_resource_survives_real_stdio_tool_call(tmp_path, monkeypatch, with_text, with_resource, structured, blank_text):
+async def test_empty_resource_survives_real_stdio_tool_call(tmp_path, monkeypatch):
     from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
     from deerflow.config.extensions_config import ExtensionsConfig
     from deerflow.config.paths import Paths
@@ -97,19 +106,20 @@ async def test_empty_resource_survives_real_stdio_tool_call(tmp_path, monkeypatc
     server = tmp_path / "empty_resource_server.py"
     server.write_text(
         """import asyncio
+import json
 import sys
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, Tool
 
 server = Server('empty-resource')
-result = CallToolResult.model_validate_json(sys.argv[1])
+results = [CallToolResult.model_validate(result) for result in json.loads(sys.argv[1])]
 @server.list_tools()
 async def tools():
-    return [Tool(name='read_empty', description='Read a zero-byte file', inputSchema={'type': 'object', 'properties': {}})]
+    return [Tool(name='read_empty', description='Read a zero-byte file', inputSchema={'type': 'object', 'properties': {'case': {'type': 'integer'}}})]
 @server.call_tool()
 async def call(name, arguments):
-    return result
+    return results[arguments['case']]
 async def main():
     async with stdio_server() as streams:
         await server.run(*streams, server.create_initialization_options())
@@ -118,39 +128,39 @@ asyncio.run(main())
         encoding="utf-8",
         newline="\n",
     )
-    content = [TextContent(type="text", text="Read completed")] if with_text else []
-    if blank_text is not None:
-        content.append(TextContent(type="text", text=blank_text))
-    if with_resource:
-        content.append(EmbeddedResource(type="resource", resource=BlobResourceContents(uri="file:///empty.txt", blob="", mimeType="text/plain")))
-    response = CallToolResult(content=content, structuredContent=structured)
+    responses = json.dumps([_empty_result(*case).model_dump(mode="json") for case in EMPTY_RESULTS])
     model_inputs = []
+    states = []
 
     class CaptureModelInputs(BaseCallbackHandler):
         def on_chat_model_start(self, serialized, messages, **kwargs):
             model_inputs.extend(messages)
 
     monkeypatch.setattr("deerflow.mcp.tools.get_paths", lambda: Paths(tmp_path / "home"))
-    config = ExtensionsConfig(mcp_servers={"files": {"type": "stdio", "command": sys.executable, "args": [str(server), response.model_dump_json()]}})
+    config = ExtensionsConfig(mcp_servers={"files": {"type": "stdio", "command": sys.executable, "args": [str(server), responses]}})
     pool = MCPSessionPool()
     try:
         tools = await get_mcp_tools(config, session_pool=pool)
         assert [tool.name for tool in tools] == ["files_read_empty"]
-        graph = create_agent(model=build_single_tool_call_model(tool_name="files_read_empty", tool_args={}), tools=tools, middleware=[ToolErrorHandlingMiddleware()], context_schema=dict)
-        state = await graph.ainvoke({"messages": [("user", "Read the empty file")]}, config={"callbacks": [CaptureModelInputs()]}, context={"thread_id": "empty-resource-thread", "thread_incarnation": "fixture"})
+        # One server process answers every case; starting it dominates the test.
+        for case in range(len(EMPTY_RESULTS)):
+            graph = create_agent(model=build_single_tool_call_model(tool_name="files_read_empty", tool_args={"case": case}), tools=tools, middleware=[ToolErrorHandlingMiddleware()], context_schema=dict)
+            states.append(await graph.ainvoke({"messages": [("user", "Read the empty file")]}, config={"callbacks": [CaptureModelInputs()]}, context={"thread_id": "empty-resource-thread", "thread_incarnation": "fixture"}))
     finally:
         await pool.close_all()
 
-    (result,) = [message for message in state["messages"] if isinstance(message, ToolMessage)]
-    assert len(model_inputs) == 2
-    (model_result,) = [message for message in model_inputs[-1] if isinstance(message, ToolMessage)]
-    for message in (result, model_result):
-        assert message.status == "success"
-        texts = [block["text"] for block in message.content]
-        assert ("Read completed" in texts) is with_text
-        assert any("empty resource" in text.lower() for text in texts) is with_resource
-        projected_json = [json.loads(text) for text in texts if text.startswith("{")]
-        assert projected_json == ([structured] if structured is not None and not with_text else [])
-    if structured is not None:
-        assert result.artifact["structured_content"] == structured
-    assert state["messages"][-1].content == "done"
+    assert len(model_inputs) == 2 * len(EMPTY_RESULTS)
+    for case, state, model_input in zip(EMPTY_RESULTS, states, model_inputs[1::2], strict=True):
+        with_text, with_resource, structured, _blank_text = case
+        (result,) = [message for message in state["messages"] if isinstance(message, ToolMessage)]
+        (model_result,) = [message for message in model_input if isinstance(message, ToolMessage)]
+        for message in (result, model_result):
+            assert message.status == "success", case
+            texts = [block["text"] for block in message.content]
+            assert ("Read completed" in texts) is with_text, case
+            assert any("empty resource" in text.lower() for text in texts) is with_resource, case
+            projected_json = [json.loads(text) for text in texts if text.startswith("{")]
+            assert projected_json == ([structured] if structured is not None and not with_text else []), case
+        if structured is not None:
+            assert result.artifact["structured_content"] == structured, case
+        assert state["messages"][-1].content == "done"

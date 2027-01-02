@@ -236,11 +236,12 @@ def _assemble_from_features(
       12.  LoopDetectionMiddleware (loop_detection feature)
       13.  TokenBudgetMiddleware (token_budget feature)
       13a. ModelContentCompatibilityMiddleware (always)
+      13b. SubagentLimitWrapUpMiddleware (subagent feature)
       14.  ClarificationMiddleware (always last)
 
     Two-phase ordering:
       1. Built-in chain — fixed sequential append.
-      2. Extra middleware — inserted via @Next/@Prev.
+      2. Extra middleware — inserted via @Next/@Prev, always before 13b and 14.
 
     Each feature value is handled as:
       - ``False``: skip
@@ -324,20 +325,24 @@ def _assemble_from_features(
             chain.append(feat.memory)
         else:
             from deerflow.config.memory_config import get_memory_config, should_use_memory_tools
+            from deerflow.extensions import get_agent_build_extensions, get_bound_agent_build_extensions
 
+            bound_extensions = get_bound_agent_build_extensions()
+            effective_extensions = bound_extensions or get_agent_build_extensions()
             memory_cfg: MemoryConfig = feat.memory_config or get_memory_config()
             if should_use_memory_tools(memory_cfg):
                 from deerflow.agents.memory.manager import backend_requires_passive_writes_in_tool_mode
                 from deerflow.agents.memory.tools import get_memory_tools
 
                 existing_names = {tool.name for tool in extra_tools}
-                for memory_tool in get_memory_tools():
+                memory_tools = get_memory_tools(extensions=bound_extensions) if bound_extensions is not None else get_memory_tools()
+                for memory_tool in memory_tools:
                     if memory_tool.name in existing_names:
                         logger.warning("Memory tool name %r already exists and was skipped.", memory_tool.name)
                         continue
                     extra_tools.append(memory_tool)
                     existing_names.add(memory_tool.name)
-                if backend_requires_passive_writes_in_tool_mode(memory_cfg.manager_class):
+                if backend_requires_passive_writes_in_tool_mode(memory_cfg.manager_class, extensions=effective_extensions):
                     from deerflow.agents.middlewares.memory_middleware import MemoryMiddleware
 
                     chain.append(
@@ -345,6 +350,7 @@ def _assemble_from_features(
                             agent_name=name,
                             memory_config=memory_cfg,
                             pii_redaction_config=pii_redaction_config,
+                            **({"extensions": bound_extensions} if bound_extensions is not None else {}),
                         )
                     )
             else:
@@ -357,6 +363,7 @@ def _assemble_from_features(
                         agent_name=name,
                         memory_config=memory_cfg,
                         pii_redaction_config=pii_redaction_config,
+                        **({"extensions": bound_extensions} if bound_extensions is not None else {}),
                     )
                 )
 
@@ -471,6 +478,15 @@ def _assemble_from_features(
         clar_idx = next(i for i, m in enumerate(chain) if isinstance(m, ClarificationMiddleware))
         if clar_idx != len(chain) - 1:
             chain.append(chain.pop(clar_idx))
+
+    # --- [13b] SubagentLimitWrapUp ---
+    # after_agent runs in reverse order: continue before any cleanup hook
+    # executes, including those of extra_middleware. Hence inserted after them.
+    if feat.subagent is not False:
+        from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware, SubagentLimitWrapUpMiddleware
+
+        if any(isinstance(m, SubagentLimitMiddleware) for m in chain):
+            chain.insert(len(chain) - 1, SubagentLimitWrapUpMiddleware())
 
     return chain, extra_tools
 

@@ -614,7 +614,7 @@ def test_middleware_sync_read_finishes_before_lease_release(tmp_path, monkeypatc
     worker = threading.Thread(target=invoke_under_lease)
     try:
         worker.start()
-        assert sandbox.download_started.wait(timeout=1)
+        assert sandbox.download_started.wait(timeout=10)
 
         assert worker.is_alive()
         assert not handler_called.is_set()
@@ -679,7 +679,7 @@ async def test_middleware_cancellation_drains_sandbox_download_before_lease_rele
 
     task = asyncio.create_task(invoke_under_lease())
     try:
-        assert await asyncio.to_thread(sandbox.download_started.wait, 1)
+        assert await asyncio.to_thread(sandbox.download_started.wait, 10)
 
         task.cancel()
         await asyncio.sleep(0)

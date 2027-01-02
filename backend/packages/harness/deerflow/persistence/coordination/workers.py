@@ -2,13 +2,15 @@
 
 import json
 from collections import defaultdict
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
 from uuid import uuid4
 
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import case, func, or_, select, text
-from sqlalchemy.orm import aliased, load_only
+from sqlalchemy.orm import aliased, defer, load_only
 
 from deerflow.persistence.clock import db_now
 from deerflow.persistence.coordination.model import WAITING_FOR_CLARIFICATION, CoordinationInputRow, CoordinationTaskRow, TaskStatus
@@ -27,10 +29,38 @@ RUN_GRANT_METADATA = "_coordination_grant_id"
 WORKER_CHECKPOINT_RUN = "_coordination_checkpoint_run"
 WAKEUP_KEY_PREFIX = "coord-wakeup:"
 WAKEUP_PARENT_RUN_METADATA = "_coordination_parent_run_id"
+_RESUME_PENDING = "Worker interrupt resume is awaiting admission"
 WAITING_EXECUTIONS = ("waiting_for_input", WAITING_FOR_CLARIFICATION)
 TERMINAL_EXECUTIONS = frozenset({"success", "error", "stopped", "delivery_failed", "admission_failed", "superseded", "timeout", "interrupted"})
 WORKER_SHUTDOWN = "coordination_gateway_shutdown"
 INPUT_SOURCES = {"input": "task_api", "resume": "task_api", "chat": "worker_chat", "run-input": "run_input"}
+MAX_PREREQUISITE_BYTES = 8192
+
+
+class ArtifactHandoff(BaseModel):
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+
+    source_task_id: str = Field(min_length=1)
+    source_execution_id: str = Field(min_length=1)
+    artifact_id: str = Field(min_length=1)
+    source_path: str = Field(min_length=1)
+    size: int = Field(ge=0, le=MAX_PREREQUISITE_BYTES)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    last_read_execution_id: str | None = Field(default=None, min_length=1)
+
+
+class ArtifactHandoffError(TaskConflict):
+    """The requested snapshot is missing or no longer matches the plan."""
+
+
+def _handoff_decision(execution: Execution | None) -> dict | None:
+    if execution is None or "artifact_handoff" not in (execution.decision or {}):
+        return None
+    try:
+        binding = ArtifactHandoff.model_validate(execution.decision["artifact_handoff"])
+    except ValidationError:
+        return None
+    return {"artifact_handoff": binding.model_dump()}
 
 
 def is_interrupt_resume(execution) -> bool:
@@ -42,6 +72,10 @@ def is_interrupt_resume(execution) -> bool:
         resume_key = execution.resume_key
         frozen_input = execution.frozen_input
     return resume_key is not None and isinstance(frozen_input, dict) and "command" in frozen_input
+
+
+def _can_abort_resume(task, latest):
+    return task.status == TaskStatus.RUNNING and latest.epoch == task.execution_epoch and latest.status == "admitting" and latest.run_id is None and is_interrupt_resume(latest)
 
 
 async def bind_admitted_worker(session, thread_id, owner_id, key, run_id, *, grant_id=None):
@@ -78,6 +112,28 @@ async def bind_admitted_worker(session, thread_id, owner_id, key, run_id, *, gra
             raise ConflictError("Task run authorization is no longer current")
     execution.run_id = run_id
     execution.status = "running"
+    if not task.coordinator and execution.resume_key is None and "messages" in execution.frozen_input:
+        # Only a positive marker proves non-delivery. Older executions lack it.
+        execution.decision = {**(execution.decision or {}), "pending_start": True}
+
+
+def _consume_pending_start(execution: Execution, *, replaced: bool = False) -> bool:
+    """Retire only the start marker, preserving the pinned file and its read receipt."""
+    if not isinstance(execution.decision, dict) or execution.decision.get("pending_start") is not True:
+        return False
+    decision = execution.decision.copy()
+    del decision["pending_start"]
+    if replaced:
+        decision["replaced_before_start"] = True
+    execution.decision = decision or None
+    return True
+
+
+async def consume_worker_start(session, run_id):
+    """Consume the retry marker in the native pending-to-running transaction."""
+    execution = await session.scalar(select(Execution).filter_by(run_id=run_id).options(load_only(Execution.decision)).with_for_update())
+    if execution is not None:
+        _consume_pending_start(execution)
 
 
 def wakeup_run_key(task_id, event_key, attempt):
@@ -110,17 +166,28 @@ async def _has_newer_non_wakeup_parent_run(session, thread_id, owner, previous: 
     return await session.scalar(query) is not None
 
 
+async def _worker_wakeup_conflict(session, task, execution_id, kind) -> str | None:
+    """An unadmitted interrupt reply hides its pause until admission or rollback."""
+    latest = await session.scalar(CoordinationWorkerRepository._latest(task.id))
+    if latest is None or latest.epoch != task.execution_epoch:
+        return "Worker execution changed"
+    if _is_current_wakeup(task, latest, execution_id, kind):
+        return None
+    if kind == "waiting_for_input" and _can_abort_resume(task, latest) and latest.frozen_input.get("resumed_execution_id", execution_id) == execution_id:
+        paused = await session.get(Execution, execution_id)
+        if paused is not None and paused.task_id == task.id and paused.epoch == latest.epoch and paused.turn + 1 == latest.turn:
+            return _RESUME_PENDING
+    return "Background task update is no longer current"
+
+
 async def _wakeup_conflict(session, task, thread_id, execution_id, kind) -> str | None:
     """Admission and startup must observe the same worker and parent under lock."""
     from deerflow.persistence.thread_meta.model import ThreadMetaRow
 
     if task is None or task.parent_thread_id != thread_id or not _wakeup_pending(task, f"{execution_id}:{kind}"):
         return "Background task update is no longer pending"
-    latest = await session.scalar(CoordinationWorkerRepository._latest(task.id))
-    if latest is None or latest.epoch != task.execution_epoch:
-        return "Worker execution changed"
-    if not _is_current_wakeup(task, latest, execution_id, kind):
-        return "Background task update is no longer current"
+    if conflict := await _worker_wakeup_conflict(session, task, execution_id, kind):
+        return conflict
     thread = await session.scalar(select(ThreadMetaRow).filter_by(thread_id=thread_id, user_id=task.owner_id).with_for_update())
     if thread is None or thread.incarnation != task.wakeup_state.get("thread_incarnation"):
         return "Parent conversation changed"
@@ -145,11 +212,14 @@ async def bind_admitted_wakeup(session, thread_id, owner, key, run_id):
         raise ConflictError("Background task update attempt changed")
     if (previous_id := entry.get("run_id")) is not None:
         previous = await session.get(RunRow, previous_id)
-        if not _can_retry_unstarted_wakeup(previous) or await _has_newer_non_wakeup_parent_run(session, thread_id, owner, previous):
+        if not _can_retry_unstarted_wakeup(previous, entry) or await _has_newer_non_wakeup_parent_run(session, thread_id, owner, previous):
             raise ConflictError("Background task update already has a run")
+    _set_wakeup_entry(task, event_key, {"epoch": task.execution_epoch, "run_id": run_id, "attempt": attempt})
+
+
+def _set_wakeup_entry(task, event_key, entry):
     state = task.wakeup_state
-    linked = {"epoch": task.execution_epoch, "run_id": run_id, "attempt": attempt}
-    task.wakeup_state = {**state, "events": {**state["events"], event_key: linked}, "pending": True}
+    task.wakeup_state = {**state, "events": {**state["events"], event_key: entry}, "pending": True}
 
 
 async def consume_wakeup_for_start(session, thread_id, owner, key, run_id) -> bool:
@@ -164,6 +234,10 @@ async def consume_wakeup_for_start(session, thread_id, owner, key, run_id) -> bo
     if entry is None or entry.get("run_id") != run_id:
         return False
     conflict = await _wakeup_conflict(session, task, thread_id, execution_id, kind)
+    if conflict == _RESUME_PENDING:
+        # Interrupt this run without delivering. Keep its ID to fence retries against newer parent runs.
+        _set_wakeup_entry(task, event_key, {**entry, "deferred_by_resume": True})
+        return False
     _remove_wakeup(task, event_key)
     return conflict is None
 
@@ -177,10 +251,12 @@ def _next_wakeup_attempt(entry):
     return entry.get("attempt", -1) + 1
 
 
-def _can_retry_unstarted_wakeup(run: RunRow | None) -> bool:
+def _can_retry_unstarted_wakeup(run: RunRow | None, entry) -> bool:
     # A linked event survived the run's terminal transition because start_run
     # did not consume it. A durable user cancellation takes precedence.
-    return run is not None and run.cancel_action is None and (run.status == "error" or (run.status == "interrupted" and run.stop_reason == WORKER_SHUTDOWN))
+    if run is None or run.cancel_action is not None:
+        return False
+    return run.status == "error" or (run.status == "interrupted" and (run.stop_reason == WORKER_SHUTDOWN or entry.get("deferred_by_resume") is True))
 
 
 def _wakeup_pending(task, event_key):
@@ -408,11 +484,8 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
             task = await self._lookup(session, owner, task_id)
             if not _wakeup_pending(task, event_key):
                 return None
-            execution = await session.get(Execution, execution_id)
-            if execution is None or execution.task_id != task_id or execution.epoch != task.execution_epoch:
-                return None
-            latest = await session.scalar(self._latest(task_id))
-            if not _is_current_wakeup(task, latest, execution.id, kind):
+            execution = await session.scalar(self._latest(task_id))
+            if execution is None or execution.epoch != task.execution_epoch or not _is_current_wakeup(task, execution, execution_id, kind):
                 return None
             assignment = await session.get(Assignment, (task_id, execution.epoch))
             if assignment is None:
@@ -441,12 +514,16 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 run = await session.get(RunRow, run_id) if run_id is not None else None
                 if run is not None and run.status in ("pending", "running"):
                     return None
-                if run_id is None or _can_retry_unstarted_wakeup(run):
+                if run_id is None or _can_retry_unstarted_wakeup(run, entry):
                     parent = await latest_wakeup_parent_run(session, task.parent_thread_id, owner)
                     if parent is not None and parent.status in ("pending", "running"):
                         return None
                     if run_id is None or not await _has_newer_non_wakeup_parent_run(session, task.parent_thread_id, owner, run):
-                        return _next_wakeup_attempt(entry)
+                        conflict = await _worker_wakeup_conflict(session, task, *event_key.split(":"))
+                        if conflict == _RESUME_PENDING:
+                            return None
+                        if conflict is None:
+                            return _next_wakeup_attempt(entry)
             _remove_wakeup(task, event_key)
             return None
 
@@ -455,6 +532,8 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
             task = await self._lock_tree(session, owner, task_id)
             entry = _wakeup_entry(task, event_key)
             if entry is not None and _next_wakeup_attempt(entry) == attempt:
+                if await _worker_wakeup_conflict(session, task, *event_key.split(":")) == _RESUME_PENDING:
+                    return
                 _remove_wakeup(task, event_key)
 
     async def task_for_thread(self, thread_id):
@@ -527,10 +606,13 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
 
         def worker_view(task):
             assignment = assignments.get(task.id)
-            execution = _execution_view(executions.get(task.id), task)
+            latest = executions.get(task.id)
+            execution = _execution_view(latest, task)
             if execution is not None:
                 if detail:
                     execution["artifacts"] = refs[task.id]
+                    if handoff := _handoff_decision(latest):
+                        execution.update(handoff)
                 elif execution["result_text"] is not None:
                     execution["result_text"] = execution["result_text"][:600]
             return {"assignment": assignment.to_dict() if assignment else None, "execution": execution}
@@ -615,9 +697,13 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 raise TaskConflict("Task no longer accepts this execution")
             worker = await session.get(Assignment, (task_id, execution.epoch))
             root = task if task.root_id == task.id else await self._lookup(session, owner, task.root_id)
+            assignment = worker.to_dict()
+            if "artifact_handoff" in (execution.decision or {}) or (task.parent_id and (root.run_settings or {}).get("allow_artifact_handoff") is True):
+                if binding := await self._prerequisite_artifact(session, task, execution):
+                    assignment["artifact_handoff"] = binding
             # Pause identifiers bind replays in storage and are not graph input.
             frozen = {k: v for k, v in execution.frozen_input.items() if k not in ("resumed_execution_id", "resumed_interrupt_id")}
-            return worker.to_dict(), frozen, task.project_id, task.run_settings, root.channel_origin
+            return assignment, frozen, task.project_id, task.run_settings, root.channel_origin
 
     async def submit_task_decision(self, owner, task_id, execution_id, run_id, grant_id, tasks):
         if not 1 <= len(tasks) <= 8:
@@ -645,6 +731,9 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 key = item["key"]
                 if key in task_ids or any(dep not in task_ids for dep in item["depends_on"]):
                     raise TaskConflict("Task keys must be unique and dependencies must name earlier tasks")
+                if (source := item.get("artifact_from")) is not None:
+                    if (root.run_settings or {}).get("allow_artifact_handoff") is not True or source not in item["depends_on"]:
+                        raise TaskConflict("Artifact handoff requires opt-in and a direct dependency")
                 child_id = uuid4().hex
                 durable_key = sha256(f"{execution_id}:{key}".encode()).hexdigest()
                 children.append(
@@ -674,6 +763,89 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
             execution.decision = {"tasks": tasks, "task_ids": task_ids}
             _touch(root)
             return task_ids
+
+    async def _artifact_source(self, session, task) -> Execution | None:
+        root = await self._lookup(session, task.owner_id, task.root_id)
+        plan = await session.scalar(self._latest(root.id).options(load_only(Execution.decision, Execution.status, Execution.epoch, Execution.covered_seq)))
+        ids = _plan_ids(plan) or {}
+        if (
+            not root.coordinator
+            or (root.run_settings or {}).get("allow_artifact_handoff") is not True
+            or root.status != TaskStatus.RUNNING
+            or root.project_id != task.project_id
+            or task.parent_id != root.id
+            or task.id not in ids.values()
+            or plan is None
+            or plan.status != "running"
+            or plan.epoch != root.execution_epoch
+        ):
+            raise ArtifactHandoffError("Artifact handoff requires a current Coordinator plan")
+        item = next((item for item in plan.decision["tasks"] if ids.get(item["key"]) == task.id), None)
+        if item is None:
+            raise ArtifactHandoffError("Worker is missing from the current plan")
+        source_key = item.get("artifact_from")
+        if source_key is None:
+            return None
+        if plan.covered_seq != root.latest_input_seq:
+            raise ArtifactHandoffError("Artifact handoff requires a current Coordinator plan")
+        source_id = ids.get(source_key)
+        if source_key not in item["depends_on"] or source_id not in task.depends_on:
+            raise ArtifactHandoffError("Artifact source must be a direct dependency")
+        source_epoch = await session.scalar(select(CoordinationTaskRow.execution_epoch).filter_by(id=source_id, owner_id=task.owner_id, parent_id=root.id, root_id=root.id, project_id=task.project_id, status=TaskStatus.SUCCEEDED))
+        result = await session.scalar(self._latest(source_id).options(load_only(Execution.id, Execution.task_id, Execution.status, Execution.epoch)))
+        if source_epoch is None or result is None or result.status != "success" or result.epoch != source_epoch:
+            raise ArtifactHandoffError("Prerequisite delivery is unavailable")
+        return result
+
+    async def _prerequisite_artifact(self, session, task, execution) -> ArtifactHandoff | None:
+        result = await self._artifact_source(session, task)
+        if result is None:
+            if execution is not None and "artifact_handoff" in (execution.decision or {}):
+                raise ArtifactHandoffError("Unexpected prerequisite artifact")
+            return None
+        files = (await session.execute(select(Artifact.id, Artifact.path, Artifact.size, Artifact.sha256).filter_by(execution_id=result.id).limit(2))).all()
+        if not files:
+            raise ArtifactHandoffError("Prerequisite presented no files")
+        if len(files) != 1:
+            raise ArtifactHandoffError("Prerequisite presented multiple files. Present exactly one file.")
+        file = files[0]
+        if file.size > MAX_PREREQUISITE_BYTES:
+            raise ArtifactHandoffError(f"Prerequisite file exceeds {MAX_PREREQUISITE_BYTES} bytes")
+        try:
+            delivered = ArtifactHandoff(source_task_id=result.task_id, source_execution_id=result.id, artifact_id=file.id, source_path=file.path, sha256=file.sha256, size=file.size)
+            if execution is None:
+                return delivered
+            pinned = ArtifactHandoff.model_validate((execution.decision or {}).get("artifact_handoff"))
+        except ValidationError as exc:
+            raise ArtifactHandoffError("Missing or invalid prerequisite artifact binding") from exc
+        if pinned.model_copy(update={"last_read_execution_id": None}) != delivered:
+            raise ArtifactHandoffError("Prerequisite artifact does not match its delivery")
+        return pinned
+
+    async def read_prerequisite_artifact[T: (bytes, str)](self, owner: str, task_id: str, execution_id: str, run_id: str, grant_id: str, *, render: Callable[[bytes], T] = bytes) -> T:
+        async with self._write() as session:
+            task = await self._lock_tree(session, owner, task_id)
+            execution = await session.scalar(self._latest(task_id).options(defer(Execution.frozen_input)))
+            if task.status != TaskStatus.RUNNING or execution is None or execution.id != execution_id or execution.run_id != run_id or execution.epoch != task.execution_epoch or execution.status != "running":
+                raise PermissionError("Worker execution is no longer current")
+            grant = await session.get(Grant, task.root_id)
+            if not await _grant_matches(session, owner, grant, grant_id):
+                raise PermissionError("Worker authorization is no longer current")
+            worker = await session.get(Assignment, (task_id, execution.epoch))
+            run = await session.scalar(select(RunRow.metadata_json).filter_by(run_id=run_id, idempotency_key=RUN_KEY_PREFIX + execution_id, user_id=owner, thread_id=worker.thread_id, status="running", cancel_requested_at=None))
+            if not run or run.get(RUN_GRANT_METADATA) != grant_id:
+                raise PermissionError("Worker run is no longer authorized")
+            ref = await self._prerequisite_artifact(session, task, execution)
+            if ref is None:
+                raise PermissionError("No prerequisite artifact is bound to this worker")
+            query = select(Artifact.content).filter_by(id=ref.artifact_id, execution_id=ref.source_execution_id, size=ref.size, sha256=ref.sha256).where(func.length(Artifact.content) == ref.size)
+            content = await session.scalar(query)
+            if content is None or sha256(content).hexdigest() != ref.sha256:
+                raise ArtifactHandoffError("Prerequisite artifact does not match its delivery")
+            result = render(content)
+            receipt = ref.model_copy(update={"last_read_execution_id": execution_id})
+            execution.decision = {**execution.decision, "artifact_handoff": receipt.model_dump()}
+            return result
 
     async def list_artifacts(self, owner, task_id, *, limit, offset):
         async with self._sessions() as session:
@@ -756,10 +928,7 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                     result = results.get(dependency)
                     if result is not None and result.status == "success" and result.result_text:
                         messages.append({"role": "user", "content": f"Result from prerequisite task {dependency} ({objectives[dependency][:160]}):\n{result.result_text[:4000]}"})
-            inputs = await session.scalars(select(CoordinationInputRow).filter_by(task_id=task_id).where(CoordinationInputRow.sequence > previous).order_by(CoordinationInputRow.sequence).limit(8))
-            for item in inputs:
-                messages.append({"role": "user", "content": item.content})
-                previous = item.sequence
+            previous = await self._append_queued_inputs(session, task_id, previous, messages)
             frozen_input = {"messages": messages}
             if task.coordinator:
                 frozen_input["expected_revision"] = task.revision
@@ -769,13 +938,33 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 id=uuid4().hex,
                 task_id=task_id,
                 turn=execution.turn + 1 if execution else 1,
+                decision=_handoff_decision(execution),
                 epoch=task.execution_epoch,
                 covered_seq=previous,
                 frozen_input=frozen_input,
                 status="admitting",
             )
+            if execution.turn == 1 and task.parent_id and (task.run_settings or {}).get("allow_artifact_handoff") is True:
+                try:
+                    ref = await self._prerequisite_artifact(session, task, None)
+                except ArtifactHandoffError as exc:
+                    execution.status = "admission_failed"
+                    execution.result_text = str(exc)
+                    session.add(execution)
+                    await self._finish_locked(session, task, TaskStatus.FAILED, f"/api/coordination/tasks/{task.id}")
+                    return None
+                if ref:
+                    execution.decision = {"artifact_handoff": ref.model_dump()}
             session.add(execution)
         return worker.to_dict(), execution.to_dict(), task.project_id
+
+    @staticmethod
+    async def _append_queued_inputs(session, task_id, covered_seq, messages):
+        inputs = await session.scalars(select(CoordinationInputRow).filter_by(task_id=task_id).where(CoordinationInputRow.sequence > covered_seq).order_by(CoordinationInputRow.sequence).limit(8))
+        for item in inputs:
+            messages.append({"role": "user", "content": item.content})
+            covered_seq = item.sequence
+        return covered_seq
 
     async def _matching_clarification(self, session, task_id, request_id, content, execution_id, interrupt_id):
         receipt = await self._matching_input(session, task_id, request_id, content)
@@ -861,6 +1050,7 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 frozen_input=frozen_input,
                 status="admitting",
                 resume_key=key,
+                decision=_handoff_decision(previous),
             )
             session.add(execution)
         worker = await session.get(Assignment, (task.id, execution.epoch))
@@ -888,19 +1078,28 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 raise TaskConflict("Worker has no pending clarification" if clarification else "Worker has no pending interrupt")
             return turn
 
+    async def resumes_checkpoint_run(self, owner, task_id, execution, checkpoint_run):
+        """A retry can point to another failed reply before reaching the original pause."""
+        async with self._sessions() as session:
+            task = await self._lookup(session, owner, task_id)
+            while is_interrupt_resume(execution):
+                # Older replies only recorded the turn, which is unique within a task.
+                previous = await session.scalar(select(Execution).filter_by(task_id=task_id, epoch=task.execution_epoch, turn=execution["turn"] - 1, status="waiting_for_input"))
+                if previous is None or execution["frozen_input"].get("resumed_execution_id", previous.id) != previous.id:
+                    return False
+                if previous.run_id == checkpoint_run:
+                    return True
+                execution = previous.to_dict()
+            return False
+
     async def abort_unadmitted_resume(self, owner, task_id, execution_id):
         """Remove an interrupt-resume execution rejected before native run admission."""
         async with self._write() as session:
             task = await self._lock_tree(session, owner, task_id)
-            if task.status != TaskStatus.RUNNING:
-                return False
-            execution = await session.get(Execution, execution_id)
-            if execution is None or execution.task_id != task_id or execution.epoch != task.execution_epoch or execution.status != "admitting" or execution.run_id is not None or not is_interrupt_resume(execution):
-                return False
             latest = await session.scalar(self._latest(task_id))
-            if latest is None or latest.id != execution.id:
+            if latest is None or latest.id != execution_id or not _can_abort_resume(task, latest):
                 return False
-            await session.delete(execution)
+            await session.delete(latest)
             return True
 
     async def accept_chat(self, owner, task_id, *, key, content, question_execution, allow_reopen=False, reopen_grant=None):
@@ -924,7 +1123,7 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
             return None, receipt["sequence"], False
 
     async def recover_checkpoint(self, owner, task_id, execution_id, run_id, checkpoint_id):
-        """Freeze a single successor for a known stopped run and pinned checkpoint."""
+        """Freeze one successor from a checkpoint, planner replay or unstarted worker."""
         async with self._write() as session:
             task = await self._lock_tree(session, owner, task_id)
             previous = await session.scalar(self._latest(task_id))
@@ -934,11 +1133,23 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 return False
             if task.coordinator and task.revision != previous.frozen_input["expected_revision"]:
                 return False
+            covered_seq = previous.covered_seq
             if task.coordinator:
                 # Replays share the first admission's message IDs, including
                 # for executions that started before a replay key was stored.
                 planner_input_key = previous.frozen_input.get("planner_input_key", RUN_KEY_PREFIX + previous.id)
                 frozen_input = {**previous.frozen_input, "planner_input_key": planner_input_key}
+            elif checkpoint_id is None:
+                run = await session.get(RunRow, run_id)
+                if run is None or run.status not in ("interrupted", "error") or run.cancel_action is not None or run.cancel_requested_at is not None:
+                    return False
+                # Only the successor can consume these inputs. Retire the
+                # predecessor's receipts in the same transaction as the handoff.
+                if not _consume_pending_start(previous, replaced=True):
+                    return False
+                messages = list(previous.frozen_input["messages"])
+                covered_seq = await self._append_queued_inputs(session, task_id, covered_seq, messages)
+                frozen_input = {**previous.frozen_input, "messages": messages}
             else:
                 frozen_input = {"checkpoint_id": checkpoint_id, **({"collect_result": True} if previous.frozen_input.get("collect_result") else {})}
             previous.status = "interrupted"
@@ -948,14 +1159,15 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                     task_id=task_id,
                     turn=previous.turn + 1,
                     epoch=previous.epoch,
-                    covered_seq=previous.covered_seq,
+                    covered_seq=covered_seq,
+                    decision=_handoff_decision(previous),
                     frozen_input=frozen_input,
                     status="admitting",
                 )
             )
             return True
 
-    async def settle(self, owner, task_id, execution_id, run_id, status, artifacts, *, result_text=None, pause_kind=None):
+    async def settle(self, owner, task_id, execution_id, run_id, status, artifacts, *, result_text=None, pause_kind=None, orphaned=False):
         async with self._write() as session:
             task = await self._lock_tree(session, owner, task_id)
             execution = await session.get(Execution, execution_id)
@@ -980,12 +1192,13 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                     if execution.covered_seq < task.latest_input_seq:
                         execution.status = "superseded"
                     else:
-                        execution.decision = {"pause_kind": "clarification"}
+                        execution.decision = {**(execution.decision or {}), "pause_kind": "clarification"}
                 if _waiting(execution):
                     self._record_wakeup(task, execution, "waiting_for_input")
                 _touch(task)
                 return True
-            if execution.covered_seq < task.latest_input_seq:
+            # Queued text cannot replace a worker interrupted without a safe continuation.
+            if execution.covered_seq < task.latest_input_seq and (task.coordinator or (status != "interrupted" and not orphaned)):
                 execution.status = "superseded"
                 return True
             worker = await session.get(Assignment, (task_id, task.execution_epoch))
@@ -1016,7 +1229,12 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
 
     @staticmethod
     def _admitted_run(task_id, sequence):
-        return select(Execution.run_id).where(Execution.task_id == task_id, Execution.covered_seq >= sequence, Execution.run_id.is_not(None)).order_by(Execution.turn).limit(1)
+        return (
+            select(Execution.run_id)
+            .where(Execution.task_id == task_id, Execution.covered_seq >= sequence, Execution.run_id.is_not(None), Execution.decision["replaced_before_start"].as_boolean().is_not(True))
+            .order_by(Execution.turn)
+            .limit(1)
+        )
 
     async def list_worker_inputs(self, owner, task_id, *, after, limit):
         async with self._sessions() as session:
@@ -1043,7 +1261,7 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
             results = [(row.to_dict(), run) for row, run in (await session.execute(query)).all() if row.request_id.count(":") >= 2]
             execution = await session.scalar(self._latest(task_id))
             active = execution.run_id if task.status == TaskStatus.RUNNING and execution and execution.status == "running" else None
-            return list(reversed(results)), active, task.status in (TaskStatus.CANCELLING, TaskStatus.CANCELLED)
+            return list(reversed(results)), active, task.status
 
     async def run_for_input(self, owner, task_id, sequence):
         async with self._sessions() as session:

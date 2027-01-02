@@ -3,6 +3,7 @@
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
+from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -580,6 +581,7 @@ async def test_delegation_inherits_parent_identity_including_durable_recovery(ag
     config_path.write_text(env.config.extensions.model_dump_json(by_alias=True), encoding="utf-8")
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(config_path))
     reset_extensions_config()
+    monkeypatch.setattr(import_module("deerflow.tools.builtins.task_tool"), "_SUBAGENT_POLL_INTERVAL_SECONDS", 0.01)
     observed = []
 
     class ChildModel(FakeToolCallingModel):

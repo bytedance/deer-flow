@@ -19,6 +19,7 @@ from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, create_model
 
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
+from deerflow.agents.middlewares.turn_budget_middleware import inheritable_recursion_limit
 from deerflow.authz.principal import normalize_authz_attributes
 from deerflow.config.subagent_batches_config import MAX_ITEMS_PER_BATCH_CEILING
 from deerflow.config.tool_output_config import ToolOutputConfig
@@ -429,7 +430,7 @@ async def batch_task(
         continuation_context = {
             "goal": {key: goal.get(key) for key in ("created_at", "status", "objective")} if isinstance(goal, dict) else None,
             "context": {**(runtime.config.get("configurable") or {}), **context},
-            "config": {"recursion_limit": runtime.config["recursion_limit"]} if "recursion_limit" in runtime.config else {},
+            "config": inheritable_recursion_limit(runtime),
         }
         if metadata.get("model_name"):
             continuation_context["context"]["model_name"] = metadata["model_name"]

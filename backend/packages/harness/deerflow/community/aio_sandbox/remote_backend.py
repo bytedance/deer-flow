@@ -399,6 +399,11 @@ class RemoteSandboxBackend(SandboxBackend):
     def provisioner_url(self) -> str:
         return self._provisioner_url
 
+    @property
+    def api_key(self) -> str:
+        """Return the provisioner API key as normalized for request headers."""
+        return self._api_key
+
     def _auth_headers(self) -> dict[str, str]:
         return {"X-API-Key": self._api_key} if self._api_key else {}
 

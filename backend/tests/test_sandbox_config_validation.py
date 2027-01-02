@@ -1491,3 +1491,18 @@ class _ClassOnlyDouble:
 def test_invalid_root_inputs_and_use_raise_sandbox_config_validation_error(bad_cfg):
     with pytest.raises(SandboxConfigValidationError):
         resolve_and_validate_sandbox_config(bad_cfg)
+
+
+def test_spec_mock_raises_validation_error_and_unrelated_class_attrs_are_ignored():
+    from unittest.mock import MagicMock
+
+    spec_mock = MagicMock(spec=SandboxConfig)
+    with pytest.raises(SandboxConfigValidationError):
+        resolve_and_validate_sandbox_config(spec_mock)
+
+    class _StubWithUnrelatedClassAttrs:
+        use = "local"
+        logger = logging.getLogger("test.unrelated")
+        DEBUG = True
+
+    assert resolve_and_validate_sandbox_config(_StubWithUnrelatedClassAttrs()) == resolve_and_validate_sandbox_config(SandboxConfig(use="local"))

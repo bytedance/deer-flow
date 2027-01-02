@@ -73,10 +73,12 @@ async function createSidecarThreadRequest({
 export async function findLatestSidecarThread({
   parentThreadId,
   isMock,
+  signal,
   apiClient = getAPIClient(isMock) as SidecarThreadSearchClient,
 }: {
   parentThreadId: string;
   isMock?: boolean;
+  signal?: AbortSignal;
   apiClient?: SidecarThreadSearchClient;
 }): Promise<AgentThread | null> {
   const response = await apiClient.threads.search({
@@ -88,6 +90,7 @@ export async function findLatestSidecarThread({
     offset: 0,
     sortBy: "updated_at",
     sortOrder: "desc",
+    signal,
   });
 
   return (

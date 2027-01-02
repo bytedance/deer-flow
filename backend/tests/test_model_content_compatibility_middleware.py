@@ -74,6 +74,15 @@ def _run_sync(middleware: ModelContentCompatibilityMiddleware, request: ModelReq
     return seen[0]
 
 
+def _run_tool_turn(content, model=None, *, supports_vision: bool | None = None) -> tuple[ModelRequest, ModelRequest, ToolMessage]:
+    """Run the middleware over a user message, tool call and tool result."""
+    result = _tool_message(content)
+    call = AIMessage(content="", tool_calls=[{"name": "some_tool", "args": {}, "id": result.tool_call_id}])
+    request = _model_request([HumanMessage(content="Run the tool"), call, result], model=model)
+    prepared = _run_sync(ModelContentCompatibilityMiddleware(supports_vision=supports_vision), request)
+    return request, prepared, result
+
+
 async def _run_async(middleware: ModelContentCompatibilityMiddleware, request: ModelRequest) -> ModelRequest:
     """Run awrap_model_call with a capturing handler; return the request the model would see."""
     seen: list[ModelRequest] = []
@@ -1255,3 +1264,128 @@ def test_empty_mcp_result_does_not_break_a_chat_completions_thread():
     assert [message.content for message in stored] == [[], []]
     sent = [message["content"] for message in payloads[-1]["messages"] if message["role"] == "tool"]
     assert sent == [_EMPTY_RESULT_NOTE] * 2
+
+
+@pytest.mark.parametrize(
+    "caption",
+    [
+        pytest.param("Revenue chart", id="string"),
+        pytest.param(None, id="none"),
+        pytest.param(123, id="int"),
+        pytest.param(["a"], id="list"),
+    ],
+)
+@pytest.mark.parametrize("kind", ["chat-completions", "responses"])
+def test_captioned_image_is_split_for_openai_and_stored_unchanged(kind, caption):
+    """A ``text`` caption on an image selects LangChain's data-block converter, which rejects ``source``."""
+    image = {"type": "image", "source": {"type": "url", "url": "https://example.com/chart.png"}, "text": caption}
+    content = [{"type": "text", "text": "Chart ready"}, image]
+    model = _chat_model(kind)
+
+    _, prepared, result = _run_tool_turn(content, model, supports_vision=True)
+
+    payload = model._get_request_payload(prepared.messages)
+    expected_caption = ["Revenue chart"] if isinstance(caption, str) else []
+    if kind == "responses":
+        (output,) = [item["output"] for item in payload["input"] if item.get("type") == "function_call_output"]
+        assert {"type": "input_image", "image_url": "https://example.com/chart.png"} in output
+        texts = [part["text"] for part in output if part.get("type") == "input_text"]
+        expected_texts = ["Chart ready", *expected_caption]
+        assert len(texts) == len(expected_texts)
+        assert set(texts) == set(expected_texts)
+    else:
+        assert [m["role"] for m in payload["messages"]] == ["user", "assistant", "tool", "user"]
+        texts = [part["text"] for part in payload["messages"][2]["content"] if part.get("type") == "text"]
+        expected_texts = ["Chart ready", "[Image 1: attached in the next user message]", *expected_caption]
+        assert len(texts) == len(expected_texts)
+        assert set(texts) == set(expected_texts)
+        assert {"type": "image_url", "image_url": {"url": "https://example.com/chart.png"}} in payload["messages"][3]["content"]
+    assert result.content == content
+
+
+@pytest.mark.parametrize(
+    ("url", "expected_placeholder"),
+    [
+        pytest.param("ui://weather-app/chart", "[Resource (image/png) available at ui://weather-app/chart]", id="ui-scheme"),
+        pytest.param("http://[invalid", "[Resource (image/png)]", id="malformed-url"),
+    ],
+)
+def test_captioned_image_with_unfetchable_url_still_downgrades_to_placeholder(url, expected_placeholder):
+    """Splitting a caption must not bypass the image URL scheme validation."""
+    image = {"type": "image", "url": url, "mime_type": "image/png", "text": "caption"}
+    model = _chat_model("chat-completions")
+
+    _, prepared, result = _run_tool_turn([image], model, supports_vision=True)
+
+    assert prepared.messages[2].content == [
+        {"type": "text", "text": expected_placeholder},
+        {"type": "text", "text": "caption"},
+    ]
+    payload = model._get_request_payload(prepared.messages)
+    assert [m["role"] for m in payload["messages"]] == ["user", "assistant", "tool"]
+    assert all(part.get("type") == "text" for part in payload["messages"][2]["content"])
+    assert result.content == [image]
+
+
+def test_captioned_image_split_keeps_every_other_key():
+    image = {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}, "text": "caption", "id": "img-1"}
+    empty_caption = {"type": "image_url", "image_url": {"url": "https://example.com/b.png"}, "text": ""}
+
+    _, prepared, _ = _run_tool_turn([image, empty_caption])
+
+    assert prepared.messages[2].content == [
+        {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}, "id": "img-1"},
+        {"type": "text", "text": "caption"},
+        {"type": "image_url", "image_url": {"url": "https://example.com/b.png"}},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("block", "expected_text"),
+    [
+        pytest.param({"type": "text-plain", "text": "Quarterly notes", "mime_type": "text/plain"}, "Quarterly notes", id="inline"),
+        pytest.param({"type": "text-plain", "url": "https://example.com/notes.txt", "mime_type": "text/plain"}, "[Resource (text/plain) available at https://example.com/notes.txt]", id="url"),
+        pytest.param({"type": "text-plain", "base64": "aGVsbG8=", "mime_type": "text/plain"}, "[Resource (text/plain)]", id="base64"),
+        pytest.param({"type": "text-plain", "file_id": "file-123", "mime_type": "text/plain"}, "[Resource (text/plain)]", id="file-id"),
+    ],
+)
+@pytest.mark.parametrize("kind", ["chat-completions", "responses"])
+def test_plaintext_document_is_normalized_for_openai(kind, block, expected_text):
+    model = _chat_model(kind)
+
+    _, prepared, result = _run_tool_turn([block], model)
+
+    assert prepared.messages[2].content == [{"type": "text", "text": expected_text}]
+    payload = model._get_request_payload(prepared.messages)
+    assert expected_text in str(payload)
+    assert result.content == [block]
+
+
+def test_plaintext_document_is_kept_natively_for_anthropic():
+    from langchain_anthropic import ChatAnthropic
+    from langchain_anthropic.chat_models import _format_messages
+
+    document = {"type": "text-plain", "text": "Quarterly notes", "mime_type": "text/plain", "title": "Q4"}
+    model = ChatAnthropic(model="claude-sonnet-4-20250514", api_key="synthetic-test-key")
+
+    request, prepared, result = _run_tool_turn([document], model)
+
+    assert prepared is request
+    _, formatted = _format_messages(prepared.messages)
+    assert formatted[-1]["content"][0]["content"] == [{"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "Quarterly notes"}, "title": "Q4"}]
+    assert result.content == [document]
+
+
+def test_plaintext_document_becomes_text_for_gemini():
+    from langchain_google_genai import ChatGoogleGenerativeAI
+    from langchain_google_genai.chat_models import _parse_chat_history
+
+    document = {"type": "text-plain", "text": "Quarterly notes", "mime_type": "text/plain"}
+    model = ChatGoogleGenerativeAI(model="gemini-2.5-flash", google_api_key="synthetic-test-key")
+
+    _, prepared, result = _run_tool_turn([document], model)
+
+    assert prepared.messages[2].content == [{"type": "text", "text": "Quarterly notes"}]
+    _, history = _parse_chat_history(prepared.messages)
+    assert history[-1].parts[0].function_response.response == {"output": [{"type": "text", "text": "Quarterly notes"}]}
+    assert result.content == [document]

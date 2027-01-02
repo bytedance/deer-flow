@@ -16,29 +16,30 @@ def make_tool(name="aaa_tool", description="ordinary"):
     return StructuredTool.from_function(lambda: None, name=name, description=description)
 
 
-@pytest.mark.parametrize("mode", ["name", "valid_name", "description", "required"])
-def test_pathological_regex_finishes_in_isolated_process(mode):
+def test_pathological_regex_finishes_in_isolated_process():
     # Allow cold imports on shared runners; the regex work still has a 100 ms
-    # budget. A process deadline protects pytest if the engine regresses.
+    # budget. A process deadline protects pytest if the engine regresses. One
+    # child runs every mode so the import is paid once.
+    modes = ["name", "valid_name", "description", "required"]
     script = """
 import sys
 from langchain_core.tools import StructuredTool
 from deerflow.tools.builtins.tool_search import DeferredToolCatalog
-mode = sys.argv[1]
-name = 'a' * 10000 + ('_' if mode == 'valid_name' else '!') if mode in ('name', 'valid_name') else 'aaa_tool'
-description = 'a' * 10000 + '!' if mode in ('description', 'required') else 'ordinary'
-tool = StructuredTool.from_function(lambda: None, name=name, description=description)
-catalog = DeferredToolCatalog((tool,))
-query = '+aaa (a+)+$' if mode == 'required' else '(a+)+$'
-try:
-    catalog.search(query)
-except ValueError as exc:
-    assert 'budget' in str(exc).lower(), str(exc)
-print('finished')
+for mode in sys.argv[1:]:
+    name = 'a' * 10000 + ('_' if mode == 'valid_name' else '!') if mode in ('name', 'valid_name') else 'aaa_tool'
+    description = 'a' * 10000 + '!' if mode in ('description', 'required') else 'ordinary'
+    tool = StructuredTool.from_function(lambda: None, name=name, description=description)
+    catalog = DeferredToolCatalog((tool,))
+    query = '+aaa (a+)+$' if mode == 'required' else '(a+)+$'
+    try:
+        catalog.search(query)
+    except ValueError as exc:
+        assert 'budget' in str(exc).lower(), f'{mode}: {exc}'
+    print(mode, flush=True)
 """
-    result = subprocess.run([sys.executable, "-c", script, mode], capture_output=True, text=True, timeout=30, check=False)
+    result = subprocess.run([sys.executable, "-c", script, *modes], capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stderr
-    assert "finished" in result.stdout
+    assert result.stdout.split() == modes
 
 
 @pytest.mark.parametrize("query", ["a" * (MAX_REGEX_PATTERN_CHARS + 1), "+aaa " + "a" * (MAX_REGEX_PATTERN_CHARS + 1)])

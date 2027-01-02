@@ -20,7 +20,11 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.gateway.coordination_workers import CoordinationWorkers
 from deerflow import coordination_runtime
-from deerflow.agents.middlewares.dynamic_context_middleware import DynamicContextMiddleware
+from deerflow.agents.middlewares.dynamic_context_middleware import (
+    DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY,
+    DynamicContextMiddleware,
+    _request_only_context_fingerprint,
+)
 from deerflow.agents.middlewares.input_sanitization_middleware import InputSanitizationMiddleware
 from deerflow.agents.middlewares.pii_redaction_middleware import PiiRedactionMiddleware
 from deerflow.config.pii_redaction_config import PiiRedactionConfig
@@ -39,11 +43,12 @@ def _human(*ids):
     )
 
 
-def _request(messages, *, runtime=None):
+def _request(messages, *, runtime=None, state=None):
     return ModelRequest(
         model=GenericFakeChatModel(messages=iter([])),
         messages=messages,
         runtime=runtime or Runtime(context={"thread_id": "parent", "user_id": "owner", "run_id": "run"}),
+        state=state,
     )
 
 
@@ -176,6 +181,32 @@ async def test_middleware_reuses_redacted_worker_snapshot_across_tool_steps(monk
     await middleware.awrap_model_call(original.override(runtime=Runtime(context={**original.runtime.context, "run_id": "new-run"})), handler)
     assert _entries(received[2].messages[0])[0]["title"] == "Later status"
     assert service.background_view.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_worker_references_before_a_response_chain_replay_history(monkeypatch):
+    monkeypatch.setattr(coordination_runtime, "_runtime", SimpleNamespace(background_view=AsyncMock(return_value=_worker_view("task"))))
+    middleware = DynamicContextMiddleware(memory_enabled=False)
+    received = []
+
+    async def handler(request):
+        received.append(list(request.messages))
+        return ModelResponse(result=[AIMessage(content="done")])
+
+    user = _human("task")
+    tool_call = AIMessage(content="Checking", tool_calls=[{"name": "check", "args": {}, "id": "call-1"}], response_metadata={"id": "resp_1"})
+    request = _request([user, tool_call, ToolMessage(content="ok", tool_call_id="call-1")])
+
+    await middleware.awrap_model_call(request, handler)
+
+    delivered = received[0]
+    worker = next(message for message in delivered if read_provenance(message) and read_provenance(message).producer_kind == "dynamic_context_worker_references")
+    delivered_ai = next(message for message in delivered if isinstance(message, AIMessage))
+    assert delivered.index(worker) < delivered.index(delivered_ai)
+    assert delivered_ai.id == tool_call.id
+    assert "id" not in delivered_ai.response_metadata
+    assert tool_call.response_metadata == {"id": "resp_1"}
+    assert all(message.response_metadata.get("id") != "resp_1" for message in delivered if isinstance(message, AIMessage))
 
 
 @pytest.mark.parametrize("reason", ["subagent", "worker-thread", "no-thread", "coordination_wakeup", "schedule", "history", "no-reference", "hidden"])
@@ -463,6 +494,99 @@ def _clarification(request_id, *, reply_id=None):
         },
     )
     return [prompt, receipt, reply]
+
+
+@pytest.mark.asyncio
+async def test_worker_reference_rewrite_before_response_chain_replays_through_responses_transport(monkeypatch):
+    monkeypatch.setattr(coordination_runtime, "_runtime", SimpleNamespace(background_view=AsyncMock(return_value=_worker_view("task"))))
+    payloads = []
+
+    def respond(request):
+        assert request.url.path == "/v1/responses"
+        payloads.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "resp_2",
+                "object": "response",
+                "model": "gpt-4.1",
+                "created_at": 0,
+                "status": "completed",
+                "output": [{"type": "message", "id": "msg_2", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Done", "annotations": []}]}],
+            },
+        )
+
+    history = [
+        HumanMessage(id="question", content="Check @Build and remember @Build", additional_kwargs={"worker_references": [_selection("task", 6)]}),
+        *_clarification("follow-up"),
+    ]
+    history[1].response_metadata = {"id": "resp_1"}
+    history[-1].content = "Staging [worker_ref_1]"
+    middleware = DynamicContextMiddleware(memory_enabled=False)
+    assembled_messages = []
+
+    async def probe_handler(request):
+        assembled_messages.extend(request.messages)
+
+    await middleware.awrap_model_call(_request(history), probe_handler)
+    # Match the post-worker fingerprint so only the pre-boundary rewrite forces
+    # replay; removing that check would keep the continuation.
+    state = {
+        "messages": history,
+        DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY: {"resp_1": _request_only_context_fingerprint(assembled_messages)},
+    }
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", http_async_client=client, use_responses_api=True, use_previous_response_id=True)
+
+        async def handler(request):
+            return await model.ainvoke(request.messages)
+
+        await middleware.awrap_model_call(_request(history, state=state), handler)
+
+    payload = payloads[0]
+    assert "previous_response_id" not in payload
+
+    def input_text(item):
+        content = item.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return "".join(block.get("text", "") for block in content if isinstance(block, dict))
+        return ""
+
+    texts = [input_text(item) for item in payload["input"]]
+    assert any("@Build[worker_ref_2] and remember @Build" in text for text in texts)
+    data_text = next(text for text in texts if "Runtime-verified background worker references" in text)
+    entries = json.loads(data_text.split("\n", 1)[1])
+    assert [entry["ref_key"] for entry in entries] == ["worker_ref_2"]
+    assert history[0].content == "Check @Build and remember @Build"
+    assert history[1].response_metadata == {"id": "resp_1"}
+
+
+@pytest.mark.asyncio
+async def test_worker_reference_noop_keeps_continuation_with_matching_fingerprint():
+    middleware = DynamicContextMiddleware(memory_enabled=False)
+    ai = AIMessage(content="old reply", id="a-1", response_metadata={"id": "resp_1"})
+    history = [
+        HumanMessage(id="question", content="Plain question without references"),
+        ai,
+        HumanMessage(content="follow-up"),
+    ]
+    state = {
+        "messages": history,
+        DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY: {"resp_1": _request_only_context_fingerprint(history)},
+    }
+    captured = []
+
+    async def handler(request):
+        captured.extend(request.messages)
+
+    await middleware.awrap_model_call(_request(history, state=state), handler)
+
+    delivered_ai = next(message for message in captured if isinstance(message, AIMessage))
+    assert delivered_ai is ai
+    assert ai.response_metadata == {"id": "resp_1"}
 
 
 @pytest.mark.parametrize("scenario", ["linked", "chained", "unlinked", "unlinked-chain", "completed", "completed-before-reply", "new-turn", "other-turn-receipt"])

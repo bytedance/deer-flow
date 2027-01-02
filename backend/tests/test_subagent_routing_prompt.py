@@ -7,7 +7,7 @@ from deerflow.tools.builtins.task_tool import task_tool
 
 
 def _build_section(monkeypatch, names: list[str] | None = None, max_concurrent: int = 3) -> str:
-    monkeypatch.setattr(prompt_module, "get_available_subagent_names", lambda: names or ["general-purpose"])
+    monkeypatch.setattr(prompt_module, "get_available_subagent_names", lambda *, app_config=None, allowed_subagents=None: names or ["general-purpose"])
     return prompt_module._build_subagent_section(max_concurrent)
 
 
@@ -27,7 +27,7 @@ def test_routing_requires_clear_net_benefit(monkeypatch) -> None:
 
 
 def test_durable_batch_guidance_allows_only_explicit_prerequisites(monkeypatch) -> None:
-    monkeypatch.setattr(prompt_module, "get_available_subagent_names", lambda: ["general-purpose"])
+    monkeypatch.setattr(prompt_module, "get_available_subagent_names", lambda *, app_config=None, allowed_subagents=None: ["general-purpose"])
     section = prompt_module._build_subagent_section(3, batch_enabled=True)
     assert "depends_on" in section
     assert "must not depend on another item's output" not in section

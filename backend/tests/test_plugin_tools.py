@@ -408,7 +408,7 @@ async def test_artifact_mode_propagates_caller_cancellation(installed):
     graph, tool = _tool_graph(plugin, replace(plugin.tools[0], handler=handler, response_format="content_and_artifact"))
     task = asyncio.create_task(_call_tool(graph, tool))
     try:
-        await asyncio.wait_for(entered.wait(), 2)
+        await asyncio.wait_for(entered.wait(), 10)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

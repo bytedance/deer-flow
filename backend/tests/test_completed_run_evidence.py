@@ -583,7 +583,7 @@ async def test_answered_ack_lets_paused_worker_finish_committed_terminal(evidenc
     worker = asyncio.create_task(finalize_paused_worker())
     paused.task = worker
     try:
-        await asyncio.wait_for(terminal_committed.wait(), 1)
+        await asyncio.wait_for(terminal_committed.wait(), 10)
         answer = await manager.mark_approval_answered(paused.thread_id)
         assert answer is not None
         assert paused.status == RunStatus.success

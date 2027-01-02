@@ -359,6 +359,19 @@ def install_jina_fetch_transport(monkeypatch):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("body", ["undefined", "undefined is a JavaScript primitive."])
+async def test_web_fetch_reader_envelope(install_jina_fetch_transport, body):
+    url = "https://example.com/report.pdf"
+    envelope = f"Title: report.pdf\n\nURL Source: {url}\n\nPublished Time: Thu, 19 Mar 2026 08:18:06 GMT\n\nMarkdown Content:\n{body}\n"
+    install_jina_fetch_transport(lambda _: httpx.Response(200, text=envelope))
+    result = await web_fetch_tool.ainvoke(url)
+    if body == "undefined":
+        assert result == "Error: Jina API returned empty response"
+    else:
+        assert body in result
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("http_status", "body", "expected_status", "expected_category"),
     [

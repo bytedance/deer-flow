@@ -77,7 +77,7 @@ async def test_conservative_launch_waits_for_committed_dispatch_intent(execution
     repository.mark_item_dispatch_started.side_effect = commit
     task = asyncio.create_task(service._execute_item(item, lease_owner="claim-1"))
     try:
-        await asyncio.wait_for(entered.wait(), 2)
+        await asyncio.wait_for(entered.wait(), 10)
         executor.execute_async.assert_not_called()
     finally:
         release.set()
@@ -116,7 +116,7 @@ async def test_dispatch_commit_rechecks_the_skill_view_before_launch(execution, 
     repository.mark_item_dispatch_started.side_effect = commit
     task = asyncio.create_task(service._execute_item(item, lease_owner="claim-1"))
     try:
-        await asyncio.wait_for(entered.wait(), 2)
+        await asyncio.wait_for(entered.wait(), 10)
         executor.execute_async.assert_not_called()
         # Both acquisition and the post-assembly authorization check ran before
         # entering the database wait, using the same owner as the marker.
@@ -154,7 +154,7 @@ async def test_shutdown_during_dispatch_commit_does_not_launch_or_requeue(execut
     repository.mark_item_dispatch_started.side_effect = commit
     task = asyncio.create_task(service._execute_item(item, lease_owner="claim-1"))
     try:
-        await asyncio.wait_for(entered.wait(), 2)
+        await asyncio.wait_for(entered.wait(), 10)
     finally:
         service._stop.set()
         if cancel_during_commit:

@@ -10,7 +10,7 @@ from typing import Annotated, Any
 from deerflow_extension_api.agent_runs import AgentRunError
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, field_validator, model_validator
 
 from app.gateway.authz import require_permission
 from app.gateway.coordination_workers import worker_context, worker_error
@@ -31,6 +31,7 @@ class WorkerRunSettings(BaseModel):
     recursion_limit: int | None = Field(default=None, strict=True, ge=1)
     thinking_enabled: StrictBool | None = None
     is_plan_mode: StrictBool | None = None
+    allow_artifact_handoff: StrictBool | None = None
 
 
 class CreateWorkerTask(BaseModel):
@@ -40,6 +41,12 @@ class CreateWorkerTask(BaseModel):
     project_id: str | None = Field(default=None, min_length=1, max_length=64)
     coordinator: StrictBool = False
     run: WorkerRunSettings | None = None
+
+    @model_validator(mode="after")
+    def validate_artifact_handoff(self):
+        if self.run and self.run.allow_artifact_handoff and not self.coordinator:
+            raise ValueError("Artifact handoff requires a coordinator")
+        return self
 
 
 class WorkerTaskSummary(BaseModel):

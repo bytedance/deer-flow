@@ -12,7 +12,11 @@ import type { ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/core/i18n/hooks";
-import { briefReason, formatTaskTime } from "@/core/scheduled-tasks/format";
+import {
+  briefReason,
+  formatStoredTime,
+  formatTaskTime,
+} from "@/core/scheduled-tasks/format";
 import type { TaskOutcome } from "@/core/scheduled-tasks/goal-outcome";
 import type { ScheduledTask } from "@/core/scheduled-tasks/types";
 import { cn } from "@/lib/utils";
@@ -84,7 +88,7 @@ export function TaskOutcomeNotice({
   resumeDisabled,
 }: {
   outcome: TaskOutcome;
-  task: Pick<ScheduledTask, "assistant_id">;
+  task: ScheduledTask;
   timeZone: string;
   onEditGoal: () => void;
   onResume: () => void;
@@ -93,8 +97,6 @@ export function TaskOutcomeNotice({
 }) {
   const { t, locale } = useI18n();
   const st = t.scheduledTasks;
-  const time = (iso: string) =>
-    formatTaskTime(iso, { timeZone, locale, labels: st.time });
   // Mid-sentence: "yesterday 20:22", not "Yesterday 20:22".
   const inlineTime = (iso: string) =>
     formatTaskTime(iso, { timeZone, locale, labels: st.timeInline });
@@ -173,7 +175,9 @@ export function TaskOutcomeNotice({
           title={
             outcome.kind === "limitReached"
               ? fill(st.notice.limitTitle, { max: outcome.max })
-              : fill(st.notice.endTitle, { time: time(outcome.endAt) })
+              : fill(st.notice.endTitle, {
+                  time: formatStoredTime(task, "end_at", locale, st.time),
+                })
           }
           body={
             outcome.kind === "limitReached"

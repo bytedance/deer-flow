@@ -1845,7 +1845,7 @@ async def test_sandbox_business_routes_run_k8s_client_off_event_loop_thread(
 ) -> None:
     fake_core_v1 = _RecordingCoreV1(
         event_loop_thread_id=threading.get_ident(),
-        ready_after_service_reads={"sandbox-new": 3},
+        ready_after_service_reads={"sandbox-new": 2},
     )
     monkeypatch.setattr(provisioner_module, "core_v1", fake_core_v1)
     monkeypatch.setattr(provisioner_module, "PROVISIONER_API_KEY", "test-secret")

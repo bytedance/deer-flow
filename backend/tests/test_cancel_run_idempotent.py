@@ -15,9 +15,10 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
-from _router_auth_helpers import make_authed_test_app
+from _router_auth_helpers import call_unwrapped, make_authed_test_app
 from fastapi.testclient import TestClient
 
 from app.gateway.routers import thread_runs
@@ -497,3 +498,71 @@ class TestRollbackRetryRequiresLiveExecutor:
 
         retry = client.post(url, params={"action": "rollback"})
         assert retry.status_code == 202, retry.text
+
+
+async def _start_cancel_wait(endpoint):
+    """Exercise both wait routes with a real manager and a gated worker."""
+    mgr = RunManager()
+    record = await mgr.create(THREAD_ID)
+    await mgr.set_status(record.run_id, RunStatus.running)
+    started = asyncio.Event()
+    finalizing = asyncio.Event()
+    release = asyncio.Event()
+    finalized = asyncio.Event()
+
+    async def worker():
+        try:
+            started.set()
+            await asyncio.Event().wait()
+        finally:
+            finalizing.set()
+            await release.wait()
+            finalized.set()
+
+    record.task = asyncio.create_task(worker())
+    await started.wait()
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(run_manager=mgr, stream_bridge=MemoryStreamBridge())), state=SimpleNamespace())
+    if endpoint == "cancel":
+        call = call_unwrapped(thread_runs.cancel_run, THREAD_ID, record.run_id, request, wait=True, action="interrupt")
+    else:
+        call = call_unwrapped(thread_runs.stream_existing_run, THREAD_ID, record.run_id, request, wait=1, action="interrupt")
+    waiter = asyncio.create_task(call)
+    return record, waiter, finalizing, release, finalized
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["cancel", "stream"])
+async def test_cancel_wait_preserves_caller_cancellation(endpoint):
+    record, waiter, finalizing, release, finalized = await _start_cancel_wait(endpoint)
+    try:
+        await asyncio.wait_for(finalizing.wait(), timeout=5)
+        # The initial cancellation came from the real RunManager. A second
+        # cancellation of the HTTP waiter must not interrupt worker cleanup.
+        assert record.task.cancelling() == 1
+        assert not waiter.done()
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert not record.task.done()
+        assert record.task.cancelling() == 1
+    finally:
+        release.set()
+        await asyncio.gather(waiter, record.task, return_exceptions=True)
+    assert finalized.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["cancel", "stream"])
+async def test_cancel_wait_returns_204_for_cancelled_worker(endpoint):
+    record, waiter, finalizing, release, finalized = await _start_cancel_wait(endpoint)
+    try:
+        await asyncio.wait_for(finalizing.wait(), timeout=5)
+        assert not waiter.done()
+        release.set()
+        response = await asyncio.wait_for(waiter, timeout=5)
+        assert response.status_code == 204
+        assert finalized.is_set()
+        assert record.task.cancelled()
+    finally:
+        release.set()
+        await asyncio.gather(waiter, record.task, return_exceptions=True)

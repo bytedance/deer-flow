@@ -10,6 +10,7 @@ import {
   createScheduledTask,
   fetchScheduledTask,
   fetchScheduledTasks,
+  previewScheduleTime,
   resumeScheduledTask,
   triggerScheduledTask,
   updateScheduledTask,
@@ -74,6 +75,49 @@ function errorResponse(
 describe("scheduled tasks api", () => {
   beforeEach(() => {
     mockedFetch.mockReset();
+  });
+
+  it("previews only the first cron occurrence and rejects inconsistent clock readings", async () => {
+    const input = { timezone: "Asia/Kathmandu", cron: "30 9 * * *" };
+    const time = {
+      run_at: "2027-07-15T03:45:00Z",
+      local_time: "2027-07-15T09:30:00+05:45",
+    };
+    const { signal } = new AbortController();
+    mockedFetch.mockResolvedValueOnce(jsonResponse({ occurrences: [time] }));
+    expect(await previewScheduleTime(input, signal)).toEqual(time);
+    const [url, init] = mockedFetch.mock.calls[0]!;
+    expect(url).toContain("/api/scheduled-tasks/preview-cron");
+    expect(JSON.parse(init?.body as string)).toEqual({ ...input, count: 1 });
+    mockedFetch.mockResolvedValueOnce(
+      jsonResponse({
+        occurrences: [{ ...time, run_at: "2027-07-15T04:45:00Z" }],
+      }),
+    );
+    await expect(previewScheduleTime(input, signal)).rejects.toThrow(
+      "Invalid scheduled time preview",
+    );
+  });
+
+  it("preserves a cutoff's later fold and microseconds if it still displays the same minute in the new zone", async () => {
+    const stored = "2027-11-07T06:30:45.123456Z";
+    const occurrence = {
+      run_at: stored,
+      local_time: "2027-11-07T01:30:45.123456-05:00",
+    };
+    mockedFetch.mockResolvedValueOnce(jsonResponse(occurrence));
+    const timezone = "America/New_York";
+    expect(
+      await previewScheduleTime(
+        { time: "2027-11-07T01:30", timezone, stored },
+        new AbortController().signal,
+      ),
+    ).toEqual(occurrence);
+    expect(mockedFetch).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(mockedFetch.mock.calls[0]![1]?.body as string)).toEqual({
+      time: stored,
+      timezone,
+    });
   });
 
   it("fetchScheduledTasks hits GET /api/scheduled-tasks", async () => {

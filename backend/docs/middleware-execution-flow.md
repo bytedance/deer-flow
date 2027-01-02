@@ -18,7 +18,8 @@
 | 9 | MemoryMiddleware | | | | ✓ | | | ✓ | ✗ | `memory` |
 | 10 | ViewImageMiddleware | | | | | ✓ | | ✓ | ✗ | `vision` |
 | 11 | LoopDetectionMiddleware | ✓ | | ✓ | ✓ | ✓ | | ✓ | ✗ | 始终开启 |
-| 12 | SubagentLimitMiddleware | | | ✓ | | | | ✓ | ✗ | `subagent` |
+| 12 | SubagentLimitMiddleware | ✓ | | ✓ | | ✓ | | ✓ | ✗ | `subagent` |
+| 12a | SubagentLimitWrapUpMiddleware | | | | ✓ | | | ✓ | ✗ | `subagent` |
 | 13 | ClarificationMiddleware | | | | | | ✓ | ✓ | ✗ | 始终最后 |
 
 主代理和子代理的共用中间件由 `build_lead_runtime_middlewares` 和 `build_subagent_runtime_middlewares` 组装，两者都启用 `DanglingToolCallMiddleware`。

@@ -32,6 +32,7 @@ import {
   resumeCoordinationTask,
   submitCoordinationInput,
   useCoordinationTask,
+  workerApprovalState,
   workerPauseKey,
   workerReplyState,
   type TaskSummary,
@@ -178,6 +179,10 @@ function WorkerConversation({
       invalidateWorkerThreadQueries(queryClient, threadId);
     }
   }, [executionStatus, queryClient, runId, threadId]);
+  const { approvalRequests, approvalExecutionId } = workerApprovalState(
+    execution,
+    stream.approvalRequests,
+  );
   const needsApproval =
     stream.hasPendingApproval ||
     execution?.pending_input?.kind === "hitl_approval";
@@ -450,15 +455,16 @@ function WorkerConversation({
                 hasMoreHistory={stream.hasMoreHistory}
                 loadMoreHistory={stream.loadMoreHistory}
                 isHistoryLoading={stream.isHistoryLoading}
-                approvalRequests={stream.approvalRequests}
+                approvalRequests={approvalRequests}
+                approvalExecutionId={approvalExecutionId}
                 approvalMetadataLoading={
                   stream.hasPendingApproval &&
-                  stream.approvalRequests.length === 0 &&
+                  approvalRequests.length === 0 &&
                   metadata.isLoading
                 }
                 approvalMetadataError={
                   stream.hasPendingApproval &&
-                  stream.approvalRequests.length === 0 &&
+                  approvalRequests.length === 0 &&
                   metadata.isError
                 }
                 onReloadApprovalMetadata={() => metadata.refetch()}

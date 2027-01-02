@@ -38,7 +38,10 @@ import {
   shouldReportScheduledTaskError,
 } from "@/core/scheduled-tasks/errors";
 import { taskPagePath } from "@/core/scheduled-tasks/events";
-import { displayTimeZone, formatTaskTime } from "@/core/scheduled-tasks/format";
+import {
+  displayTimeZone,
+  formatStoredTime,
+} from "@/core/scheduled-tasks/format";
 import { describeTaskOutcome } from "@/core/scheduled-tasks/goal-outcome";
 import {
   useInView,
@@ -195,13 +198,12 @@ export function ScheduledTaskCard({
       { taskId: task.id },
       {
         onSuccess: (resumed) => {
-          const next = resumed.next_run_at
-            ? formatTaskTime(resumed.next_run_at, {
-                timeZone: displayTimeZone(resumed),
-                locale,
-                labels: st.time,
-              })
-            : null;
+          const next = formatStoredTime(
+            resumed,
+            "next_run_at",
+            locale,
+            st.time,
+          );
           toast.success(
             next
               ? fill(st.feedback.resumed, { time: next })

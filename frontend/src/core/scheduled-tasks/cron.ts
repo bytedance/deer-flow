@@ -10,9 +10,9 @@
 import {
   displayTimeZone,
   formatTaskDateTime,
-  formatTaskTime,
   type TaskTimeLabels,
 } from "./format";
+import { instantMs, timeZoneFormatter } from "./timezones";
 import type { ScheduledTask } from "./types";
 
 export type CronPreset = "hourly" | "daily" | "weekly" | "monthly" | "custom";
@@ -493,7 +493,10 @@ export type TaskScheduleDescription = {
  * reads as a plain date ("Oct 7 09:00"), never an ISO value.
  */
 export function describeTaskSchedule(
-  task: Pick<ScheduledTask, "schedule_type" | "schedule_spec" | "timezone">,
+  task: Pick<
+    ScheduledTask,
+    "schedule_type" | "schedule_spec" | "timezone" | "local_times"
+  > & { next_run_at?: string | null },
   locale: string,
   options: { time?: TaskTimeLabels; now?: Date } = {},
 ): TaskScheduleDescription {
@@ -535,22 +538,25 @@ export function describeTaskSchedule(
   }
 
   if (task.schedule_type === "once") {
-    const runAt =
-      typeof spec.run_at === "string"
-        ? onceRunAtInstant(spec.run_at, timezone)
-        : "";
-    const when = options.time
-      ? formatTaskTime(runAt, {
-          timeZone: timezone,
-          locale,
-          labels: options.time,
-          now: options.now,
-        })
-      : formatTaskDateTime(runAt, {
-          timeZone: timezone,
-          locale,
-          now: options.now,
-        });
+    const stored = spec.run_at ?? "";
+    const runAt = task.next_run_at ?? onceRunAtInstant(stored, timezone);
+    if (!runAt) {
+      // Without a usable zone, keep the wall time as entered.
+      return {
+        text: describeSchedule(
+          { scheduleType: "once", runAtLocal: stored, timezone },
+          lang,
+        ),
+        raw: null,
+      };
+    }
+    const when = formatTaskDateTime(runAt, {
+      timeZone: timezone,
+      serverLocal: task.local_times?.next_run_at ?? task.local_times?.run_at,
+      locale,
+      labels: options.time,
+      now: options.now,
+    });
     return {
       text: zh ? `单次，${when} (${timezone})` : `Once, ${when} (${timezone})`,
       raw: null,
@@ -587,7 +593,8 @@ export function describeTaskSchedule(
  * Convert a datetime-local wall value (interpreted in `timezone`) to a UTC ISO
  * string. Match the scheduler's ZoneInfo(fold=0) reading: use the first
  * occurrence of a repeated time and the pre-transition offset for a skipped
- * time. Form validation rejects skipped times separately.
+ * time. This is a display fallback for legacy definitions and chat snapshots.
+ * Only the Gateway resolves new form inputs.
  */
 export function zonedLocalToUtcIso(
   localValue: string,
@@ -597,19 +604,21 @@ export function zonedLocalToUtcIso(
   const [y, mo, d] = (date ?? "").split("-").map(Number);
   const [h, mi] = (time ?? "00:00").split(":").map(Number);
   const refMs = Date.UTC(y ?? 1970, (mo ?? 1) - 1, d ?? 1, h ?? 0, mi ?? 0);
+  const formatter = offsetFormatter(timezone);
+  if (!formatter || !Number.isFinite(refMs)) return "";
   // Look on both sides of a possible transition, including half-hour shifts
   // and a skipped calendar day. Iterating one offset guess can oscillate in
   // a gap or settle on the second occurrence of a repeated time.
   const dayMs = 24 * 60 * 60 * 1000;
-  const before = tzOffsetMs(timezone, new Date(refMs - dayMs));
-  const after = tzOffsetMs(timezone, new Date(refMs + dayMs));
+  const before = tzOffsetMs(formatter, new Date(refMs - dayMs));
+  const after = tzOffsetMs(formatter, new Date(refMs + dayMs));
   const candidates = [...new Set([refMs - before, refMs - after])].sort(
     (a, b) => a - b,
   );
   const utcMs =
     candidates.find(
       (candidate) =>
-        candidate + tzOffsetMs(timezone, new Date(candidate)) === refMs,
+        candidate + tzOffsetMs(formatter, new Date(candidate)) === refMs,
     ) ?? Math.max(...candidates);
   const utc = new Date(utcMs);
   return `${utc.getUTCFullYear()}-${pad2(utc.getUTCMonth() + 1)}-${pad2(
@@ -621,18 +630,37 @@ export function zonedLocalToUtcIso(
 
 /**
  * Inverse of `zonedLocalToUtcIso`: render a stored UTC ISO as the datetime-local
- * wall value ("YYYY-MM-DDTHH:mm") in `timezone`. Used when editing a one-time task.
+ * wall value ("YYYY-MM-DDTHH:mm") in `timezone`. null means unavailable,
+ * distinct from an empty input that the user can fill or clear.
  */
-export function utcToZonedLocalInput(iso: string, timezone: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) {
-    return "";
-  }
-  const offsetMs = tzOffsetMs(timezone, d);
+export function utcToZonedLocalInput(
+  iso: string,
+  timezone: string,
+  serverLocal?: string,
+): string | null {
+  const formatter = offsetFormatter(timezone);
+  if (!formatter) return null;
+  if (!iso) return "";
+  if (serverLocal) return serverLocal.slice(0, 16);
+  const d = new Date(instantMs(iso));
+  if (Number.isNaN(d.getTime())) return "";
+  const offsetMs = tzOffsetMs(formatter, d);
   const local = new Date(d.getTime() + offsetMs);
   return `${local.getUTCFullYear()}-${pad2(local.getUTCMonth() + 1)}-${pad2(
     local.getUTCDate(),
   )}T${pad2(local.getUTCHours())}:${pad2(local.getUTCMinutes())}`;
+}
+
+const ONCE_LOCAL =
+  /^(\d{4}-\d{2}-\d{2})[T ](\d{2}(?::\d{2})?)(?::([0-5]\d))?([.,]\d+)?([+-]\d{2})?$/i;
+
+/** Copy offset-free definitions without round-tripping through the browser zone. */
+export function onceWallMinute(runAt: string): string | undefined {
+  const value = runAt.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value + "T00:00";
+  const local = ONCE_LOCAL.exec(value);
+  if (!local || local[5]) return undefined;
+  return local[1] + "T" + String(local[2]).padEnd(5, ":00");
 }
 
 /**
@@ -649,18 +677,11 @@ export function utcToZonedLocalInput(iso: string, timezone: string): string {
 export function onceRunAtInstant(runAt: string, timezone: string): string {
   const value = runAt.trim();
   if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-    try {
-      return zonedLocalToUtcIso(`${value}T00:00`, timezone || "UTC");
-    } catch {
-      return value;
-    }
+    return zonedLocalToUtcIso(`${value}T00:00`, timezone || "UTC");
   }
   // Reuse the local timestamp grammar for Python's optional minutes/seconds and
   // comma fractions. Browsers need explicit seconds and offset minutes.
-  const local =
-    /^(\d{4}-\d{2}-\d{2})[T ](\d{2}(?::\d{2})?)(?::([0-5]\d))?([.,]\d+)?([+-]\d{2})?$/i.exec(
-      value,
-    );
+  const local = ONCE_LOCAL.exec(value);
   const wallMinute = local ? String(local[2]).padEnd(5, ":00") : "";
   if (local?.[5]) {
     return `${local[1]}T${wallMinute}:${local[3] ?? "00"}${local[4]?.replace(",", ".") ?? ""}${local[5]}:00`;
@@ -668,68 +689,22 @@ export function onceRunAtInstant(runAt: string, timezone: string): string {
   if (!value || /(?:Z|[+-]\d{2}(?::?\d{2})?)$/i.test(value)) {
     return value;
   }
-  if (!local) {
-    return value;
-  }
-  try {
-    const minute = zonedLocalToUtcIso(
-      `${local[1]}T${wallMinute}`,
-      timezone || "UTC",
-    );
-    // Offset selection uses the wall minute; retain the stored sub-minute
-    // precision rather than rounding API/chat-created execution times down.
-    return minute.replace(
-      /:00\+00:00$/,
-      `:${local[3] ?? "00"}${local[4]?.replace(",", ".") ?? ""}+00:00`,
-    );
-  } catch {
-    return value;
-  }
+  if (!local) return "";
+
+  const minute = zonedLocalToUtcIso(
+    `${local[1]}T${wallMinute}`,
+    timezone || "UTC",
+  );
+  // Offset selection uses the wall minute; retain the stored sub-minute
+  // precision rather than rounding API/chat-created execution times down.
+  return minute.replace(
+    /:00\+00:00$/,
+    `:${local[3] ?? "00"}${local[4]?.replace(",", ".") ?? ""}+00:00`,
+  );
 }
 
-/** Validate minute-precision YYYY-MM-DDTHH:mm input; invalid or skipped wall times return null. */
-export function validZonedLocalToUtcIso(
-  localValue: string,
-  timezone: string,
-): string | null {
-  try {
-    const iso = zonedLocalToUtcIso(localValue, timezone);
-    return utcToZonedLocalInput(iso, timezone) === localValue ? iso : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * The instant of an edited wall value that started as `stored`. A
- * minute-precision wall time cannot keep seconds or name the later instant
- * of a repeated (DST fall-back) hour, so while it still shows `stored` in
- * `timezone` the stored instant is kept; otherwise it reads as
- * `validZonedLocalToUtcIso`.
- */
-export function editedZonedLocalToUtcIso(
-  localValue: string,
-  timezone: string,
-  stored: string | null | undefined,
-): string | null {
-  if (stored && utcToZonedLocalInput(stored, timezone) === localValue) {
-    return stored;
-  }
-  return validZonedLocalToUtcIso(localValue, timezone);
-}
-
-function tzOffsetMs(timezone: string, date: Date): number {
-  const tzParts = formatParts(timezone, date);
-  const utcParts = formatParts("UTC", date);
-  const tzMs = toUtcMs(tzParts);
-  const utcMs = toUtcMs(utcParts);
-  // >0 means the timezone wall clock is ahead of UTC (east of UTC).
-  return tzMs - utcMs;
-}
-
-function formatParts(timezone: string, date: Date): Record<string, number> {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: timezone,
+function offsetFormatter(timezone: string) {
+  return timeZoneFormatter(timezone, {
     hourCycle: "h23",
     year: "numeric",
     month: "2-digit",
@@ -737,16 +712,15 @@ function formatParts(timezone: string, date: Date): Record<string, number> {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
-  }).formatToParts(date);
-  const out: Record<string, number> = {};
-  for (const p of parts) {
-    out[p.type] = Number(p.value);
-  }
-  return out;
+  });
 }
 
-function toUtcMs(p: Record<string, number>): number {
-  return Date.UTC(
+function tzOffsetMs(formatter: Intl.DateTimeFormat, date: Date): number {
+  const p: Record<string, number> = {};
+  for (const part of formatter.formatToParts(date)) {
+    p[part.type] = Number(part.value);
+  }
+  const wall = Date.UTC(
     p.year ?? 1970,
     (p.month ?? 1) - 1,
     p.day ?? 1,
@@ -754,4 +728,6 @@ function toUtcMs(p: Record<string, number>): number {
     p.minute ?? 0,
     p.second ?? 0,
   );
+  // Both sides must have the same precision, including for stored fractions.
+  return wall - (date.getTime() - date.getUTCMilliseconds());
 }

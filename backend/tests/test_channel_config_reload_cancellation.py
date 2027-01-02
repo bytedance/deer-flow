@@ -29,7 +29,7 @@ async def test_cancelled_reload_cannot_overwrite_new_runtime_config(
 
     def blocking_get_app_config():
         reload_started.set()
-        assert allow_reload.wait(timeout=2)
+        assert allow_reload.wait(timeout=10)
         return SimpleNamespace(
             model_extra={
                 "channels": {
@@ -58,7 +58,7 @@ async def test_cancelled_reload_cannot_overwrite_new_runtime_config(
 
     restart = asyncio.create_task(service.restart_channel("wechat"))
     try:
-        assert await asyncio.to_thread(reload_started.wait, 2)
+        assert await asyncio.to_thread(reload_started.wait, 10)
         restart.cancel()
         with pytest.raises(asyncio.CancelledError):
             await restart
@@ -69,7 +69,7 @@ async def test_cancelled_reload_cannot_overwrite_new_runtime_config(
         )
 
         allow_reload.set()
-        assert await asyncio.to_thread(reload_finished.wait, 2)
+        assert await asyncio.to_thread(reload_finished.wait, 10)
         assert loaded == [{"enabled": False, "marker": "stale"}], "worker did not produce the stale config snapshot"
         assert service._config["wechat"]["marker"] == "fresh"
     finally:

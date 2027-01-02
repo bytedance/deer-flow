@@ -1,9 +1,8 @@
 """Standalone SDK processes must not bypass another host's durable enrollment."""
 
 import json
+import multiprocessing
 import os
-import subprocess
-import sys
 
 import pytest
 from sqlalchemy import create_engine
@@ -19,7 +18,7 @@ CONTENT = "---\nname: example\ndescription: SDK enrollment regression\n---\nOrig
 
 
 @pytest.fixture
-def sdk_home(tmp_path):
+def sdk_home(tmp_path, sdk_processes):
     home = tmp_path / "home"
     root = Paths(base_dir=home).user_custom_skills_dir("owner") / "example"
     root.mkdir(parents=True)
@@ -51,40 +50,62 @@ def sdk_home(tmp_path):
     # exercise database removal, which Windows forbids while the file is open.
     engine.dispose()
     repository = SkillMutationRepository(sessions)
-    yield tmp_path, config, root, repository
+    yield tmp_path, config, root, repository, sdk_processes
     engine.dispose()
 
 
+def _sdk_process(results, env, config, owner, action):
+    """Run *action* in a process that has built no client, storage or Gateway runtime yet."""
+    from types import SimpleNamespace
+
+    os.environ.update(env)
+    from deerflow_extension_api import HostCapabilityError
+
+    from deerflow.client import DeerFlowClient
+    from deerflow.runtime.user_context import set_current_user
+    from deerflow.skills.mutations import guard
+    from deerflow.skills.storage import get_or_new_user_skill_storage
+
+    assert guard._runtime is None
+    set_current_user(SimpleNamespace(id=owner))
+    client = DeerFlowClient(config_path=config)
+    storage = get_or_new_user_skill_storage(owner, app_config=client._app_config)
+    try:
+        exec(action, {"client": client, "storage": storage})
+    except HostCapabilityError as exc:
+        results.send({"error": exc.code})
+    else:
+        results.send({"error": None})
+
+
+@pytest.fixture(scope="module")
+def sdk_processes():
+    """Start each SDK process from a server that has only imported the SDK.
+
+    Importing it takes seconds and creates no SDK state, so the tests share
+    that and nothing else. Windows has no fork server and imports every time.
+    """
+    context = multiprocessing.get_context("forkserver" if os.name == "posix" else "spawn")
+    if os.name == "posix":
+        context.set_forkserver_preload(["deerflow.client", "deerflow.skills.storage", "deerflow.persistence.user.model"])
+    return context
+
+
 def run_sdk(fixture, action, *, owner="owner"):
-    tmp_path, config, _, _ = fixture
-    source = """
-import json, sys
-from types import SimpleNamespace
-from deerflow.client import DeerFlowClient
-from deerflow.runtime.user_context import set_current_user
-from deerflow.skills.mutations import guard
-from deerflow.skills.storage import get_or_new_user_skill_storage
-from deerflow_extension_api import HostCapabilityError
-assert guard._runtime is None
-set_current_user(SimpleNamespace(id=sys.argv[2]))
-client = DeerFlowClient(config_path=sys.argv[1])
-storage = get_or_new_user_skill_storage(sys.argv[2], app_config=client._app_config)
-try:
-    exec(sys.argv[3])
-except HostCapabilityError as exc:
-    print(json.dumps({"error": exc.code}))
-else:
-    print(json.dumps({"error": None}))
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", source, str(config), owner, action],
-        env={**os.environ, "DEER_FLOW_CONFIG_PATH": str(config), "DEER_FLOW_HOME": str(tmp_path / "home"), "DEER_FLOW_EXTENSIONS_CONFIG_PATH": str(tmp_path / "extensions.json")},
-        text=True,
-        capture_output=True,
-        timeout=30,
-    )
-    assert result.returncode == 0, result.stderr
-    return json.loads(result.stdout.splitlines()[-1])
+    tmp_path, config, _, _, context = fixture
+    env = {"DEER_FLOW_CONFIG_PATH": str(config), "DEER_FLOW_HOME": str(tmp_path / "home"), "DEER_FLOW_EXTENSIONS_CONFIG_PATH": str(tmp_path / "extensions.json")}
+    received, results = context.Pipe(duplex=False)
+    process = context.Process(target=_sdk_process, args=(results, env, str(config), owner, action))
+    process.start()
+    results.close()
+    try:
+        process.join(30)
+        assert process.exitcode == 0, f"SDK process exited with {process.exitcode}"
+        return received.recv()
+    finally:
+        process.kill()
+        process.join()
+        received.close()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="package capture requires POSIX filesystem primitives")
@@ -100,7 +121,7 @@ else:
     ],
 )
 def test_fresh_sdk_refuses_enrolled_owner_without_gateway_runtime(sdk_home, action):
-    _, _, root, repository = sdk_home
+    _, _, root, repository, _ = sdk_home
     before = repository.observe("owner", "example", capture_package(root).digest, True, exists=True)
     assert run_sdk(sdk_home, action) == {"error": "MUTATION_RUNTIME_REQUIRED"}
     assert (root / "SKILL.md").read_text(encoding="utf-8") == CONTENT
@@ -111,7 +132,7 @@ def test_fresh_sdk_refuses_enrolled_owner_without_gateway_runtime(sdk_home, acti
 
 @pytest.mark.skipif(os.name != "posix", reason="package capture requires POSIX filesystem primitives")
 def test_fresh_sdk_global_toggle_cannot_bypass_another_enrolled_owner(sdk_home):
-    _, _, root, repository = sdk_home
+    _, _, root, repository, _ = sdk_home
     repository.observe("owner", "example", capture_package(root).digest, True, exists=True)
     assert run_sdk(sdk_home, "client.update_skill('example', enabled=False)", owner="other") == {"error": "MUTATION_RUNTIME_REQUIRED"}
     assert json.loads((sdk_home[0] / "extensions.json").read_text(encoding="utf-8")) == {"skills": {}}

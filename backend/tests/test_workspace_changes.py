@@ -970,10 +970,16 @@ async def test_record_workspace_changes_releases_discarded_snapshot_before_resca
         return box.pop()
 
     store = MemoryRunEventStore()
-    with monkeypatch.context() as patch:
-        patch.setattr(recorder, "scan_workspace_roots", _inspect_previous_snapshot_and_edit)
-        patch.setattr(asyncio, "to_thread", _to_thread)
-        await record_workspace_changes(store, "thread-1", "run-1", before, user_id=user_id)
+    # Every tracked snapshot is created below, so exempt the imported modules
+    # from the gc.collect() passes; walking them dominates this test.
+    gc.freeze()
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(recorder, "scan_workspace_roots", _inspect_previous_snapshot_and_edit)
+            patch.setattr(asyncio, "to_thread", _to_thread)
+            await record_workspace_changes(store, "thread-1", "run-1", before, user_id=user_id)
+    finally:
+        gc.unfreeze()
 
     expected_scans = 3 if force_fallback else 2
     assert text_scan_count == expected_scans

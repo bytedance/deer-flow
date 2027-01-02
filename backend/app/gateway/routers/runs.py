@@ -23,6 +23,7 @@ from app.gateway.services import (
     wait_for_run_completion,
 )
 from app.gateway.sse_headers import sse_response_headers
+from deerflow.constants import MAX_EVENT_SEQ
 from deerflow.utils.thread_id import resolve_thread_id
 
 router = APIRouter(prefix="/api/runs", tags=["runs"])
@@ -102,14 +103,16 @@ async def _resolve_run(run_id: str, request: Request) -> dict:
     return record
 
 
+# `run_events.seq` maps to a 32-bit INTEGER on PostgreSQL, so cursor values
+# above MAX_EVENT_SEQ fail at the driver instead of returning an empty page.
 @router.get("/{run_id}/messages")
 @require_permission("runs", "read")
 async def run_messages(
     run_id: str,
     request: Request,
     limit: int = Query(default=50, le=200, ge=1),
-    before_seq: int | None = Query(default=None, ge=1),
-    after_seq: int | None = Query(default=None, ge=1),
+    before_seq: int | None = Query(default=None, ge=1, le=MAX_EVENT_SEQ),
+    after_seq: int | None = Query(default=None, ge=1, le=MAX_EVENT_SEQ),
 ) -> dict:
     """Return paginated messages for a run (cursor-based).
 

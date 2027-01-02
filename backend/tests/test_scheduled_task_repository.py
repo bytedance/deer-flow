@@ -1873,3 +1873,85 @@ async def test_cancel_stuck_once_tasks_retries_a_task_whose_startup_repair_faile
         assert await repo.retry_pending_startup_once_tasks(error="restart", now=datetime.now(UTC)) == 0
     finally:
         await close_engine()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("schedule_type", "schedule_spec"),
+    [
+        ("interval", {"every_seconds": 300}),
+        ("cron", {"cron": "*/5 * * * *"}),
+    ],
+)
+async def test_update_after_launch_protect_terminal_keeps_cleared_next_run_at_for_completed_recurring_tasks(tmp_path, schedule_type, schedule_spec):
+    """A fast completion that exhausts max_runs clears next_run_at; late launch bookkeeping must not restore it."""
+    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    try:
+        sf = get_session_factory()
+        assert sf is not None
+        task_repo = ScheduledTaskRepository(sf)
+        run_repo = ScheduledTaskRunRepository(sf)
+        now = datetime(2026, 7, 2, 1, 0, tzinfo=UTC)
+        next_at = now + timedelta(minutes=5)
+
+        await task_repo.create(
+            task_id="task-fast-complete",
+            user_id="user-1",
+            thread_id="thread-1",
+            context_mode="reuse_thread",
+            assistant_id="lead_agent",
+            title="Fast task",
+            prompt="p",
+            schedule_type=schedule_type,
+            schedule_spec=schedule_spec,
+            timezone="UTC",
+            next_run_at=now,
+            max_runs=1,
+        )
+        occurrence = await run_repo.create(
+            run_record_id="occ-1",
+            task_id="task-fast-complete",
+            thread_id="thread-1",
+            scheduled_for=now,
+            trigger="scheduled",
+            status="queued",
+            coordinate_with_task=True,
+            expected_task_user_id="user-1",
+            expected_task_status="enabled",
+        )
+        assert occurrence is not None
+        assert await run_repo.update_status("occ-1", status="running", run_id="run-1", started_at=now, protect_terminal=True)
+        assert await task_repo.complete_run(
+            "task-fast-complete",
+            user_id="user-1",
+            task_run_id="occ-1",
+            run_id="run-1",
+            status="success",
+            error=None,
+            finished_at=now + timedelta(seconds=1),
+        )
+        completed = await task_repo.get("task-fast-complete", user_id="user-1")
+        assert completed is not None
+        assert completed["status"] == "completed"
+        assert completed["next_run_at"] is None
+
+        # Late launch bookkeeping arrives after completion already finalized the task.
+        assert await task_repo.update_after_launch(
+            "task-fast-complete",
+            status="enabled",
+            next_run_at=next_at,
+            last_run_at=now,
+            last_run_id="run-1",
+            last_thread_id="thread-1",
+            last_error=None,
+            increment_run_count=True,
+            protect_terminal=True,
+            task_run_id="occ-1",
+        )
+
+        final = await task_repo.get("task-fast-complete", user_id="user-1")
+        assert final is not None
+        assert final["status"] == "completed"
+        assert final["next_run_at"] is None
+    finally:
+        await close_engine()

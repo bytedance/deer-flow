@@ -234,9 +234,22 @@ async def test_postgres_recovery_takeover_has_one_publisher():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("recovery_method", ["cancel_stuck_once_tasks", "reconcile_stuck_once_tasks"])
-@pytest.mark.parametrize("newer_status", ["skipped", "queued", "launching", "running"])
-@pytest.mark.parametrize("older_clock_ahead_seconds", [30, 0], ids=["reversed-timestamps", "equal-timestamps"])
+@pytest.mark.parametrize(
+    ("recovery_method", "newer_status", "older_clock_ahead_seconds"),
+    [
+        # Only a terminal newer row is ordered against the older one, so it needs both clocks.
+        ("cancel_stuck_once_tasks", "skipped", 30),
+        ("cancel_stuck_once_tasks", "skipped", 0),
+        ("reconcile_stuck_once_tasks", "skipped", 30),
+        ("reconcile_stuck_once_tasks", "skipped", 0),
+        # Any active row blocks recovery; the SQLite twin in
+        # test_scheduler_completion_consistency.py runs the full product.
+        ("cancel_stuck_once_tasks", "queued", 30),
+        ("cancel_stuck_once_tasks", "running", 0),
+        ("reconcile_stuck_once_tasks", "launching", 30),
+        ("reconcile_stuck_once_tasks", "running", 0),
+    ],
+)
 async def test_postgres_once_recovery_uses_occurrence_order_despite_clock_skew(postgres_repositories, recovery_method, newer_status, older_clock_ahead_seconds):
     task_repo, task_run_repo, _run_repo = postgres_repositories
     now = datetime(2026, 7, 15, 12, 0, tzinfo=UTC)

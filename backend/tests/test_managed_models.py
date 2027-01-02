@@ -124,7 +124,7 @@ async def test_save_model_drains_started_persistence_across_cancellation(monkeyp
 
     def save(_body):
         started.set()
-        assert release.wait(timeout=2)
+        assert release.wait(timeout=10)
         return {"name": "managed-test", "has_api_key": True}
 
     monkeypatch.setattr(router, "_save", save)
@@ -133,7 +133,7 @@ async def test_save_model_drains_started_persistence_across_cancellation(monkeyp
 
     task = asyncio.create_task(router.save_model(request, body))
     try:
-        assert await asyncio.to_thread(started.wait, 2)
+        assert await asyncio.to_thread(started.wait, 10)
         task.cancel()
         await asyncio.sleep(0.05)
         task.cancel()

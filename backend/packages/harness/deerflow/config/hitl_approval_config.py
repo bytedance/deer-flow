@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 
 class HitlApprovalConfig(BaseModel):
@@ -36,6 +36,9 @@ class HitlApprovalConfig(BaseModel):
     reviewer_max_input_bytes: int = Field(default=64 * 1024, ge=1024, le=512 * 1024)
     max_payload_bytes: int = Field(default=512 * 1024, ge=1024, le=2 * 1024 * 1024)
     child_approval_timeout_seconds: float = Field(default=300, gt=0, le=3600, allow_inf_nan=False)
+    # Set by the run worker on its own copy, never by configuration. A private
+    # attribute stays out of the policy digest, which binds the paused call.
+    _reject_only: bool = PrivateAttr(default=False)
 
     @model_validator(mode="after")
     def _validate_policy(self):

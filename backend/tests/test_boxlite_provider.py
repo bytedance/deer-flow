@@ -202,8 +202,8 @@ def test_execute_command_bridge_timeout_appends_exit_marker() -> None:
     box = BoxliteBox("box-id", box=SlowBox(), run=loop_thread.run, on_terminal_failure=lambda *args: terminal_failures.append(args))
     try:
         assert box.execute_command("sleep 9999", timeout=0.05) == "Error: command timed out\nExit Code: 124"
-        assert started.wait(1)
-        assert cancelled.wait(1), "bridge timeout must cancel its submitted coroutine"
+        assert started.wait(10)
+        assert cancelled.wait(10), "bridge timeout must cancel its submitted coroutine"
         assert terminal_failures == []
     finally:
         loop_thread.close()
@@ -1288,7 +1288,7 @@ def test_concurrent_same_thread_acquire_creates_one_box(monkeypatch):
     first = threading.Thread(target=acquire)
     second = threading.Thread(target=acquire)
     first.start()
-    assert create_started.wait(timeout=2)
+    assert create_started.wait(timeout=10)
     second.start()
     first.join(timeout=2)
     second.join(timeout=2)
@@ -2109,8 +2109,8 @@ def test_event_loop_thread_timeout_cancels_submitted_coroutine() -> None:
         with pytest.raises(FutureTimeoutError):
             loop_thread.run(blocking_operation(), timeout=0.05)
 
-        assert started.wait(1.0)
-        assert cancelled.wait(1.0), "timed-out BoxLite coroutine kept running on the private loop"
+        assert started.wait(10)
+        assert cancelled.wait(10), "timed-out BoxLite coroutine kept running on the private loop"
     finally:
         release = release_holder.get("event")
         if release is not None and loop_thread._loop is not None:

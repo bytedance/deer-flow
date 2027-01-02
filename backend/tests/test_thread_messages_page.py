@@ -529,3 +529,60 @@ def test_thread_page_rejects_forward_cursor_and_invalid_bounds():
         assert client.get("/api/threads/thread-1/messages/page?limit=0").status_code == 422
         assert client.get("/api/threads/thread-1/messages/page?limit=201").status_code == 422
         assert client.get("/api/threads/thread-1/messages/page?before_seq=0").status_code == 422
+
+
+@pytest.mark.anyio
+async def test_sqlite_thread_page_cursor_at_max_event_seq_round_trips(tmp_path):
+    """A server-generated cursor at the seq ceiling must be accepted by the next page."""
+    from uuid import uuid4
+
+    import httpx
+
+    from app.gateway.auth.models import User
+    from deerflow.constants import MAX_EVENT_SEQ
+    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
+    from deerflow.persistence.models.run_event import RunEventThreadSeqRow
+    from deerflow.runtime.events.store.db import DbRunEventStore
+    from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+    await init_engine("sqlite", url=f"sqlite+aiosqlite:///{tmp_path / 'test.db'}", sqlite_dir=str(tmp_path))
+    user = User(id=uuid4(), email="thread-page@example.com", password_hash="x", system_role="user")
+    token = set_current_user(user)
+    try:
+        session_factory = get_session_factory()
+        async with session_factory() as session:
+            session.add(RunEventThreadSeqRow(thread_id="thread-1", seq=MAX_EVENT_SEQ - 2))
+            await session.commit()
+        store = DbRunEventStore(session_factory)
+        await _put_message(store, "run-1", "human", "older")
+        await _put_message(store, "run-1", "ai", "newest")
+
+        app = make_authed_test_app(user_factory=lambda: user)
+        app.include_router(thread_runs.router)
+        app.state.run_event_store = store
+        run_manager = AsyncMock()
+        run_manager.list_successful_regenerate_sources.return_value = set()
+        run_manager.list_edit_replay_visibility.return_value = EditReplayVisibility()
+        run_manager.get_many_by_thread.return_value = {}
+        app.state.run_manager = run_manager
+        feedback_repo = AsyncMock()
+        feedback_repo.list_by_run_ids.return_value = {}
+        app.state.feedback_repo = feedback_repo
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://gateway.test") as client:
+            latest = await client.get("/api/threads/thread-1/messages/page", params={"limit": 1})
+            assert latest.status_code == 200, latest.text
+            page = latest.json()
+            assert page["has_more"] is True
+            assert page["next_before_seq"] == MAX_EVENT_SEQ
+
+            older = await client.get(
+                "/api/threads/thread-1/messages/page",
+                params={"limit": 1, "before_seq": page["next_before_seq"]},
+            )
+        assert older.status_code == 200, older.text
+        assert [row["seq"] for row in older.json()["data"]] == [MAX_EVENT_SEQ - 1]
+    finally:
+        reset_current_user(token)
+        await close_engine()

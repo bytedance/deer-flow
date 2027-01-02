@@ -14,7 +14,6 @@ import {
 import { Input } from "@/components/ui/input";
 import { useI18n } from "@/core/i18n/hooks";
 import {
-  editedZonedLocalToUtcIso,
   storedScheduleSpec,
   utcToZonedLocalInput,
 } from "@/core/scheduled-tasks/cron";
@@ -23,7 +22,11 @@ import {
   describeScheduledTaskError,
   type ScheduledTaskErrorDescription,
 } from "@/core/scheduled-tasks/errors";
-import { displayTimeZone, formatTaskTime } from "@/core/scheduled-tasks/format";
+import {
+  displayTimeZone,
+  formatTaskTime,
+  storedTimeText,
+} from "@/core/scheduled-tasks/format";
 import { useResumeScheduledTask } from "@/core/scheduled-tasks/hooks";
 import type {
   ScheduledTask,
@@ -31,10 +34,13 @@ import type {
 } from "@/core/scheduled-tasks/types";
 
 import { fill, isFrequentSchedule } from "./shared";
+import { savedTime, TimePreview, useTimePreview } from "./time-preview";
 
 type RenewTask = Pick<
   ScheduledTask,
   | "id"
+  | "updated_at"
+  | "local_times"
   | "max_runs"
   | "end_at"
   | "automatic_runs_used"
@@ -88,7 +94,7 @@ export function renewalFromForm(
  * server enforces the same rule).
  */
 export function RenewLimitsDialog({
-  task,
+  task: source,
   open,
   onOpenChange,
   onResumed,
@@ -100,6 +106,7 @@ export function RenewLimitsDialog({
 }) {
   const { t, locale } = useI18n();
   const st = t.scheduledTasks;
+  const [task] = useState(source);
   const timeZone = displayTimeZone(task);
   const used = task.automatic_runs_used ?? 0;
   const ids = useId();
@@ -107,9 +114,14 @@ export function RenewLimitsDialog({
     task.max_runs != null ? String(task.max_runs) : "",
   );
   const [removeMaxRuns, setRemoveMaxRuns] = useState(false);
-  const [endAtLocal, setEndAtLocal] = useState(
-    task.end_at ? utcToZonedLocalInput(task.end_at, timeZone) : "",
+  const storedEnd =
+    timeZone === task.timezone
+      ? savedTime(task.end_at, task.local_times?.end_at)
+      : undefined;
+  const [initialEnd] = useState(() =>
+    utcToZonedLocalInput(task.end_at ?? "", timeZone, storedEnd?.local_time),
   );
+  const [endAtLocal, setEndAtLocal] = useState(initialEnd);
   const [removeEndAt, setRemoveEndAt] = useState(false);
   const [error, setError] = useState<ScheduledTaskErrorDescription | null>(
     null,
@@ -129,19 +141,20 @@ export function RenewLimitsDialog({
 
   // An untouched end time keeps its stored instant, seconds included, so
   // it is not sent.
-  const endAtIso = endAtLocal
-    ? editedZonedLocalToUtcIso(endAtLocal, timeZone, task.end_at)
-    : null;
+  const endPreview = useTimePreview(
+    timeZone,
+    !removeEndAt && endAtLocal !== initialEnd ? endAtLocal : undefined,
+  );
   const renewal = renewalFromForm(task, {
     maxRuns,
     removeMaxRuns,
-    endAt: endAtIso,
+    endAt: endPreview.time?.run_at ?? null,
     removeEndAt,
   });
   const canSubmit =
     renewal !== "invalid" &&
     Object.keys(renewal).length > 0 &&
-    !(endAtLocal && !endAtIso) &&
+    endPreview.ready &&
     !resume.isPending;
 
   const body = runsExhausted
@@ -150,6 +163,7 @@ export function RenewLimitsDialog({
       ? fill(st.renew.bodyEnd, {
           time: formatTaskTime(task.end_at ?? "", {
             timeZone,
+            serverLocal: storedEnd?.local_time,
             locale,
             labels: st.time,
           }),
@@ -163,6 +177,7 @@ export function RenewLimitsDialog({
       return;
     }
     setError(null);
+    if ("end_at" in renewal) renewal.expected_updated_at = task.updated_at;
     resume.mutate(
       { taskId: task.id, renewal },
       {
@@ -224,12 +239,25 @@ export function RenewLimitsDialog({
               </label>
               <Input
                 id={`${ids}-end-at`}
-                type="datetime-local"
-                value={endAtLocal}
-                disabled={removeEndAt}
-                aria-invalid={Boolean(endAtLocal && !endAtIso)}
+                type={endAtLocal === null ? "text" : "datetime-local"}
+                value={endAtLocal ?? storedTimeText(task.end_at ?? "")}
+                disabled={endAtLocal === null || removeEndAt}
+                aria-invalid={endPreview.invalid}
                 onChange={(event) => setEndAtLocal(event.target.value)}
               />
+              {endAtLocal === null && (
+                <p className="text-sm">
+                  {fill(st.fields.unsupportedTimezone, { tz: timeZone })}
+                </p>
+              )}
+              {!removeEndAt && endAtLocal && (
+                <TimePreview
+                  preview={endPreview}
+                  timezone={timeZone}
+                  field="end"
+                  saved={storedEnd}
+                />
+              )}
               {hasEndCap && (
                 <RemoveCapToggle
                   id={`${ids}-remove-end-at`}

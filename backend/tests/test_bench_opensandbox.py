@@ -6,9 +6,11 @@ import json
 import threading
 import time
 from datetime import timedelta
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock
 
+import httpx
 import pytest
 
 from deerflow.community.opensandbox import provider as provider_module
@@ -18,6 +20,9 @@ from scripts.benchmark.sandbox import bench_provider as bench
 from scripts.benchmark.sandbox import summarize
 
 pytestmark = pytest.mark.benchmark
+
+
+COLD_ARGS = ["--provider", "opensandbox", "--scenario", "cold_unique_thread", "--no-warmpool", "--warmup-iterations", "0", "--iterations", "3", "--idle-timeout", "0", "--output"]
 
 
 class Remote:
@@ -207,6 +212,51 @@ def test_failed_destroy_invalidates_measurement_and_fails_shutdown(transport):
     assert transport.remotes[0].destroy_calls == 1
 
 
+@pytest.mark.parametrize("failed", [0, 2])
+def test_failed_retire_fails_only_its_own_iteration(transport, monkeypatch, tmp_path, failed):
+    original_factory = bench.PROVIDER_FACTORIES["opensandbox"]
+
+    def factory(config):
+        provider, snapshot = original_factory(config)
+        original_create = provider._create_sandbox
+
+        def create(*args, **kwargs):
+            sandbox = original_create(*args, **kwargs)
+            transport.remotes[-1].destroy_error = len(transport.remotes) == failed + 1
+            return sandbox
+
+        provider._create_sandbox = create
+        return provider, snapshot
+
+    monkeypatch.setitem(bench.PROVIDER_FACTORIES, "opensandbox", factory)
+    output = tmp_path / "cold-cleanup.jsonl"
+    with pytest.raises(RuntimeError, match=f"offline-remote-{failed + 1}"):
+        bench.main([*COLD_ARGS, str(output)])
+    rows = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
+    assert [row["success"] for row in rows] == [index != failed for index in range(3)] + [False]
+    assert rows[-1]["scenario"] == "shutdown"
+    assert [remote.destroy_calls for remote in transport.remotes] == [1, 1, 1]
+
+
+def test_failed_retire_during_release_fails_its_iteration(transport, monkeypatch):
+    provider, _ = bench._make_opensandbox_provider({"idle_timeout": 0})
+
+    def lose_remote(sandbox, **kwargs):
+        transport.remotes[0].destroy_error = True
+        provider._invalidate_sandbox(sandbox, "terminal failure")
+
+    monkeypatch.setattr(provider, "_sync_outputs_to_host", lose_remote)
+
+    def turn(iteration):
+        return bench._run_one_turn(provider, "opensandbox", "warm_same_thread", "noop", "true", iteration, 1, "owner", "thread", True)
+
+    try:
+        assert [turn(0).success, turn(1).success] == [False, True]
+    finally:
+        with pytest.raises(RuntimeError, match="offline-remote-1"):
+            provider.shutdown()
+
+
 def test_shutdown_attempts_every_remote_before_reporting_failure(transport):
     provider, _ = bench._make_opensandbox_provider({"idle_timeout": 0})
     provider.acquire("first", user_id="owner")
@@ -295,6 +345,198 @@ def test_idle_reaping_forces_a_new_remote(transport, monkeypatch, tmp_path):
     assert all(row["success"] for row in rows)
     assert len(transport.remotes) == 2
     assert all(remote.destroy_calls == 1 for remote in transport.remotes)
+
+
+def test_failed_idle_reap_retire_fails_shutdown_and_records_jsonl(transport, monkeypatch, tmp_path):
+    clock = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(bench.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    original_factory = bench.PROVIDER_FACTORIES["opensandbox"]
+
+    def factory(config):
+        provider, snapshot = original_factory(config)
+        original_create = provider._create_sandbox
+
+        def create(*args, **kwargs):
+            sandbox = original_create(*args, **kwargs)
+            if len(transport.remotes) == 1:
+                transport.remotes[0].destroy_error = True
+            return sandbox
+
+        provider._create_sandbox = create
+        return provider, snapshot
+
+    monkeypatch.setitem(bench.PROVIDER_FACTORIES, "opensandbox", factory)
+    output = tmp_path / "idle-cleanup.jsonl"
+    with pytest.raises(RuntimeError, match="offline-remote-1"):
+        bench.main(
+            [
+                "--provider",
+                "opensandbox",
+                "--scenario",
+                "idle_timeout",
+                "--iterations",
+                "1",
+                "--warmup-iterations",
+                "0",
+                "--idle-timeout",
+                "1",
+                "--output",
+                str(output),
+            ]
+        )
+    text = output.read_text(encoding="utf-8")
+    rows = [json.loads(line) for line in text.splitlines()]
+    assert [row["warm_hit"] for row in rows[:-1]] == [False, False]
+    assert rows[-1]["scenario"] == "shutdown"
+    assert rows[-1]["success"] is False
+    assert "offline-remote-1" in rows[-1]["error"]
+    assert "sentinel-private-sdk-error" not in text
+    assert [remote.destroy_calls for remote in transport.remotes] == [1, 1]
+    assert summarize.main([str(output), "--json"]) == 1
+
+
+@pytest.fixture
+def real_sdk(monkeypatch, tmp_path):
+    """Run the real SDK clients over a fake HTTP transport; `delete_failures` counts the DELETEs to fail per sandbox."""
+    pytest.importorskip("opensandbox")
+    from opensandbox.config.connection_sync import ConnectionConfigSync
+    from opensandbox.models.execd import RunCommandOpts
+    from opensandbox.sync import SandboxSync
+    from opensandbox.transport.retry import RetryPolicy
+
+    clock = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(bench.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+
+    sandboxes: dict[str, dict[str, object]] = {}
+    delete_requests: list[str] = []
+    delete_failures: dict[str, float] = {}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.url.host == "execd.test":
+            if path == "/ping":
+                return httpx.Response(200)
+            if path == "/command":
+                command = json.loads(request.read())["command"]
+                events: list[dict[str, object]] = []
+                if "__DF_OUTPUT_SYNC__" in command:
+                    events.append({"type": "stdout", "text": "\n__DF_OUTPUT_SYNC__:0:0:0", "timestamp": 1})
+                events.append({"type": "execution_complete", "timestamp": 2})
+                body = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
+            return httpx.Response(404, json={"code": "UNEXPECTED", "message": path})
+
+        parts = path.split("/")
+        if request.method == "POST" and path == "/v1/sandboxes":
+            body = json.loads(request.read())
+            sandbox_id = f"sbx-{len(sandboxes) + 1}"
+            sandboxes[sandbox_id] = {"state": "Running", "metadata": body.get("metadata") or {}}
+            return httpx.Response(
+                202,
+                json={
+                    "id": sandbox_id,
+                    "status": {"state": "Running"},
+                    "entrypoint": ["tail"],
+                    "createdAt": "2026-11-29T00:00:00Z",
+                    "metadata": sandboxes[sandbox_id]["metadata"],
+                },
+            )
+        if len(parts) >= 4 and parts[4:5] == ["endpoints"]:
+            return httpx.Response(200, json={"endpoint": "execd.test", "headers": {"x-test-sandbox": parts[3]}})
+        sandbox_id = parts[3] if len(parts) > 3 else ""
+        sandbox = sandboxes.get(sandbox_id)
+        if sandbox is None:
+            return httpx.Response(404, json={"code": "NOT_FOUND", "message": "sandbox not found"})
+        if request.method == "POST" and parts[4:] == ["renew-expiration"]:
+            return httpx.Response(200, json={"expiresAt": "2026-11-30T00:00:00Z"})
+        if request.method == "DELETE":
+            delete_requests.append(sandbox_id)
+            if delete_failures.get(sandbox_id, 0) > 0:
+                delete_failures[sandbox_id] -= 1
+                return httpx.Response(500, json={"code": "INTERNAL_ERROR", "message": "sentinel-private-sdk-error"})
+            sandbox["state"] = "Terminated"
+            return httpx.Response(204)
+        if request.method == "GET" and len(parts) == 4:
+            return httpx.Response(
+                200,
+                json={
+                    "id": sandbox_id,
+                    "status": {"state": sandbox["state"]},
+                    "entrypoint": ["tail"],
+                    "createdAt": "2026-11-29T00:00:00Z",
+                    "metadata": sandbox["metadata"],
+                },
+            )
+        return httpx.Response(404, json={"code": "UNEXPECTED", "message": f"{request.method} {path}"})
+
+    mock_transport = httpx.MockTransport(handle)
+    monkeypatch.setattr(
+        provider_module,
+        "_import_sdk",
+        lambda: (SandboxSync, partial(ConnectionConfigSync, transport=mock_transport, retry_policy=RetryPolicy(max_retries=0)), RunCommandOpts),
+    )
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "home"))
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir()
+    monkeypatch.setenv("DEER_FLOW_SKILLS_PATH", str(skills_root))
+    config = AppConfig(
+        sandbox=SandboxConfig(
+            use="deerflow.community.opensandbox:OpenSandboxProvider",
+            image="test-image@sha256:fixture",
+            api_key="sentinel-api-key",
+            domain="opensandbox.test",
+            protocol="http",
+            request_timeout=17,
+            ready_timeout=19,
+        )
+    )
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(config.model_dump_json(exclude_unset=True), encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(config_path))
+    push_current_app_config(config)
+    try:
+        yield SimpleNamespace(sandboxes=sandboxes, delete_requests=delete_requests, delete_failures=delete_failures)
+    finally:
+        pop_current_app_config()
+
+
+@pytest.mark.parametrize("recovers", [False, True])
+def test_real_sdk_failed_idle_reap_retire_fails_shutdown_and_retries_manager(real_sdk, tmp_path, recovers):
+    real_sdk.delete_failures["sbx-1"] = 1 if recovers else float("inf")
+    output = tmp_path / "real-sdk-idle-cleanup.jsonl"
+    args = ["--provider", "opensandbox", "--scenario", "idle_timeout", "--iterations", "1", "--warmup-iterations", "0", "--idle-timeout", "1", "--output", str(output)]
+    with pytest.raises(RuntimeError, match="sbx-1"):
+        bench.main(args)
+
+    text = output.read_text(encoding="utf-8")
+    rows = [json.loads(line) for line in text.splitlines()]
+    assert [row["warm_hit"] for row in rows[:-1]] == [False, False]
+    assert rows[-1]["scenario"] == "shutdown"
+    # The first failed DELETE fails the run either way. Only a remote that the
+    # retry did not delete is listed for manual cleanup.
+    assert rows[-1]["success"] is False
+    assert "sbx-1" in rows[-1]["error"]
+    assert ("unconfirmed" in rows[-1]["error"]) is not recovers
+    assert "sentinel-private-sdk-error" not in text
+    # Real SandboxSync.kill() failed during idle reap, shutdown destroyed sbx-2,
+    # and real SandboxManagerSync retried DELETE for sbx-1 during shutdown.
+    assert real_sdk.delete_requests == ["sbx-1", "sbx-2", "sbx-1"]
+    assert real_sdk.sandboxes["sbx-1"]["state"] == ("Terminated" if recovers else "Running")
+    assert real_sdk.sandboxes["sbx-2"]["state"] == "Terminated"
+    assert summarize.main([str(output), "--json"]) == 1
+
+
+def test_real_sdk_failed_retire_fails_only_its_own_iteration(real_sdk, tmp_path):
+    real_sdk.delete_failures["sbx-1"] = float("inf")
+    output = tmp_path / "real-sdk-cold.jsonl"
+    with pytest.raises(RuntimeError, match="sbx-1"):
+        bench.main([*COLD_ARGS, str(output)])
+    rows = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
+    assert [row["success"] for row in rows] == [False, True, True, False]
+    assert rows[-1]["scenario"] == "shutdown"
+    assert [sandbox["state"] for sandbox in real_sdk.sandboxes.values()] == ["Running", "Terminated", "Terminated"]
 
 
 @pytest.mark.parametrize("extra", [["--fault-inject", "0"], ["--health-check-skip-seconds", "1"]])

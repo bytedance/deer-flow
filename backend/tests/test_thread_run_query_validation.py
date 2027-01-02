@@ -7,6 +7,7 @@ from _router_auth_helpers import make_authed_test_app
 from fastapi.testclient import TestClient
 
 from app.gateway.routers import thread_runs
+from deerflow.constants import MAX_EVENT_SEQ
 from deerflow.runtime.runs.manager import EditReplayVisibility
 
 
@@ -62,6 +63,26 @@ def test_read_endpoints_reject_non_positive_seq_cursors(path: str, cursor: str, 
         response = client.get(path, params={cursor: value})
 
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("path", "cursor"),
+    [
+        ("/api/threads/thread-1/messages", "before_seq"),
+        ("/api/threads/thread-1/messages", "after_seq"),
+        ("/api/threads/thread-1/messages/page", "before_seq"),
+        ("/api/threads/thread-1/runs/run-1/messages", "before_seq"),
+        ("/api/threads/thread-1/runs/run-1/messages", "after_seq"),
+        ("/api/threads/thread-1/runs/run-1/events", "after_seq"),
+    ],
+)
+def test_read_endpoints_reject_seq_cursors_beyond_sql_integer_range(path: str, cursor: str):
+    with TestClient(_make_app()) as client:
+        at_limit = client.get(path, params={cursor: MAX_EVENT_SEQ})
+        beyond = client.get(path, params={cursor: MAX_EVENT_SEQ + 1})
+
+    assert at_limit.status_code == 200
+    assert beyond.status_code == 422
 
 
 def test_read_endpoints_accept_positive_limits_and_hit_store():

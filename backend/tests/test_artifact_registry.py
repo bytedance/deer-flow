@@ -28,6 +28,100 @@ def _entry(handle: str, i: int) -> dict:
     }
 
 
+@pytest.mark.parametrize("long_labels", [False, True])
+@pytest.mark.parametrize("max_chars", [3000, 2000, 160])
+def test_list_pages_walk_all_retained_rows_within_budgets(long_labels, max_chars):
+    entries = [_entry(f"art_{i:08x}", i) for i in range(80)]
+    if long_labels:
+        for entry in entries:
+            entry.update(display_name="🙂" * 800, tool_name="🙂" * 800)
+
+    cursor = None
+    seen = []
+    for _ in entries:
+        content = artifact_registry.list_artifact_page(entries, cursor=cursor, max_chars=max_chars)
+        assert len(content) <= max_chars
+        page = json.loads(content)
+        assert 1 <= len(page["artifacts"]) <= 20
+        seen.extend(row["handle"] for row in page["artifacts"])
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+        assert cursor == f"a.{seen[-1][4:]}"
+
+    assert cursor is None
+    assert seen == [entry["handle"] for entry in reversed(entries)]
+
+
+def test_list_pages_filter_types_and_keep_duplicate_names_and_consumed_rows():
+    entries = [{**_entry(f"art_{i:08x}", i), "artifact_type": kind, "display_name": "same.txt", "consumed_by": ["reader"] if i == 2 else []} for i, kind in enumerate(("file", "image", "file", "task", "data"))]
+
+    def list_rows(registry, kind=None):
+        page = json.loads(artifact_registry.list_artifact_page(registry, artifact_type=kind))
+        assert page["next_cursor"] is None
+        return [(row["handle"], row["display_name"], row["status"]) for row in page["artifacts"]]
+
+    files = [("art_00000002", "same.txt", "consumed"), ("art_00000000", "same.txt", "available")]
+    image = [("art_00000001", "same.txt", "available")]
+    assert list_rows(entries) == [files[0], *image, files[1]]
+    assert list_rows(entries, "file") == files
+    assert list_rows(entries, "image") == image
+    assert list_rows(None) == list_rows([]) == list_rows(entries[3:]) == list_rows(entries[:1], "image") == []
+
+
+@pytest.mark.parametrize("suffix", ["?sig=secret/query-part\\private", "#section=secret/fragment-part\\private"])
+def test_list_page_projects_url_path_for_both_legacy_label_formats(suffix):
+    url = f"https://files.example/report.pdf{suffix}"
+    entries = [
+        {**_entry("art_00000001", 1), "real_ref": url, "display_name": url.rsplit("/", 1)[-1]},
+        {**_entry("art_00000002", 2), "real_ref": url, "display_name": url.replace("\\", "/").rsplit("/", 1)[-1]},
+    ]
+    content = artifact_registry.list_artifact_page(entries)
+    assert [row["display_name"] for row in json.loads(content)["artifacts"]] == ["report.pdf", "report.pdf"]
+    assert all(secret not in content for secret in ("files.example", "secret", "query-part", "fragment-part", "private"))
+
+
+def test_list_pages_preserve_distinct_chinese_name_prefixes_with_a_small_budget():
+    names = [prefix + "报告资料" * 100 + ".pdf" for prefix in ("甲组", "乙组")]
+    entries = [{**_entry(f"art_{index:08x}", index), "display_name": name} for index, name in enumerate(names)]
+    cursor = None
+    for name, entry in zip(reversed(names), reversed(entries), strict=True):
+        content = artifact_registry.list_artifact_page(entries, cursor=cursor, max_chars=512)
+        page = json.loads(content)
+        [row] = page["artifacts"]
+        assert row["handle"] == entry["handle"]
+        assert row["display_name"].startswith(name[:2])
+        assert name.startswith(row["display_name"])
+        assert 500 <= len(content) <= 512
+        cursor = page["next_cursor"]
+        assert cursor == ("a.00000001" if entry is entries[1] else None)
+
+
+def test_list_page_reports_when_budget_cannot_fit_a_handle():
+    content = artifact_registry.list_artifact_page([_entry("art_00000001", 1)], max_chars=50)
+    assert len(content) <= 50
+    assert json.loads(content) == {"error": "budget_too_small"}
+
+
+@pytest.mark.parametrize(
+    ("cursor", "artifact_type", "error"),
+    [("art_00000001", None, "invalid_cursor"), ("f.00000001\n", "file", "invalid_cursor"), ("f.00000001", "image", "invalid_cursor"), ("f.00000001", None, "invalid_cursor"), ("f.00000002", "file", "stale_cursor")],
+)
+def test_list_pages_reject_invalid_or_evicted_cursors(cursor, artifact_type, error):
+    page = json.loads(artifact_registry.list_artifact_page([_entry("art_00000001", 1)], artifact_type=artifact_type, cursor=cursor))
+    assert page["error"] == error
+    assert cursor.strip() not in page["message"]
+
+
+def test_list_pages_resume_before_anchor_after_new_captures():
+    entries = [_entry(f"art_{i:08x}", i) for i in range(22)]
+    first = json.loads(artifact_registry.list_artifact_page(entries, artifact_type="file"))
+    assert first["next_cursor"] == "f.00000002"
+    next_page = json.loads(artifact_registry.list_artifact_page([*entries, _entry("art_00000016", 22)], artifact_type="file", cursor=first["next_cursor"]))
+    assert [row["handle"] for row in next_page["artifacts"]] == ["art_00000001", "art_00000000"]
+    assert next_page["next_cursor"] is None
+
+
 def test_generate_handle_deterministic():
     assert generate_handle("thread-1", "call-1", 0) == generate_handle("thread-1", "call-1", 0)
 
@@ -655,6 +749,313 @@ def test_no_extraction_from_error_result():
     assert entries == []
 
 
+@pytest.mark.parametrize(
+    "message_factory",
+    [
+        pytest.param(
+            lambda: ToolMessage(
+                content="Error: File not found: /mnt/user-data/workspace/missing.py",
+                tool_call_id="call-err-meta",
+                name="str_replace",
+                additional_kwargs={"deerflow_tool_meta": {"status": "error", "source": "tool_return"}},
+            ),
+            id="deerflow-tool-meta-text-error",
+        ),
+        pytest.param(
+            lambda: ToolMessage(
+                content="cp: cannot create '/mnt/user-data/outputs/final.pdf'\nExit Code: 1",
+                tool_call_id="call-err-bash",
+                name="bash",
+                additional_kwargs={"deerflow_tool_meta": {"status": "error", "source": "content_analysis"}},
+            ),
+            id="deerflow-tool-meta-bash-exit",
+        ),
+        pytest.param(
+            lambda: ToolMessage(
+                content=[
+                    {"type": "text", "text": "Failed writing /mnt/user-data/outputs/out.pdf"},
+                    create_file_block(url="https://files.example/out.pdf", mime_type="application/pdf"),
+                    create_image_block(url="https://files.example/chart.png", mime_type="image/png"),
+                ],
+                tool_call_id="call-err-structured",
+                name="mcp_export",
+                artifact={
+                    "structured_content": {"file": "/mnt/user-data/outputs/structured.pdf", "task_id": "job-99"},
+                    "resource_links": [{"name": "out", "uri": "https://files.example/link.pdf", "mime_type": "application/pdf"}],
+                },
+                additional_kwargs={"deerflow_tool_meta": {"status": "error", "source": "tool_return"}},
+            ),
+            id="deerflow-tool-meta-structured-and-blocks",
+        ),
+        *[
+            pytest.param(
+                lambda sub_status=sub_status: ToolMessage(
+                    content="Task Failed. Error: could not write /mnt/user-data/outputs/report.pdf",
+                    tool_call_id="call-err-subagent",
+                    name="task",
+                    additional_kwargs={"subagent_status": sub_status},
+                ),
+                id=f"subagent-status-{sub_status}",
+            )
+            for sub_status in ("failed", "cancelled", "timed_out", "polling_timed_out")
+        ],
+        pytest.param(
+            lambda: ToolMessage(
+                content="HTTP 404 while downloading https://files.example/report.pdf",
+                tool_call_id="call-err-http",
+                name="web_fetch",
+                artifact={"deerflow_http_response": {"status_code": 404}},
+            ),
+            id="http-404-response-artifact",
+        ),
+        pytest.param(
+            lambda: ToolMessage(
+                content="Failed writing /mnt/user-data/outputs/receipt_err.pdf",
+                tool_call_id="call-err-receipt",
+                name="write_file",
+                additional_kwargs={
+                    "deerflow_tool_receipt": {
+                        "tool_call_id": "call-err-receipt",
+                        "tool_name": "write_file",
+                        "status": "error",
+                        "args_sha256": "0" * 16,
+                        "output_sha256": "1" * 16,
+                        "output_bytes": 53,
+                        "created_at": "2026-12-26T00:00:00+00:00",
+                    }
+                },
+            ),
+            id="stamped-error-receipt",
+        ),
+        pytest.param(
+            lambda: ToolMessage(
+                content="cp: cannot create '/mnt/user-data/outputs/legacy.pdf'\nExit Code: 1",
+                tool_call_id="call-err-legacy-bash",
+                name="bash",
+                additional_kwargs={"deerflow_tool_meta": {"status": "success", "source": "content_analysis"}},
+            ),
+            id="legacy-bash-content-analysis-nonzero-exit",
+        ),
+    ],
+)
+def test_no_extraction_from_structured_error_metadata(message_factory):
+    result = message_factory()
+    assert result.status == "success"
+    assert extract_artifacts_from_result(result, thread_id="thread-1") == []
+
+
+def test_extraction_preserves_partial_success_and_tolerates_malformed_metadata():
+    partial = ToolMessage(
+        content="Wrote /mnt/user-data/outputs/partial.md with warnings",
+        tool_call_id="call-partial",
+        name="export_tool",
+        additional_kwargs={"deerflow_tool_meta": {"status": "partial_success", "source": "tool_return"}},
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(partial, thread_id="thread-1")] == ["/mnt/user-data/outputs/partial.md"]
+
+    read_doc = ToolMessage(
+        content="Error: example documented in /mnt/user-data/outputs/guide.md",
+        tool_call_id="call-read-doc",
+        name="read_file",
+        additional_kwargs={"deerflow_tool_meta": {"status": "success", "source": "tool_return"}},
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(read_doc, thread_id="thread-1")] == ["/mnt/user-data/outputs/guide.md"]
+
+    http_ok = ToolMessage(
+        content="Fetched https://files.example/report.pdf",
+        tool_call_id="call-http-200",
+        name="web_fetch",
+        artifact={"deerflow_http_response": {"status_code": 200}},
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(http_ok, thread_id="thread-1")] == ["https://files.example/report.pdf"]
+
+    corrupt = ToolMessage.model_construct(
+        content="Saved /mnt/user-data/outputs/recovered.md",
+        tool_call_id="call-corrupt",
+        name="write_file",
+        status="success",
+        artifact="not-a-dict",
+        additional_kwargs="not-a-dict",
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(corrupt, thread_id="thread-1")] == ["/mnt/user-data/outputs/recovered.md"]
+
+    corrupt_nested = ToolMessage(
+        content="Saved /mnt/user-data/outputs/recovered2.md",
+        tool_call_id="call-corrupt-nested",
+        name="write_file",
+        additional_kwargs={"deerflow_tool_meta": "corrupt", "deerflow_tool_receipt": "corrupt"},
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(corrupt_nested, thread_id="thread-1")] == ["/mnt/user-data/outputs/recovered2.md"]
+
+    from deerflow.agents.middlewares.tool_result_meta import normalize_tool_message
+
+    for unhashable_status in ([], {"state": "error"}):
+        nested_meta = ToolMessage(
+            content="Saved /mnt/user-data/outputs/recovered3.md",
+            tool_call_id="call-unhashable-status",
+            name="write_file",
+            additional_kwargs={"deerflow_tool_meta": {"status": unhashable_status}, "subagent_status": []},
+        )
+        normalized = normalize_tool_message(nested_meta)
+        round_tripped = ToolMessage.model_validate_json(normalized.model_dump_json())
+        assert [e["real_ref"] for e in extract_artifacts_from_result(round_tripped, thread_id="thread-1")] == ["/mnt/user-data/outputs/recovered3.md"]
+
+        nested_with_failure = ToolMessage(
+            content="Task Failed. Error: could not write /mnt/user-data/outputs/missing.md",
+            tool_call_id="call-unhashable-fail",
+            name="task",
+            additional_kwargs={"deerflow_tool_meta": {"status": unhashable_status}, "subagent_status": "failed"},
+        )
+        assert extract_artifacts_from_result(nested_with_failure, thread_id="thread-1") == []
+
+
+def test_error_receipt_requires_matching_call_id_and_tool_name():
+    def _receipt(*, tool_call_id: str, tool_name: str, status: str = "error") -> dict[str, object]:
+        return {
+            "tool_call_id": tool_call_id,
+            "tool_name": tool_name,
+            "status": status,
+            "args_sha256": "0" * 16,
+            "output_sha256": "1" * 16,
+            "output_bytes": 42,
+            "created_at": "2026-12-30T00:00:00+00:00",
+        }
+
+    wrong_call_id = ToolMessage(
+        content="Saved /mnt/user-data/outputs/report.pdf",
+        tool_call_id="call-make-1",
+        name="make_file",
+        additional_kwargs={"deerflow_tool_receipt": _receipt(tool_call_id="call-other", tool_name="make_file")},
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(wrong_call_id, thread_id="thread-1")] == ["/mnt/user-data/outputs/report.pdf"]
+
+    wrong_tool_name = ToolMessage(
+        content="Saved /mnt/user-data/outputs/report.pdf",
+        tool_call_id="call-make-1",
+        name="make_file",
+        additional_kwargs={"deerflow_tool_receipt": _receipt(tool_call_id="call-make-1", tool_name="other_tool")},
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(wrong_tool_name, thread_id="thread-1")] == ["/mnt/user-data/outputs/report.pdf"]
+
+    blank_receipt_name = ToolMessage(
+        content="Saved /mnt/user-data/outputs/report.pdf",
+        tool_call_id="call-make-1",
+        name="make_file",
+        additional_kwargs={"deerflow_tool_receipt": _receipt(tool_call_id="call-make-1", tool_name="")},
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(blank_receipt_name, thread_id="thread-1")] == ["/mnt/user-data/outputs/report.pdf"]
+
+    empty_call_ids = ToolMessage(
+        content="Saved /mnt/user-data/outputs/report.pdf",
+        tool_call_id="",
+        name="make_file",
+        additional_kwargs={"deerflow_tool_receipt": _receipt(tool_call_id="", tool_name="make_file")},
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(empty_call_ids, thread_id="thread-1")] == ["/mnt/user-data/outputs/report.pdf"]
+
+    matching = ToolMessage(
+        content="Failed writing /mnt/user-data/outputs/report.pdf",
+        tool_call_id="call-make-1",
+        name="make_file",
+        additional_kwargs={"deerflow_tool_receipt": _receipt(tool_call_id="call-make-1", tool_name="make_file")},
+    )
+    assert extract_artifacts_from_result(matching, thread_id="thread-1") == []
+
+    nameless_matching = ToolMessage(
+        content="Failed writing /mnt/user-data/outputs/report.pdf",
+        tool_call_id="call-make-1",
+        name=None,
+        additional_kwargs={"deerflow_tool_receipt": _receipt(tool_call_id="call-make-1", tool_name="make_file")},
+    )
+    assert extract_artifacts_from_result(nameless_matching, thread_id="thread-1") == []
+
+
+def test_legacy_content_analysis_success_yields_to_structured_failures():
+    stale_meta = {"status": "success", "source": "content_analysis"}
+
+    failed_task = ToolMessage(
+        content="Diagnostic log written to /mnt/user-data/outputs/diag.pdf",
+        tool_call_id="call-task-1",
+        name="task",
+        additional_kwargs={"deerflow_tool_meta": dict(stale_meta), "subagent_status": "failed"},
+    )
+    assert extract_artifacts_from_result(failed_task, thread_id="thread-1") == []
+
+    http_404 = ToolMessage(
+        content="Not found at https://files.example/missing.pdf",
+        tool_call_id="call-fetch-404",
+        name="web_fetch",
+        artifact={"deerflow_http_response": {"status_code": 404}},
+        additional_kwargs={"deerflow_tool_meta": dict(stale_meta)},
+    )
+    assert extract_artifacts_from_result(http_404, thread_id="thread-1") == []
+
+    matching_error_receipt = ToolMessage(
+        content="Failed writing /mnt/user-data/outputs/receipt_stale.pdf",
+        tool_call_id="call-stale-receipt",
+        name="make_file",
+        additional_kwargs={
+            "deerflow_tool_meta": dict(stale_meta),
+            "deerflow_tool_receipt": {
+                "tool_call_id": "call-stale-receipt",
+                "tool_name": "make_file",
+                "status": "error",
+                "args_sha256": "0" * 16,
+                "output_sha256": "1" * 16,
+                "output_bytes": 55,
+                "created_at": "2026-12-30T00:00:00+00:00",
+            },
+        },
+    )
+    assert extract_artifacts_from_result(matching_error_receipt, thread_id="thread-1") == []
+
+    legacy_max_turns_failed = ToolMessage(
+        content="Stopped before creating /mnt/user-data/outputs/unfinished.pdf",
+        tool_call_id="call-task-legacy-fail",
+        name="task",
+        additional_kwargs={"deerflow_tool_meta": dict(stale_meta), "subagent_status": "max_turns_reached"},
+    )
+    assert extract_artifacts_from_result(legacy_max_turns_failed, thread_id="thread-1") == []
+
+    legacy_max_turns_recovered = ToolMessage(
+        content="Partial result saved to /mnt/user-data/outputs/partial_recovered.pdf",
+        tool_call_id="call-task-legacy-ok",
+        name="task",
+        additional_kwargs={
+            "deerflow_tool_meta": dict(stale_meta),
+            "subagent_status": "max_turns_reached",
+            "subagent_result_brief": "Saved /mnt/user-data/outputs/partial_recovered.pdf",
+        },
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(legacy_max_turns_recovered, thread_id="thread-1")] == ["/mnt/user-data/outputs/partial_recovered.pdf"]
+
+    clean_legacy_success = ToolMessage(
+        content="Fetched https://files.example/ok.pdf",
+        tool_call_id="call-fetch-200",
+        name="web_fetch",
+        artifact={"deerflow_http_response": {"status_code": 200}},
+        additional_kwargs={"deerflow_tool_meta": dict(stale_meta)},
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(clean_legacy_success, thread_id="thread-1")] == ["https://files.example/ok.pdf"]
+
+    explicit_producer_bash_success = ToolMessage(
+        content="Wrote /mnt/user-data/outputs/printed_marker.txt\nExit Code: 1",
+        tool_call_id="call-bash-ok",
+        name="bash",
+        additional_kwargs={"deerflow_tool_meta": {"status": "success", "source": "tool_return", "exit_code": 0}},
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(explicit_producer_bash_success, thread_id="thread-1")] == ["/mnt/user-data/outputs/printed_marker.txt"]
+
+    explicit_partial_success = ToolMessage(
+        content="Partial download from https://files.example/partial.pdf",
+        tool_call_id="call-partial-http",
+        name="web_fetch",
+        artifact={"deerflow_http_response": {"status_code": 404}},
+        additional_kwargs={"deerflow_tool_meta": {"status": "partial_success", "source": "tool_return"}},
+    )
+    assert [e["real_ref"] for e in extract_artifacts_from_result(explicit_partial_success, thread_id="thread-1")] == ["https://files.example/partial.pdf"]
+
+
 def test_no_extraction_from_plain_text_without_refs():
     result = ToolMessage(content="All done", tool_call_id="call-6", name="mcp_server_analyze")
     entries = extract_artifacts_from_result(result, thread_id="thread-1")
@@ -1075,3 +1476,98 @@ def test_raw_json_text_preserves_a_quoted_sandbox_path(text_block):
 
     assert [entry["real_ref"] for entry in entries] == [path]
     assert entries[0]["display_name"] == "quarterly report.pdf"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "render.mp4?token=abc",
+        "clip.mov#t=1",
+        "audio.wav",
+        "photo.WEBP",
+        "diagram.svg",
+        "scan.tiff",
+        "slides.odp",
+        "book.epub",
+        "macro.pptm",
+    ],
+)
+@pytest.mark.parametrize("text_block", [False, True])
+def test_text_remote_media_and_document_urls_are_captured(path, text_block):
+    url = f"https://files.example/{path}"
+    text = f"Generated: {url}"
+    message = ToolMessage(
+        content=[{"type": "text", "text": text}] if text_block else text,
+        tool_call_id="generate-media",
+        name="generate_media",
+    )
+
+    entries = extract_artifacts_from_result(message, thread_id="media-thread")
+
+    assert [entry["real_ref"] for entry in entries] == [url]
+
+
+@pytest.mark.parametrize("path", ["video.mp4x", "video.mp4/download", "download?name=video.mp4"])
+def test_remote_media_extension_requires_the_complete_path(path):
+    assert _detect_refs_in_text(f"Generated: https://files.example/{path}") == []
+
+
+def test_text_url_before_image_block_keeps_structured_type_and_mime():
+    url = "https://files.example/show.webp"
+    message = ToolMessage(
+        content=[
+            {"type": "text", "text": f"Generated {url}"},
+            create_image_block(url=url, mime_type="image/webp"),
+        ],
+        tool_call_id="show-image",
+        name="generate_image",
+    )
+
+    entries = extract_artifacts_from_result(message, thread_id="media-thread")
+
+    assert [entry["real_ref"] for entry in entries] == [url]
+    assert entries[0]["artifact_type"] == "image"
+    assert entries[0]["mime_type"] == "image/webp"
+
+
+def test_text_url_before_file_block_keeps_structured_mime():
+    url = "https://files.example/clip.mp4"
+    message = ToolMessage(
+        content=[
+            {"type": "text", "text": f"Video: {url}"},
+            create_file_block(url=url, mime_type="video/mp4"),
+        ],
+        tool_call_id="show-video",
+        name="generate_video",
+    )
+
+    entries = extract_artifacts_from_result(message, thread_id="media-thread")
+
+    assert [entry["real_ref"] for entry in entries] == [url]
+    assert entries[0]["artifact_type"] == "file"
+    assert entries[0]["mime_type"] == "video/mp4"
+
+
+def test_text_url_before_structured_block_keeps_handle_and_order():
+    image_url = "https://files.example/first.webp"
+    other_url = "https://files.example/second.mp4"
+    text = f"Generated {image_url} and {other_url}"
+    message = ToolMessage(
+        content=[
+            {"type": "text", "text": text},
+            create_image_block(url=image_url, mime_type="image/webp"),
+        ],
+        tool_call_id="two-media",
+        name="generate_image",
+    )
+
+    entries = extract_artifacts_from_result(message, thread_id="media-thread")
+    text_only = extract_artifacts_from_result(
+        ToolMessage(content=[{"type": "text", "text": text}], tool_call_id="two-media", name="generate_image"),
+        thread_id="media-thread",
+    )
+
+    assert [entry["real_ref"] for entry in entries] == [image_url, other_url]
+    assert [entry["handle"] for entry in entries] == [entry["handle"] for entry in text_only]
+    assert (entries[0]["artifact_type"], entries[0]["mime_type"]) == ("image", "image/webp")
+    assert "mime_type" not in entries[1]

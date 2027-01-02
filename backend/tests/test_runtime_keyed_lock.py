@@ -61,7 +61,7 @@ async def test_goal_and_checkpoint_lock_domains_remain_independent() -> None:
     await checkpoint_entered.wait()
     goal_task = asyncio.create_task(hold_goal())
     try:
-        await asyncio.wait_for(goal_entered.wait(), timeout=1)
+        await asyncio.wait_for(goal_entered.wait(), timeout=10)
     finally:
         release_checkpoint.set()
         await checkpoint_task

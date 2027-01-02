@@ -121,3 +121,8 @@ class ToolOutputConfig(BaseModel):
         default=1,
         description="Never elide the content of the newest N successful write_file calls (counted across all paths), even when superseded, so the model can still say what it just wrote without a read. 0 keeps none.",
     )
+
+    def inline_char_limit(self, tool_name: str) -> int | None:
+        """Return the first size threshold that can rewrite a budgeted result."""
+        limits = (self.tool_overrides.get(tool_name, self.externalize_min_chars), self.fallback_max_chars)
+        return min((limit for limit in limits if limit > 0), default=None)

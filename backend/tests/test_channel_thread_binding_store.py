@@ -657,7 +657,7 @@ async def test_channel_service_stop_during_the_legacy_import_invalidates_that_st
         service.manager.start = manager_start  # type: ignore[method-assign]
 
         start_task = asyncio.create_task(service.start())
-        await asyncio.wait_for(import_entered.wait(), timeout=1)
+        await asyncio.wait_for(import_entered.wait(), timeout=10)
         await service.stop()  # lands during the import: bumps the shutdown generation
         release_import.set()
         await asyncio.wait_for(start_task, timeout=5)
