@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import logging
+import operator
 import threading
 import weakref
 from contextlib import suppress
@@ -10,7 +11,8 @@ from typing import Annotated, Any, NotRequired, TypedDict
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
-from langchain_core.messages import AIMessage, AIMessageChunk, AnyMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, AnyMessage, HumanMessage, RemoveMessage, ToolMessage
+from langgraph._internal._constants import NULL_TASK_ID
 from langgraph.channels.delta import DeltaChannel
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.memory import InMemorySaver
@@ -2560,7 +2562,7 @@ async def test_rollback_forks_pre_run_checkpoint_without_deleting_thread(monkeyp
     assert checkpointer.aput_writes.await_args_list == [
         call(
             {"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": "restored-1"}},
-            [("messages", {"content": "first"}), ("status", "done")],
+            [("status", "done")],
             task_id="task-a",
         ),
         call(
@@ -2919,7 +2921,7 @@ async def test_rollback_propagates_aput_writes_failure(monkeypatch):
             run_id="run-1",
             rollback_point=_make_rollback_point(
                 pending_writes=[
-                    ("task-a", "messages", "value"),
+                    ("task-a", "status", "value"),
                 ],
             ),
             snapshot_capture_failed=False,
@@ -3110,6 +3112,178 @@ async def test_rollback_restores_pre_run_pending_writes_for_delta_checkpoints():
     latest_tuple = await checkpointer.aget_tuple(thread_config)
     assert latest_tuple.pending_writes == [("task-in-flight", "title", "in-flight-title")]
     assert [message.content for message in (await accessor.aget(thread_config)).values["messages"]] == ["turn-0"]
+
+
+class _AdditiveFullState(_FullChannelState):
+    history: Annotated[list[str], operator.add]
+
+
+class _AdditiveDeltaState(_DeltaChannelState):
+    history: Annotated[list[str], operator.add]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "mode,state_schema",
+    [("full", _FullChannelState), ("delta", _DeltaChannelState)],
+)
+async def test_rollback_skips_reattaching_remove_message_pending_writes(mode, state_schema):
+    """Rollback already overwrites materialized messages, so reattaching raw
+    RemoveMessage writes breaks subsequent runs."""
+    checkpointer = InMemorySaver()
+
+    def _noop(_state: dict[str, Any]) -> dict[str, Any]:
+        return {}
+
+    builder = StateGraph(state_schema)
+    builder.add_node("noop", _noop)
+    builder.add_edge(START, "noop")
+    builder.add_edge("noop", END)
+    graph = builder.compile(checkpointer=checkpointer)
+    accessor = CheckpointStateAccessor.bind(graph, checkpointer, mode=mode)
+    thread_config = {"configurable": {"thread_id": "thread-1"}}
+
+    await graph.ainvoke(
+        {"messages": [HumanMessage(content="hi", id="h1"), AIMessage(content="ok", id="a1")]},
+        thread_config,
+        durability="sync",
+    )
+    pre_run_snapshot = await accessor.aget(thread_config)
+    pre_run_checkpoint_id = pre_run_snapshot.config["configurable"]["checkpoint_id"]
+    checkpointer.put_writes(
+        {"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": pre_run_checkpoint_id}},
+        [("messages", [RemoveMessage(id="h1")]), ("title", "keep-me")],
+        task_id=NULL_TASK_ID,
+    )
+
+    rollback_point = await _capture_rollback_point(accessor, checkpointer, thread_config)
+    assert rollback_point is not None
+    assert [message.id for message in rollback_point.messages] == ["a1"]
+
+    await graph.ainvoke({"messages": [HumanMessage(content="cancelled", id="c1")]}, thread_config, durability="sync")
+    await _rollback_to_pre_run_checkpoint(
+        accessor=accessor,
+        checkpointer=checkpointer,
+        thread_id="thread-1",
+        run_id="run-1",
+        rollback_point=rollback_point,
+        snapshot_capture_failed=False,
+    )
+
+    latest_tuple = await checkpointer.aget_tuple(thread_config)
+    assert latest_tuple.pending_writes == [(NULL_TASK_ID, "title", "keep-me")]
+    assert all(channel != "messages" for _, channel, _ in latest_tuple.pending_writes)
+
+    result = await graph.ainvoke({"messages": [HumanMessage(content="next", id="h2")]}, thread_config, durability="sync")
+    assert [message.id for message in result["messages"]] == ["a1", "h2"]
+
+
+@pytest.mark.anyio
+async def test_rollback_delta_parallel_remove_message_survives_metadata_checkpoint():
+    """A metadata-only checkpoint written after delta rollback must not replay
+    already-materialized RemoveMessage writes."""
+    checkpointer = InMemorySaver()
+
+    def _route(state: dict[str, Any]) -> Any:
+        if state["messages"] and getattr(state["messages"][-1], "content", "") in ("cancelled", "next"):
+            return "answer"
+        return ["a", "b"]
+
+    def _node_a(_state: dict[str, Any]) -> dict[str, Any]:
+        return {"messages": [RemoveMessage(id="h1")]}
+
+    def _node_b(_state: dict[str, Any]) -> dict[str, Any]:
+        raise RuntimeError("boom")
+
+    def _answer(_state: dict[str, Any]) -> dict[str, Any]:
+        return {"messages": [AIMessage(content="ans", id="ans1")]}
+
+    builder = StateGraph(_DeltaChannelState)
+    builder.add_node("a", _node_a)
+    builder.add_node("b", _node_b)
+    builder.add_node("answer", _answer)
+    builder.add_conditional_edges(START, _route, ["a", "b", "answer"])
+    builder.add_edge("a", END)
+    builder.add_edge("b", END)
+    builder.add_edge("answer", END)
+    graph = builder.compile(checkpointer=checkpointer)
+    accessor = CheckpointStateAccessor.bind(graph, checkpointer, mode="delta")
+    thread_config = {"configurable": {"thread_id": "thread-1"}}
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await graph.ainvoke(
+            {"messages": [HumanMessage(content="hi", id="h1"), AIMessage(content="ok", id="a1")]},
+            thread_config,
+            durability="sync",
+        )
+
+    rollback_point = await _capture_rollback_point(accessor, checkpointer, thread_config)
+    assert rollback_point is not None
+    assert [message.id for message in rollback_point.messages] == ["a1"]
+
+    await graph.ainvoke({"messages": [HumanMessage(content="cancelled", id="c1")]}, thread_config, durability="sync")
+    await _rollback_to_pre_run_checkpoint(
+        accessor=accessor,
+        checkpointer=checkpointer,
+        thread_id="thread-1",
+        run_id="run-1",
+        rollback_point=rollback_point,
+        snapshot_capture_failed=False,
+    )
+    await persist_run_durations(checkpointer=checkpointer, thread_id="thread-1", durations={"run-1": 3})
+
+    restored = await accessor.aget(thread_config)
+    assert [message.id for message in restored.values["messages"]] == ["a1"]
+
+    result = await graph.ainvoke({"messages": [HumanMessage(content="next", id="h2")]}, thread_config, durability="sync")
+    assert [message.id for message in result["messages"]] == ["a1", "h2", "ans1"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "mode,state_schema",
+    [("full", _AdditiveFullState), ("delta", _AdditiveDeltaState)],
+)
+async def test_rollback_skips_overwritten_additive_reducer_pending_writes(mode, state_schema):
+    """Delta rollback overwrites additive reducer channels with materialized
+    state, so reattaching their raw pending writes must not double-apply."""
+    checkpointer = InMemorySaver()
+
+    def _noop(_state: dict[str, Any]) -> dict[str, Any]:
+        return {}
+
+    builder = StateGraph(state_schema)
+    builder.add_node("noop", _noop)
+    builder.add_edge(START, "noop")
+    builder.add_edge("noop", END)
+    graph = builder.compile(checkpointer=checkpointer)
+    accessor = CheckpointStateAccessor.bind(graph, checkpointer, mode=mode)
+    thread_config = {"configurable": {"thread_id": "thread-1"}}
+
+    await graph.ainvoke({"messages": [HumanMessage(content="hi", id="h1")], "history": ["p0"]}, thread_config, durability="sync")
+    pre_run_snapshot = await accessor.aget(thread_config)
+    pre_run_checkpoint_id = pre_run_snapshot.config["configurable"]["checkpoint_id"]
+    checkpointer.put_writes(
+        {"configurable": {"thread_id": "thread-1", "checkpoint_ns": "", "checkpoint_id": pre_run_checkpoint_id}},
+        [("history", ["x1"])],
+        task_id=NULL_TASK_ID,
+    )
+
+    rollback_point = await _capture_rollback_point(accessor, checkpointer, thread_config)
+    assert rollback_point is not None
+
+    await graph.ainvoke({"messages": [HumanMessage(content="cancelled", id="c1")]}, thread_config, durability="sync")
+    await _rollback_to_pre_run_checkpoint(
+        accessor=accessor,
+        checkpointer=checkpointer,
+        thread_id="thread-1",
+        run_id="run-1",
+        rollback_point=rollback_point,
+        snapshot_capture_failed=False,
+    )
+
+    result = await graph.ainvoke({"messages": [HumanMessage(content="next", id="h2")]}, thread_config, durability="sync")
+    assert result["history"] == ["p0", "x1"]
 
 
 @pytest.mark.anyio
