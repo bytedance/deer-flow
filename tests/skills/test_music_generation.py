@@ -55,6 +55,40 @@ def test_with_lyrics_payload_and_writes(monkeypatch, tmp_path):
     assert "Successfully generated music" in msg
 
 
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_accepts_spec_with_and_without_bom(monkeypatch, tmp_path, encoding):
+    """A spec saved by Windows PowerShell `Set-Content -Encoding UTF8` carries a
+    leading BOM; `json.load` on a plain `utf-8` read rejects it before the first
+    request. The generator accepts both forms and sends the same payload."""
+    monkeypatch.setenv("MINIMAX_API_KEY", "m")
+    captured = {}
+    monkeypatch.setattr(mus.requests, "post", _post_ok(captured))
+    spec = tmp_path / "s.json"
+    spec.write_text('{"prompt":"pop, happy","lyrics":"[verse]\\nla la"}', encoding=encoding)
+    out = tmp_path / "o.mp3"
+
+    msg = mus.generate_music(str(spec), str(out))
+
+    assert out.read_bytes() == _ID3_AUDIO
+    assert captured["json"]["prompt"] == "pop, happy"
+    assert captured["json"]["lyrics"] == "[verse]\nla la"
+    assert "Successfully generated music" in msg
+
+
+def test_bom_spec_does_not_leak_ufeff_into_prompt(monkeypatch, tmp_path):
+    """The BOM must be consumed by the decoder, not carried into the request."""
+    monkeypatch.setenv("MINIMAX_API_KEY", "m")
+    captured = {}
+    monkeypatch.setattr(mus.requests, "post", _post_ok(captured))
+    spec = tmp_path / "s.json"
+    spec.write_text('{"prompt":"jazz"}', encoding="utf-8-sig")
+
+    mus.generate_music(str(spec), str(tmp_path / "o.mp3"))
+
+    assert captured["json"]["prompt"] == "jazz"
+    assert "\ufeff" not in captured["json"]["prompt"]
+
+
 def test_instrumental_sets_flag(monkeypatch, tmp_path):
     monkeypatch.setenv("MINIMAX_API_KEY", "m")
     captured = {}
