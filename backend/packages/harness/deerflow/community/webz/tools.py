@@ -11,6 +11,7 @@ import httpx
 from langchain.tools import tool
 
 from deerflow.community.provider_credentials import resolve_api_key
+from deerflow.community.search_filters import domain_list, matches_domain_scope
 from deerflow.community.search_time_range import SearchTimeRange
 from deerflow.community.url_safety import safe_public_result_url
 from deerflow.config import get_app_config
@@ -23,6 +24,12 @@ def _options() -> dict:
     return dict(config.model_extra or {}) if config else {}
 
 
+def _domain_filters(options: dict) -> tuple[list[str], list[str]] | None:
+    include = domain_list(options, "include_domains")
+    exclude = domain_list(options, "exclude_domains")
+    return (include, exclude) if include or exclude else None
+
+
 def _count(value: object) -> int:
     try:
         if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
@@ -33,11 +40,14 @@ def _count(value: object) -> int:
         return 5
 
 
-def _normalize(payload: object, count: int) -> list[dict]:
+def _normalize(payload: object, count: int, domain_scope: tuple[list[str], list[str]] | None = None) -> list[dict]:
     if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
         raise ValueError("Invalid results")
+    # Without a filter, malformed entries still count toward the original page limit.
+    rows = payload["results"] if domain_scope else payload["results"][:count]
     results = []
-    for index, item in enumerate(payload["results"][:count]):
+    filtered_any = False
+    for index, item in enumerate(rows):
         try:
             if not isinstance(item, dict) or not isinstance(item.get("article"), dict):
                 raise ValueError("Invalid article")
@@ -53,12 +63,17 @@ def _normalize(payload: object, count: int) -> list[dict]:
             }
             if any(not isinstance(value, str) for value in result.values()):
                 raise ValueError("Invalid article fields")
+            if domain_scope and not matches_domain_scope(result["url"], *domain_scope):
+                filtered_any = True
+                continue
             result["url"] = safe_public_result_url(result["url"])
         except ValueError:
             logger.warning("Skipping malformed Webz result at index %d", index)
             continue
         results.append({**result, "source": metadata})
-    if payload["results"] and not results:
+        if len(results) == count:
+            break
+    if rows and not results and not filtered_any:
         raise ValueError("No valid articles")
     return results
 
@@ -114,6 +129,13 @@ async def web_search_tool(
 
     # Lazy configuration resolution can read files; keep it off the event loop.
     options = await asyncio.to_thread(_options)
+    domain_scope = None
+    if "include_domains" in options or "exclude_domains" in options:
+        try:
+            domain_scope = await asyncio.to_thread(_domain_filters, options)
+        except ValueError as exc:
+            logger.error("Invalid Webz domain filters: %s", exc)
+            return json.dumps({"error": str(exc)}), None
     key = resolve_api_key(options.get("api_key")) or resolve_api_key(os.getenv("WEBZ_API_KEY"))
     if not key:
         return json.dumps({"error": "Webz API key is missing; configure api_key or WEBZ_API_KEY"}), None
@@ -142,7 +164,11 @@ async def web_search_tool(
                 json=body,
             )
             response.raise_for_status()
-            results = _normalize(response.json(), count)
+            # Matching internationalized hosts can load the Punycode codec from disk.
+            if domain_scope:
+                results = await asyncio.to_thread(_normalize, response.json(), count, domain_scope)
+            else:
+                results = _normalize(response.json(), count)
     except httpx.HTTPStatusError as exc:
         status_code = exc.response.status_code
         return json.dumps({"error": f"Webz request failed (HTTP {status_code})"}), {"deerflow_http_response": {"status_code": status_code}}
