@@ -257,11 +257,7 @@ class UploadsMiddleware(AgentMiddleware[UploadsMiddlewareState]):
         last_message_index = len(messages) - 1
         while last_message_index >= 0:
             candidate = messages[last_message_index]
-            if (
-                isinstance(candidate, HumanMessage)
-                and (candidate.additional_kwargs or {}).get("hide_from_ui")
-                and read_human_input_response(candidate.additional_kwargs) is None
-            ):
+            if isinstance(candidate, HumanMessage) and (candidate.additional_kwargs or {}).get("hide_from_ui") and read_human_input_response(candidate.additional_kwargs) is None:
                 last_message_index -= 1
                 continue
             break
