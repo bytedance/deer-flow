@@ -60,8 +60,8 @@ def skill_activation_allowed(
         return True
     try:
         decision = authorization.provider.authorize(AuthzRequest(principal=authorization.principal, resource="skill", action="activate", target=skill_name))
-        if not isinstance(decision, AuthzDecision):
-            raise TypeError("AuthorizationProvider.authorize must return AuthzDecision")
+        if not isinstance(decision, AuthzDecision) or type(decision.allow) is not bool:
+            raise TypeError("AuthorizationProvider.authorize must return AuthzDecision with a bool allow")
         return decision.allow
     except Exception:
         logger.warning("Authorization provider failed while checking skill:activate for '%s'", skill_name, exc_info=True)
@@ -83,8 +83,8 @@ async def skill_activation_allowed_async(
         return True
     try:
         decision = await authorization.provider.aauthorize(AuthzRequest(principal=authorization.principal, resource="skill", action="activate", target=skill_name))
-        if not isinstance(decision, AuthzDecision):
-            raise TypeError("AuthorizationProvider.aauthorize must return AuthzDecision")
+        if not isinstance(decision, AuthzDecision) or type(decision.allow) is not bool:
+            raise TypeError("AuthorizationProvider.aauthorize must return AuthzDecision with a bool allow")
         return decision.allow
     except Exception:
         logger.warning("Authorization provider failed while checking skill:activate for '%s'", skill_name, exc_info=True)

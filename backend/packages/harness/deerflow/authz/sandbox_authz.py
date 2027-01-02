@@ -166,8 +166,8 @@ def _authorization_request(principal: Principal) -> AuthzRequest:
 
 
 def _enforce_decision(decision: AuthzDecision, *, principal: Principal, method_name: str) -> None:
-    if not isinstance(decision, AuthzDecision):
-        raise TypeError(f"AuthorizationProvider.{method_name} must return AuthzDecision")
+    if not isinstance(decision, AuthzDecision) or type(decision.allow) is not bool:
+        raise TypeError(f"AuthorizationProvider.{method_name} must return AuthzDecision with a bool allow")
     if not decision.allow:
         raise SandboxAuthorizationError(role=principal.role)
 
