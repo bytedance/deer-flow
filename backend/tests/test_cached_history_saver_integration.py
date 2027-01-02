@@ -19,6 +19,7 @@ pass costs zero inner walks.
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Annotated, Any, TypedDict
 from uuid import uuid4
 
@@ -48,14 +49,19 @@ class _CountingInMemorySaver(InMemorySaver):
 
     def __init__(self) -> None:
         super().__init__()
-        self.history_walks = 0
+        # Strict msgpack uses shallow saver clones. Observe their walks too.
+        self._walks = Counter()
+
+    @property
+    def history_walks(self) -> int:
+        return self._walks["sync"] + self._walks["async"]
 
     def get_delta_channel_history(self, *, config: Any, channels: Any) -> Any:
-        self.history_walks += 1
+        self._walks["sync"] += 1
         return super().get_delta_channel_history(config=config, channels=channels)
 
     async def aget_delta_channel_history(self, *, config: Any, channels: Any) -> Any:
-        self.history_walks += 1
+        self._walks["async"] += 1
         return await super().aget_delta_channel_history(config=config, channels=channels)
 
 

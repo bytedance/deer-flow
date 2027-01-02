@@ -16,7 +16,10 @@ from deerflow.persistence.agents.model import AgentRow, AgentShareRow
 from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 from deerflow.persistence.user.model import UserGroupRow, UserRow
 
-HEAD = "0073_run_final_output"
+HEAD = "0074_subagent_checkpoint_writers"
+RUN_FINAL_OUTPUT_REVISION = "0073_run_final_output"
+CRON_CURSOR_REVISION = "0072_scheduled_cron_cursor"
+BATCH_CLAIM_ORDER_REVISION = "0071_batch_claim_order_index"
 GROUP_SHARED_AGENTS_REVISION = "0070_group_shared_agents"
 RECOVERY_REVISION = "0069_batch_recovery"
 UPSTREAM_HEAD = "0068_coordination_parent_thread"
@@ -78,7 +81,35 @@ async def test_standard_single_step_downgrade_preserves_one_upstream_head(tmp_pa
             assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == [HEAD]
             await assert_upstream_shape(conn)
             await assert_claim_order_index(conn, True)
-        await asyncio.to_thread(command.downgrade, cfg, UPSTREAM_HEAD)
+            assert await conn.run_sync(lambda sync: sa.inspect(sync).has_table("subagent_checkpoint_writers"))
+        await asyncio.to_thread(command.downgrade, cfg, "-1")
+        async with engine.connect() as conn:
+            assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == [RUN_FINAL_OUTPUT_REVISION]
+            tables = await conn.run_sync(lambda sync: set(sa.inspect(sync).get_table_names()))
+            assert "subagent_checkpoint_writers" not in tables
+            assert "final_output" in await conn.run_sync(lambda sync: {col["name"] for col in sa.inspect(sync).get_columns("runs")})
+            assert {"user_groups", "agent_shares"} <= tables
+        await asyncio.to_thread(command.downgrade, cfg, "-1")
+        async with engine.connect() as conn:
+            assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == [CRON_CURSOR_REVISION]
+            assert "final_output" not in await conn.run_sync(lambda sync: {col["name"] for col in sa.inspect(sync).get_columns("runs")})
+            assert "cron_cursor_local" in await conn.run_sync(lambda sync: {col["name"] for col in sa.inspect(sync).get_columns("scheduled_tasks")})
+        await asyncio.to_thread(command.downgrade, cfg, "-1")
+        async with engine.connect() as conn:
+            assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == [BATCH_CLAIM_ORDER_REVISION]
+            assert "cron_cursor_local" not in await conn.run_sync(lambda sync: {col["name"] for col in sa.inspect(sync).get_columns("scheduled_tasks")})
+            await assert_claim_order_index(conn, True)
+        await asyncio.to_thread(command.downgrade, cfg, "-1")
+        async with engine.connect() as conn:
+            assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == [GROUP_SHARED_AGENTS_REVISION]
+            await assert_claim_order_index(conn, False)
+            assert {"user_groups", "agent_shares"} <= await conn.run_sync(lambda sync: set(sa.inspect(sync).get_table_names()))
+        await asyncio.to_thread(command.downgrade, cfg, "-1")
+        async with engine.connect() as conn:
+            assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == [RECOVERY_REVISION]
+            assert not {"user_groups", "agent_shares"} & await conn.run_sync(lambda sync: set(sa.inspect(sync).get_table_names()))
+            assert "recovery_policy" in await conn.run_sync(lambda sync: {col["name"] for col in sa.inspect(sync).get_columns("subagent_batches")})
+        await asyncio.to_thread(command.downgrade, cfg, "-1")
         async with engine.connect() as conn:
             assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalars().all() == [UPSTREAM_HEAD]
             await assert_upstream_shape(conn)
