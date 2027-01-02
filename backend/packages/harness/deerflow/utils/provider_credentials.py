@@ -52,6 +52,7 @@ URL_USERINFO_ERROR = "base_url must not contain username or password information
 # template's values.
 ENV_TEMPLATE_PLACEHOLDERS = frozenset(
     {
+        "your-ai-api-key",
         "your-anthropic-auth-token",
         "your-boxd-api-key",
         "your-byteplus-access-key-id",

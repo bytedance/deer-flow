@@ -198,6 +198,14 @@ YAML 同名模型优先，已有任务保留原配置快照。托管模型使用
        api_key: $API_ROUTE_API_KEY
        base_url: https://global.api-route.com/v1
 
+     - name: aiapi-network-deepseek-v4.1-flash
+       display_name: DeepSeek V4.1 Flash (AI API, aiapi.network)
+       use: langchain_openai:ChatOpenAI
+       model: deepseek-v4.1-flash
+       api_key: $AI_API_KEY
+       base_url: https://api.aiapi.network/v1
+       supports_vision: true
+
      - name: gpt-5-responses
        display_name: GPT-5 (Responses API)
        use: langchain_openai:ChatOpenAI

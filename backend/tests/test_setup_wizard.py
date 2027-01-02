@@ -102,6 +102,53 @@ class TestProviders:
         assert provider.base_url_prompt == "NVIDIA NIM base URL"
         assert provider.model_prompt == "Exact model ID served by your NIM endpoint"
 
+    def test_aiapi_network_generated_config_reaches_the_gateway(self, tmp_path, monkeypatch: pytest.MonkeyPatch):
+        """The preset, chosen in the wizard, sends its key and bare model id to the AI API endpoint."""
+        import json
+
+        import httpx
+        import langsmith
+
+        from deerflow.config.app_config import AppConfig
+        from deerflow.models.factory import create_chat_model
+
+        provider_index = next(i for i, p in enumerate(LLM_PROVIDERS) if p.name == "aiapi_network")
+        monkeypatch.setattr(llm_step, "ask_choice", lambda *_args, **_kwargs: provider_index)
+        monkeypatch.setattr(llm_step, "ask_secret", lambda prompt: "test-key" if prompt == "AI_API_KEY" else None)
+        result = llm_step.run_llm_step()
+        monkeypatch.setenv(result.provider.env_var, result.api_key)
+        monkeypatch.delenv("OPENAI_PROXY", raising=False)
+
+        config_path = tmp_path / "config.yaml"
+        write_config_yaml(
+            config_path,
+            provider_use=result.provider.use,
+            model_name=result.model_name,
+            display_name=result.provider.display_name,
+            api_key_field=result.provider.api_key_field,
+            env_var=result.provider.env_var,
+            extra_model_config=result.provider.extra_config_for(result.model_name),
+            base_url=result.base_url,
+        )
+        app_config = AppConfig.from_file(str(config_path))
+        assert app_config.models[0].supports_vision is True
+
+        captured: list[httpx.Request] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
+            message = {"role": "assistant", "content": "ok"}
+            return httpx.Response(200, json={"choices": [{"index": 0, "message": message, "finish_reason": "stop"}]})
+
+        with httpx.Client(transport=httpx.MockTransport(_handler)) as http_client:
+            chat_model = create_chat_model(app_config=app_config, attach_tracing=False, http_client=http_client)
+            with langsmith.tracing_context(enabled=False):
+                assert chat_model.invoke("hello").content == "ok"
+
+        assert [str(request.url) for request in captured] == ["https://api.aiapi.network/v1/chat/completions"]
+        assert captured[0].headers["authorization"] == "Bearer test-key"
+        assert json.loads(captured[0].content)["model"] == "deepseek-v4.1-flash"
+
     def test_zai_glm_flash_declares_the_reasoning_contract(self):
         """GLM-5.3-Flash cannot disable thinking and only accepts low/high/max (issue #5073).
 
