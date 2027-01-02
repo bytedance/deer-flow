@@ -22,8 +22,9 @@ LRU/TTL bounds.
 
 from __future__ import annotations
 
+import copy
 import logging
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
@@ -75,6 +76,21 @@ class CachedHistorySaver(BaseCheckpointSaver):
     def source_saver(self) -> BaseCheckpointSaver:
         """Return the saver that owns the authoritative checkpoint rows."""
         return self._inner
+
+    def with_allowlist(self, extra_allowlist: Collection[tuple[str, ...]]) -> CachedHistorySaver:
+        with_allowlist = getattr(self._inner, "with_allowlist", None)
+        if not callable(with_allowlist):
+            return super().with_allowlist(extra_allowlist)
+        inner_clone = with_allowlist(extra_allowlist)
+        if inner_clone is self._inner:
+            return self
+        clone = copy.copy(self)
+        clone._inner = inner_clone
+        clone.serde = inner_clone.serde
+        with_serde = getattr(self._cache, "with_serde", None)
+        if callable(with_serde):
+            clone._cache = with_serde(inner_clone.serde)
+        return clone
 
     def __getattr__(self, name: str) -> Any:
         # Safety net for saver-specific extras (e.g. AsyncSqliteSaver.setup).

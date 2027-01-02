@@ -1,12 +1,13 @@
 """A recovered run keeps its checkpoint head after the old worker stops."""
 
 import asyncio
+import copy
 import os
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TypedDict
+from typing import Annotated, TypedDict
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -14,7 +15,10 @@ import pytest
 from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import interrupt
+from pydantic import BaseModel
 from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -718,3 +722,57 @@ async def test_pooled_checkpoint_lock_wait_does_not_block_other_thread(saver) ->
     after_b = await checkpointer.aget_tuple({"configurable": {"thread_id": run_b.thread_id, "checkpoint_ns": "", "checkpoint_id": next_b["id"]}})
     assert after_a is not None and after_a.checkpoint["id"] == next_a["id"]
     assert after_b is not None and after_b.checkpoint["id"] == next_b["id"]
+
+
+class _StrictCount(BaseModel):
+    value: int = 0
+
+
+def _add_strict_counts(left: _StrictCount, right: _StrictCount) -> _StrictCount:
+    return _StrictCount(value=left.value + right.value)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("nested_cache", [False, True])
+async def test_run_owned_saver_with_allowlist_and_copy_under_strict_msgpack(monkeypatch, nested_cache: bool) -> None:
+    from deerflow.runtime.checkpoint_cache.memory import MemoryCheckpointHistoryCache
+    from deerflow.runtime.checkpointer.cached_saver import CachedHistorySaver
+
+    monkeypatch.setattr("langgraph._internal._serde.STRICT_MSGPACK_ENABLED", True)
+
+    class CountState(TypedDict):
+        count: Annotated[_StrictCount, _add_strict_counts]
+
+    builder = StateGraph(CountState)
+    builder.add_node("write", lambda state: {"count": _StrictCount(value=1)})
+    builder.add_node("pause", lambda state: {"answer": interrupt("choose")})
+    builder.add_edge(START, "write")
+    builder.add_edge(START, "pause")
+    builder.set_finish_point("write")
+    builder.set_finish_point("pause")
+
+    manager = RunManager(
+        store=MemoryRunStore(),
+        worker_id="strict-msgpack-worker",
+        run_ownership_config=RunOwnershipConfig(lease_seconds=30, grace_seconds=1, heartbeat_enabled=True),
+    )
+    run = await manager.create_or_reject("strict-msgpack-" + uuid4().hex, user_id="alice")
+    await manager.set_status(run.run_id, RunStatus.running)
+
+    inner = InMemorySaver(serde=JsonPlusSerializer(allowed_msgpack_modules=None))
+    if nested_cache:
+        inner = CachedHistorySaver(inner, MemoryCheckpointHistoryCache(max_entries=16), key_prefix="strict")
+    saver = RunOwnedSaver(inner, manager, run)
+
+    shallow = copy.copy(saver)
+    assert shallow._inner is saver._inner
+
+    graph = builder.compile(checkpointer=saver)
+    assert graph.checkpointer is not saver
+    assert graph.checkpointer._inner.serde is graph.checkpointer.serde
+
+    config = {"configurable": {"thread_id": run.thread_id}}
+    await graph.ainvoke({"count": _StrictCount()}, config)
+
+    result = await CheckpointStateAccessor.bind(graph, saver).aget_with_pending_writes(config)
+    assert result.snapshot.values["count"] == _StrictCount(value=1)

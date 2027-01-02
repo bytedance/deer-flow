@@ -11,6 +11,7 @@ The redis import is lazy (module is importable without the optional
 
 from __future__ import annotations
 
+import copy
 import logging
 from contextlib import suppress
 from typing import Any
@@ -69,6 +70,14 @@ class RedisCheckpointHistoryCache:
         self._hits = 0
         self._misses = 0
         self._write_serialization_failures = 0
+
+    def with_serde(self, serde: Any) -> RedisCheckpointHistoryCache:
+        """Return a shallow clone sharing the Redis client and config with an updated serde."""
+        if serde is self._serde:
+            return self
+        clone = copy.copy(self)
+        clone._serde = serde
+        return clone
 
     async def aget_many(self, keys: list[str]) -> dict[str, dict[str, Any]]:
         if not keys:
