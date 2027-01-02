@@ -2273,6 +2273,10 @@ subagent_runtime:
   # graph. Currently supports only file-backed SQLite checkpoint storage.
   # Restart Gateway after changing; independent of run_events.backend.
   checkpoint_enabled: false
+  # Optional checkpoint resume for durable retry-policy batch_task items.
+  # Supports file-backed SQLite and PostgreSQL checkpoint storage.
+  # Conservative-policy batches are never auto-resumed post-dispatch.
+  batch_resume_enabled: false
   max_running: 3
   max_queued: 64
   admission_policy: queue       # queue or reject when all slots are occupied

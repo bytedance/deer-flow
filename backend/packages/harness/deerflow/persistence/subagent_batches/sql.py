@@ -1017,6 +1017,7 @@ class SubagentBatchRepository:
                     await session.refresh(item)
                     value = self._item_dict(item)
                     value["prompt"] = item.prompt
+                    value["retry_generation"] = item.retry_generation or 0
                     value["batch"] = self._execution_batch_dict(batch)
                     claimed.append(value)
                     batch_claimed = True

@@ -75,6 +75,7 @@ from deerflow.utils.messages import message_content_to_text
 
 if TYPE_CHECKING:
     from deerflow.models.reasoning import ResolvedReasoning
+    from deerflow.subagents.checkpoints import BatchResumeKey, SubagentCheckpointRuntime
 
     # Imported lazily at runtime inside _build_initial_state: importing
     # tool_search eagerly would run tools/builtins/__init__ -> task_tool ->
@@ -341,7 +342,7 @@ class SubagentResult:
                 self.tool_receipts = [dict(receipt) for receipt in tool_receipts]
             self.admission_failure = admission_failure
             self.provider_outage = provider_outage
-            self.tool_executed = tool_executed
+            self.tool_executed = self.tool_executed or tool_executed
             self.completed_at = completed_at or _utcnow()
             self.status = status
             return True
@@ -1078,6 +1079,8 @@ class SubagentExecutor:
         agent_mcp_authority: Any | None = None,
         principal_resolver: Callable[[], Awaitable[Principal]] | None = None,
         parent_sandbox_skills: tuple[str, ...] | None = None,
+        batch_resume: "BatchResumeKey | None" = None,
+        batch_checkpoint_runtime: "SubagentCheckpointRuntime | None" = None,
         *,
         guardrail_recorder: Any | None = None,
         admission_check: Callable[[], Awaitable[bool]] | None = None,
@@ -1209,6 +1212,8 @@ class SubagentExecutor:
         self.tool_progress_recorder = tool_progress_recorder
         self.guardrail_recorder = guardrail_recorder
         self.approval_runtime = approval_runtime
+        self.batch_resume = batch_resume
+        self._batch_checkpoint_runtime = batch_checkpoint_runtime
 
         self._base_tools = _filter_tools(
             tools,
@@ -1951,7 +1956,11 @@ class SubagentExecutor:
                 trace_id=self.trace_id,
                 status=SubagentStatus.PENDING,
             )
-        from deerflow.subagents.checkpoints import SubagentCheckpointError, subagent_checkpoint_scope
+        from deerflow.subagents.checkpoints import (
+            SubagentCheckpointError,
+            subagent_batch_checkpoint_scope,
+            subagent_checkpoint_scope,
+        )
 
         with ensure_trace_context(self.deerflow_trace_id):
             # Read the handoff before the first await: the delegating wrapper
@@ -1961,10 +1970,12 @@ class SubagentExecutor:
             try:
                 capacity = self.execution_capacity or get_subagent_execution_capacity()
                 slot = capacity.slot(wait=False) if self.input_gate is not None and not self.input_gate.can_queue else capacity.slot()
-                async with (
-                    subagent_checkpoint_scope(execution_id=result.task_id, run_id=self.run_id, tool_call_id=result.external_task_id, agent_name=self.config.name),
-                    slot,
-                ):
+                checkpoint_scope = (
+                    subagent_batch_checkpoint_scope(batch_resume=self.batch_resume, run_id=self.run_id, agent_name=self.config.name)
+                    if self.batch_resume is not None
+                    else subagent_checkpoint_scope(execution_id=result.task_id, run_id=self.run_id, tool_call_id=result.external_task_id, agent_name=self.config.name)
+                )
+                async with checkpoint_scope, slot:
                     if timeout is not None:
                         # The deadline starts at slot grant and includes
                         # principal revalidation and any time before the watcher wakes.
@@ -2178,6 +2189,49 @@ class SubagentExecutor:
                 extensions=loaded_extensions,
             )
 
+            run_input: dict[str, Any] | None = state
+            resumed_tool_executed = False
+            if self.batch_resume is not None:
+                from langgraph._internal._constants import CONFIG_KEY_CHECKPOINTER
+
+                from deerflow.subagents.checkpoints import checkpoint_runtime, prepare_batch_resume_input
+
+                active_cp_runtime = checkpoint_runtime()
+                if active_cp_runtime is not None and active_cp_runtime.saver is not None:
+                    probe_config: RunnableConfig = {
+                        "configurable": {
+                            "thread_id": self.batch_resume.thread_id,
+                            "checkpoint_ns": self.batch_resume.checkpoint_ns,
+                        }
+                    }
+                    saved_tuple = await active_cp_runtime.saver.aget_tuple(probe_config)
+                    if saved_tuple is not None:
+                        state_config: RunnableConfig = {
+                            "configurable": {
+                                "thread_id": self.batch_resume.thread_id,
+                                "checkpoint_ns": self.batch_resume.checkpoint_ns,
+                                CONFIG_KEY_CHECKPOINTER: active_cp_runtime.saver,
+                            }
+                        }
+                        snapshot = await agent.aget_state(state_config)
+                        saved_messages = (snapshot.values or {}).get("messages") or []
+                        plan = prepare_batch_resume_input(saved_messages)
+                        if plan.mode == "resume":
+                            run_input = plan.input_payload
+                            resumed_tool_executed = plan.tool_executed
+                            if resumed_tool_executed:
+                                result.tool_executed = True
+                            if plan.repaired_tool_call_ids:
+                                logger.info(
+                                    "[trace=%s] Subagent %s repaired %d dangling tool call(s) on batch resume (item_id=%s)",
+                                    self.trace_id,
+                                    self.config.name,
+                                    len(plan.repaired_tool_call_ids),
+                                    self.batch_resume.item_id,
+                                )
+                        elif plan.mode == "continue_pending" and snapshot.next:
+                            run_input = None
+
             # Token collector for subagent LLM calls
             collector_caller = f"subagent:{self.config.name}"
             collector = SubagentTokenCollector(caller=collector_caller)
@@ -2296,7 +2350,7 @@ class SubagentExecutor:
                 return result
 
             cancelled_during_stream = False
-            stream = agent.astream(state, config=run_config, context=context, stream_mode="values")  # type: ignore[arg-type]
+            stream = agent.astream(run_input, config=run_config, context=context, stream_mode="values")  # type: ignore[arg-type]
             try:
                 async for chunk in stream:
                     # A yielded values chunk is already executed state.  Retain it
@@ -2387,7 +2441,7 @@ class SubagentExecutor:
                     SubagentStatus.FAILED,
                     error=llm_error,
                     provider_outage=is_provider_outage(final_state),
-                    tool_executed=collector.tool_executed(),
+                    tool_executed=resumed_tool_executed or collector.tool_executed(),
                     token_usage_records=token_usage_records,
                     tool_receipts=terminal_receipts(),
                 )
@@ -2447,7 +2501,7 @@ class SubagentExecutor:
             logger.warning(f"[trace={self.trace_id}] Subagent {self.config.name} reached max_turns={max_turns} (GraphRecursionError); recovering partial result")
             records = collector.snapshot_records() if collector is not None else None
             stop_reason = self._consume_guard_stop_reason() or "turn_capped"
-            tool_executed = collector.tool_executed() if collector is not None else False
+            tool_executed = resumed_tool_executed or (collector.tool_executed() if collector is not None else False)
 
             # A handled LLM provider failure (#4042) carries non-empty
             # user-facing text on its terminal ``AIMessage`` just like genuine
@@ -2653,6 +2707,10 @@ class SubagentExecutor:
             result_holder = SubagentResult(task_id=str(uuid.uuid4())[:8], trace_id=self.trace_id, status=SubagentStatus.PENDING)
         future: Future[SubagentResult] | None = None
         parent_context = _copy_isolated_subagent_context()
+        if self.batch_resume is not None:
+            from deerflow.subagents.checkpoints import capture_batch_checkpoint_runtime
+
+            capture_batch_checkpoint_runtime(parent_context, explicit_runtime=self._batch_checkpoint_runtime)
         timeout = _ExecutionTimeout(self.config.timeout_seconds, SubagentStatus.FAILED, "")
         result_holder._execution_timeout = timeout
 
@@ -2780,6 +2838,10 @@ class SubagentExecutor:
         # the caller never receives an execution_id to poll, and
         # cleanup_background_task() refuses non-terminal entries.
         parent_context = _copy_isolated_subagent_context()
+        if self.batch_resume is not None:
+            from deerflow.subagents.checkpoints import capture_batch_checkpoint_runtime
+
+            capture_batch_checkpoint_runtime(parent_context, explicit_runtime=self._batch_checkpoint_runtime)
 
         with _background_tasks_lock:
             _background_tasks[execution_id] = result
