@@ -320,6 +320,171 @@ async def test_reread_near_limit_after_file_edit(tmp_path, async_mode, edit_resu
         assert context["stop_reason"] == "loop_capped"
 
 
+_CSV_ROOT = "/mnt/user-data/workspace"
+_CSV_PATH = f"{_CSV_ROOT}/members.csv"
+
+
+def _append_row(row):
+    return [_call("read_file", {"path": _CSV_PATH}), _call("write_file", {"path": _CSV_PATH, "content": row, "append": True})]
+
+
+async def _run_csv_checks(tmp_path, monkeypatch, calls, async_mode):
+    from unittest.mock import AsyncMock
+
+    from deerflow.sandbox import tools
+    from deerflow.sandbox.local.local_sandbox import LocalSandbox
+
+    sandbox = LocalSandbox("local:merge")
+    monkeypatch.setattr(tools, "ensure_sandbox_initialized", lambda _: sandbox)
+    monkeypatch.setattr(tools, "ensure_sandbox_initialized_async", AsyncMock(return_value=sandbox))
+    (tmp_path / "members.csv").write_bytes(b"name,email\n")
+    model = _ScriptedModel(responses=[AIMessage(content="", tool_calls=[call]) for call in calls] + [AIMessage(content="Done.")])
+    graph = create_agent(
+        model,
+        tools=[tools.read_file_tool, tools.write_file_tool, tools.grep_tool],
+        middleware=[ReadBeforeWriteMiddleware(), ToolErrorHandlingMiddleware(), LoopDetectionMiddleware()],
+        state_schema=ThreadState,
+    )
+    context = {"thread_id": "merge", "run_id": "check-email"}
+
+    result = await _invoke(graph, async_mode, context, sandbox={"sandbox_id": sandbox.id}, thread_data={"workspace_path": str(tmp_path)})
+
+    searches = [m for m in result["messages"] if isinstance(m, ToolMessage) and m.name == "grep"]
+    return searches, context.get("stop_reason"), _warnings(model)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize("directory, vary_limit", [(False, False), (True, False), (True, True)])
+async def test_grep_checks_the_fifth_write_after_four_empty_results(tmp_path, monkeypatch, async_mode, directory, vary_limit):
+    calls = []
+    for index in range(1, 6):
+        row = f"user{index},user{index}@example.org\n" if index < 5 else "user5,\n"
+        calls.extend(_append_row(row))
+        calls.append(_call("grep", {"path": _CSV_ROOT if directory else _CSV_PATH, "pattern": ",$", "glob": "*.csv", "max_results": index if vary_limit else 1}))
+
+    searches, stop, warnings = await _run_csv_checks(tmp_path, monkeypatch, calls, async_mode)
+    checks = [m.content for m in searches]
+    assert (tmp_path / "members.csv").read_bytes().endswith(b"user5,\n")
+    assert len(checks) == 5
+    assert len(set(checks[:4])) == 1
+    assert "user5," in checks[-1]
+    assert not warnings
+    assert stop is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vary_limit", [False, True])
+async def test_matching_writes_do_not_reset_grep_errors(tmp_path, monkeypatch, vary_limit):
+    calls = []
+    for index in range(1, 10):
+        calls.extend(_append_row(f"user{index},\n"))
+        calls.append(_call("grep", {"path": _CSV_ROOT, "glob": "*.csv", "pattern": "[", "max_results": index if vary_limit else 1}))
+
+    searches, stop, warnings = await _run_csv_checks(tmp_path, monkeypatch, calls, True)
+    assert [m.additional_kwargs[TOOL_META_KEY]["status"] for m in searches] == ["error"] * 4
+    assert (tmp_path / "members.csv").read_bytes().endswith(b"user5,\n")
+    assert stop == "loop_capped"
+    assert len(warnings) == 1
+
+
+@pytest.mark.asyncio
+async def test_literal_search_can_recover_from_invalid_regex(tmp_path, monkeypatch):
+    query = {"path": _CSV_PATH, "pattern": "["}
+    calls = _append_row("[todo],\n") + [_call("grep", query)] * 4 + [_call("grep", {**query, "literal": True})]
+
+    searches, stop, _ = await _run_csv_checks(tmp_path, monkeypatch, calls, True)
+    assert [m.additional_kwargs[TOOL_META_KEY]["status"] for m in searches] == ["error"] * 4 + ["success"]
+    assert "[todo]," in searches[-1].content
+    assert stop is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pattern, flag", [(",$", "literal"), ("TODO", "case_sensitive")])
+@pytest.mark.parametrize("vary_limit", [False, True])
+async def test_grep_match_modes_recheck_the_same_write_independently(tmp_path, monkeypatch, pattern, flag, vary_limit):
+    query = {"path": _CSV_ROOT, "glob": "*.csv", "pattern": pattern}
+    calls = []
+    for index in range(1, 5):
+        calls.extend(_append_row(f"user{index},ok\n"))
+        calls.append(_call("grep", {**query, "max_results": index if vary_limit else 1}))
+    calls.extend(_append_row("todo,\n"))
+    calls.append(_call("grep", {**query, flag: True}))
+    calls.append(_call("grep", {**query, "max_results": 5 if vary_limit else 1}))
+
+    searches, stop, warnings = await _run_csv_checks(tmp_path, monkeypatch, calls, False)
+    assert len(searches) == 6
+    assert len({m.content for m in searches[:5]}) == 1
+    assert "todo," in searches[-1].content
+    assert not warnings
+    assert stop is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flags", [{"literal": False}, {"case_sensitive": False}, {"literal": "false", "case_sensitive": "0"}])
+async def test_explicit_default_grep_flags_do_not_renew_a_check(tmp_path, monkeypatch, flags):
+    query = {"path": _CSV_ROOT, "pattern": "TODO"}
+    calls = [_call("grep", query)] * 4 + _append_row("user,ok\n")
+    calls.extend([_call("grep", {**query, **flags, "max_results": 1}), _call("grep", query)])
+
+    searches, stop, _ = await _run_csv_checks(tmp_path, monkeypatch, calls, True)
+    assert [m.additional_kwargs[TOOL_META_KEY]["status"] for m in searches] == ["success"] * 5
+    assert stop == "loop_capped"
+
+
+@pytest.mark.parametrize(
+    "root, glob, written, status, refresh",
+    [
+        ("/src", None, "/src/lib/app.py", "success", True),
+        ("/src", "lib/**/*.py", "/src/lib/app.py", "success", True),
+        ("/src", "./*.py", "/src/lib/app.py", "success", False),
+        ("/src", "*.py", "/src/notes.md", "success", False),
+        ("/src", "*.py", "/src/.git/app.py", "success", False),
+        ("/src", "*.py", "/src/lib/../app.py", "success", True),
+        ("/mnt/user-data/workspace", None, "/mnt/user-data/workspace/logs/app.log", "success", True),
+        ("/src", None, "/src/logs/app.log", "success", False),
+        ("/src", ".", "/src/app.py", "success", False),
+        ("/src", [], "/src/app.py", "success", False),
+        ("/src/app.py", "*.txt", "/src/app.py", "success", False),
+        ("/src", None, "/src-old/app.py", "success", False),
+        ("/src/app.py", None, "/src/other.py", "success", False),
+        ("/src/app.py", None, "/src/app.py", "error", False),
+    ],
+)
+@pytest.mark.parametrize("vary_limit", [False, True])
+def test_grep_only_rechecks_an_affected_search_once(root, glob, written, status, refresh, vary_limit):
+    loop = LoopDetectionMiddleware()
+    grep = _call("grep", {"path": root, "glob": glob, "pattern": "TODO"})
+    edit = _call("str_replace", {"path": written, "old_str": "a", "new_str": "b"})
+    messages = []
+    for index, call in enumerate([grep] * 4 + [edit, grep, grep]):
+        if vary_limit and call is grep:
+            call = _call("grep", {**grep["args"], "max_results": index + 1})
+        messages.append(AIMessage(id=f"turn-{index}", content="", tool_calls=[call]))
+        decision = loop._track_and_check({"messages": messages}, _runtime())
+        if decision and decision.hard_stop:
+            break
+        messages.append(ToolMessage(name=call["name"], content="OK" if call is edit else "none", tool_call_id=call["id"], status=status if call is edit else "success"))
+
+    assert decision and decision.hard_stop
+    assert index == (6 if refresh else 5)
+    assert decision.detection_layer == ("jitter_stagnation" if vary_limit else "identical_call_set")
+
+
+def test_repeated_parallel_write_and_grep_cannot_refresh_their_own_batch():
+    loop = LoopDetectionMiddleware()
+    calls = [_call("write_file", {"path": "/src/app.py", "content": "x"}, "edit"), _call("grep", {"path": "/src", "pattern": "TODO"}, "check")]
+    messages = []
+    for index in range(5):
+        messages.append(AIMessage(id=f"turn-{index}", content="", tool_calls=calls))
+        decision = loop._track_and_check({"messages": messages}, _runtime())
+        if decision and decision.hard_stop:
+            break
+        messages.extend([ToolMessage(content="OK", tool_call_id="edit"), ToolMessage(content="none", tool_call_id="check")])
+
+    assert decision and decision.hard_stop and index == 4
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_mode", [False, True])
 async def test_trimmed_delegations_preserve_progress_in_admitted_batch(async_mode):

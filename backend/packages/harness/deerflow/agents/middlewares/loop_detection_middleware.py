@@ -87,6 +87,7 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.runtime import Runtime
+from pydantic import TypeAdapter, ValidationError
 
 from deerflow.agents.middlewares._bounded_dict import BoundedDict
 from deerflow.agents.middlewares.audit_context import (
@@ -99,6 +100,7 @@ from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with
 from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
 from deerflow.agents.middlewares.tool_transform_meta import tool_content_fingerprint, tool_result_source_digest
 from deerflow.runtime.events.catalog import MIDDLEWARE_LOOP_DETECTION_TAG
+from deerflow.sandbox.search import is_user_data_path, normalize_sandbox_path, path_matches, should_ignore_path_under_root
 from deerflow.utils.messages import LOOP_WARNING_MESSAGE_NAME
 
 if TYPE_CHECKING:
@@ -135,6 +137,7 @@ _FILE_WRITE_TOOLS = frozenset({"write_file", "str_replace"})
 _BASH_TOOL_NAMES = frozenset({"bash", "bash_tool"})
 _JITTER_TRACKED_TOOLS = frozenset({"web_search", "web_fetch", "bash", "bash_tool", "grep", "glob"})
 _ERROR_RESULT_HASH = "error"
+_GREP_MATCH_FLAGS = TypeAdapter(tuple[bool, bool])
 
 _EXCEPTION_CLASS_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*(?:Error|Exception|Failure))\b")
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+([45]\d\d)\b", re.IGNORECASE)
@@ -429,7 +432,16 @@ def _extract_target_signature(tool_calls: Sequence[dict]) -> str | None:
     if name in {"grep", "glob"}:
         path = _tool_file_path(tc) or ""
         pattern = str(args.get("pattern") or "")
-        return f"{name}:{path}:{pattern}" if (path or pattern) else None
+        if not path and not pattern:
+            return None
+        if name == "glob":
+            return f"glob:{path}:{pattern}"
+        # Mirror the grep schema's boolean coercion, including serialized "false".
+        try:
+            flags = _GREP_MATCH_FLAGS.validate_python((args.get("literal", False), args.get("case_sensitive", False)))
+        except ValidationError:
+            return None
+        return f"grep:{_stable_args_key((path, pattern, *flags))}"
     return None
 
 
@@ -571,6 +583,7 @@ class _CallObservation:
     tool_error_signatures: tuple[tuple[str, str], ...] = ()
     settled: bool = False
     search_key: str | None = None
+    refresh_grep: bool = False
 
     def matches_jitter(self, current: _CallObservation, threshold: float) -> bool:
         if not self.settled or self.jitter_feature is None or current.jitter_feature is None:
@@ -581,7 +594,7 @@ class _CallObservation:
             return False
         if tool == "web_search" and not self.is_error:
             return self.search_key == current.search_key
-        if tool == "grep" and not self.is_error and self.search_key != current.search_key:
+        if tool == "grep" and not self.is_error and (current.refresh_grep or self.search_key != current.search_key):
             return False
         return _compatible_identifiers(prior, tokens)
 
@@ -780,6 +793,51 @@ def _previous_observation(messages: Sequence, *, distinguish_error_signature: bo
             settled=(len(outcomes) == len(ids)),
         )
     return None
+
+
+def _grep_covers_write(call: dict, written_paths: frozenset[str]) -> bool:
+    """Match the sandbox's lexical search scope without opening the filesystem."""
+    args, _ = _normalize_tool_call_args(call.get("args", {}))
+    path, glob = args.get("path"), args.get("glob")
+    if not isinstance(path, str) or not path:
+        return False
+    if glob is not None and (not isinstance(glob, str) or not PurePosixPath(glob).parts):
+        return False
+    root = normalize_sandbox_path(path)
+    user_data = is_user_data_path(root)
+    for written in written_paths:
+        target = normalize_sandbox_path(written)
+        try:
+            relative = PurePosixPath(target).relative_to(root)
+        except ValueError:
+            continue
+        if should_ignore_path_under_root(target, root, glob=glob, user_data=user_data):
+            continue
+        # Single-file grep applies its glob to the basename.
+        candidate = relative.as_posix() if relative.parts else posixpath.basename(target)
+        if glob is None or path_matches(glob, candidate):
+            return True
+    return False
+
+
+def _grep_needs_refresh(history: Sequence[_CallObservation], current: _CallObservation, calls: Sequence[dict]) -> bool:
+    """Invalidate a successful search after a matching write, preserving grep errors."""
+    if "grep" not in current.tool_names:
+        return False
+    matching_write = False
+    for entry in reversed(history):
+        # Check the exact batch before its writes. A parallel write cannot
+        # refresh its own batch, and a later write cannot fix an invalid regex.
+        if entry.call_hash == current.call_hash:
+            return matching_write and "grep" not in entry.failed_tools
+        if matching_write:
+            # Keep looking for the result we would invalidate.
+            continue
+        if current.target_signature and entry.target_signature == current.target_signature and entry.search_key == current.search_key:
+            return False
+        if entry.settled and entry.written_paths and any(_grep_covers_write(call, entry.written_paths) for call in calls if call.get("name") == "grep"):
+            matching_write = True
+    return matching_write
 
 
 def _predict_result_hash(
@@ -986,6 +1044,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         return {
             "repetition_key": "call_and_result_v3",
             "read_prediction": "refresh_after_successful_write",
+            "grep_prediction": "refresh_success_by_match_mode",
             "warn_threshold": self.warn_threshold,
             "hard_limit": self.hard_limit,
             "window_size": self.window_size,
@@ -1538,6 +1597,9 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                 target_signature=_extract_target_signature(tool_calls),
                 search_key=_search_jitter_key(tool_calls[0], feature[1], history) if feature and feature[0] in {"web_search", "grep"} else None,
             )
+            if _grep_needs_refresh(history, observation, tool_calls):
+                # A pre-write result cannot predict this check, even if only max_results changed.
+                observation = replace(observation, result_hash=None, refresh_grep=True)
             history.append(observation)
             if len(history) > self.window_size:
                 history[:] = history[-self.window_size :]
