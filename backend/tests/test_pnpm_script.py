@@ -205,6 +205,27 @@ def test_runner_reports_actionable_error_when_pnpm_and_corepack_are_missing(tmp_
     assert "ensure 'corepack' is on PATH" in result.stderr
 
 
+def test_runner_keeps_forwarding_arguments_after_undecodable_version_output(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("PYTHONUTF8", "1")
+    if os.name == "nt":
+        (tmp_path / "version.bin").write_bytes(b"\xff\n")
+        (tmp_path / "pnpm.cmd").write_text(
+            '@echo off\nif "%1"=="--version" (type "%~dp0version.bin" & exit /b 0)\necho forwarded %*\n',
+            encoding="ascii",
+            newline="\r\n",
+        )
+    else:
+        direct = tmp_path / "pnpm"
+        direct.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then printf "\\377\\n"; exit 0; fi\necho "forwarded $*"\n', encoding="ascii", newline="\n")
+        direct.chmod(0o755)
+
+    result = _run_pnpm(tmp_path, "install", "--frozen-lockfile")
+
+    assert result.returncode == 0
+    assert result.stdout.strip() == "forwarded install --frozen-lockfile"
+    assert "could not determine pnpm version" in result.stderr
+
+
 def test_runner_propagates_selected_pnpm_failure(tmp_path: Path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
