@@ -16,7 +16,7 @@ from agent_sandbox import Sandbox as AioSandboxClient
 from agent_sandbox.core.api_error import ApiError
 from pydantic import ValidationError
 
-from deerflow.config.paths import VIRTUAL_PATH_PREFIX
+from deerflow.config.paths import VIRTUAL_PATH_PREFIX, join_host_path
 from deerflow.sandbox.command_scope import (
     COMMAND_OWNER_ENV,
     CommandScopeCancelled,
@@ -219,20 +219,45 @@ class AioSandbox(Sandbox):
         self._shell_session_creation_state = _SessionCreationState()
         self._bash_session_creation_state = _SessionCreationState()
         self._shared_data_scope: str | None = None
+        self._shared_mounts: tuple[tuple[str, str], ...] = ()
 
-    def set_shared_data_scope(self, scope: str | None) -> None:
-        """Bind this client to a shared thread-data scope when thread mounts are shared."""
+    def set_shared_data_scope(
+        self,
+        scope: str | None,
+        *,
+        shared_mounts: tuple[tuple[str, str], ...] = (),
+    ) -> None:
+        """Bind this client to shared thread-data and writable host-mount scopes."""
         self._shared_data_scope = scope
+        self._shared_mounts = tuple(sorted(shared_mounts, key=lambda item: len(item[0]), reverse=True))
 
     def file_operation_lock_key(self, path: str) -> tuple[str, str]:
-        """Share locks on ``/mnt/user-data`` across skill-scoped sandboxes of one thread.
+        """Share locks on mounted host paths across sandboxes sharing the same backing files.
 
-        Container-private paths remain scoped to ``self.id`` so distinct
-        containers never contend on unrelated files.
+        - ``/mnt/user-data`` paths share ``self._shared_data_scope`` across
+          skill-scoped containers of one thread when thread data mounts are shared.
+        - Writable configured host mounts share ``("aio-mount", backing_path)``
+          across every container mounting that host directory.
+        - Container-private paths remain scoped to ``self.id`` so distinct
+          containers never contend on unrelated files.
         """
         norm_path = normalize_sandbox_path(path) if path else path
-        if self._shared_data_scope and norm_path and is_user_data_path(norm_path):
-            return (self._shared_data_scope, norm_path)
+        if norm_path:
+            if self._shared_data_scope and is_user_data_path(norm_path):
+                return (self._shared_data_scope, norm_path)
+            for container_root, host_root in self._shared_mounts:
+                if container_root == "/":
+                    relative = norm_path.lstrip("/")
+                elif norm_path == container_root:
+                    relative = ""
+                elif norm_path.startswith(container_root + "/"):
+                    relative = norm_path[len(container_root) + 1 :]
+                else:
+                    continue
+                backing_path = join_host_path(host_root, *relative.split("/")) if relative else host_root
+                if "\\" in host_root:
+                    backing_path = backing_path.lower()
+                return ("aio-mount", backing_path)
         sandbox_id = self.id or f"instance:{id(self)}"
         return (sandbox_id, norm_path)
 

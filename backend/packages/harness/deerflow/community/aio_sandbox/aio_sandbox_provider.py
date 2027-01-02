@@ -18,6 +18,8 @@ import errno
 import hashlib
 import logging
 import math
+import os
+import re
 import signal
 import threading
 import time
@@ -25,6 +27,7 @@ import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from pathlib import PureWindowsPath
 from types import SimpleNamespace
 from typing import Any, NoReturn, cast
 
@@ -64,6 +67,7 @@ from deerflow.sandbox.ownership import (
 from deerflow.sandbox.recovery import SandboxFailureEvidence, SandboxInstanceRef, SandboxRecoveryDrainRequired
 from deerflow.sandbox.sandbox import Sandbox
 from deerflow.sandbox.sandbox_provider import SandboxProvider, host_owns_sandbox_shutdown
+from deerflow.sandbox.search import is_user_data_path, normalize_sandbox_path
 from deerflow.sandbox.warm_pool import (
     DEFAULT_IDLE_TIMEOUT,
     DEFAULT_REPLICAS,
@@ -2160,13 +2164,41 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             on_failure=self._on_client_failure,
         )
 
+    def _shared_writable_mounts(self) -> tuple[tuple[str, str], ...]:
+        if isinstance(self._backend, RemoteSandboxBackend):
+            return ()
+        mounts = self._config.get("mounts") or ()
+        shared: list[tuple[str, str]] = []
+        for mount in mounts:
+            if isinstance(mount, dict):
+                read_only = bool(mount.get("read_only", False))
+                host_path = mount.get("host_path")
+                container_path = mount.get("container_path")
+            else:
+                read_only = bool(getattr(mount, "read_only", False))
+                host_path = getattr(mount, "host_path", None)
+                container_path = getattr(mount, "container_path", None)
+            if read_only or not host_path or not container_path:
+                continue
+            normalized_container = normalize_sandbox_path(str(container_path)).rstrip("/") or "/"
+            if is_user_data_path(normalized_container):
+                continue
+            raw_host = str(host_path)
+            if re.match(r"^[A-Za-z]:[\\/]", raw_host) or raw_host.startswith("\\\\") or "\\" in raw_host:
+                normalized_host = str(PureWindowsPath(raw_host)).lower()
+            else:
+                try:
+                    normalized_host = os.path.normcase(os.path.realpath(raw_host))
+                except (OSError, ValueError):
+                    normalized_host = raw_host.rstrip("/") or "/"
+            shared.append((normalized_container, normalized_host))
+        return tuple(shared)
+
     def _attach_shared_data_scope(self, sandbox: AioSandbox, thread_id: str | None, user_id: str) -> None:
         if not (isinstance(AioSandbox, type) and isinstance(sandbox, AioSandbox)):
             return
-        if thread_id and self.uses_thread_data_mounts:
-            sandbox.set_shared_data_scope(f"thread:{len(user_id)}:{user_id}:{sandbox_data_thread_id(thread_id)}")
-        else:
-            sandbox.set_shared_data_scope(None)
+        scope = f"thread:{len(user_id)}:{user_id}:{sandbox_data_thread_id(thread_id)}" if thread_id and self.uses_thread_data_mounts else None
+        sandbox.set_shared_data_scope(scope, shared_mounts=self._shared_writable_mounts())
 
     def _reclaim_warm_pool_sandbox(
         self,

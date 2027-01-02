@@ -2301,11 +2301,14 @@ def test_str_replace_serializes_concurrent_edits_across_skill_scoped_local_sandb
     sandbox_b.read_file = tracked_read_b  # type: ignore[method-assign]
 
     orig_get_lock = tools_module.get_file_operation_lock
+    observed_locks: dict[str, threading.Lock] = {}
 
     def observe_lock(sandbox, path: str):
+        lock = orig_get_lock(sandbox, path)
+        observed_locks[sandbox.id] = lock
         if sandbox is sandbox_b:
             b_reached_lock.set()
-        return orig_get_lock(sandbox, path)
+        return lock
 
     monkeypatch.setattr(tools_module, "get_file_operation_lock", observe_lock)
     monkeypatch.setattr(tools_module, "ensure_sandbox_initialized", lambda rt: sandboxes[rt.state["sandbox"]["sandbox_id"]])
@@ -2351,7 +2354,9 @@ def test_str_replace_serializes_concurrent_edits_across_skill_scoped_local_sandb
         assert a_read_started.wait(timeout=5), "agent A did not enter read_file"
         thread_b.start()
         assert b_reached_lock.wait(timeout=5), "agent B did not reach file operation lock"
-        b_overlapped = b_read_entered.wait(timeout=0.05)
+        assert observed_locks[sandbox_b.id] is observed_locks[sandbox_a.id]
+        assert observed_locks[sandbox_a.id].locked()
+        assert not b_read_entered.is_set()
     finally:
         release_a.set()
         thread_a.join(timeout=5)
@@ -2359,7 +2364,6 @@ def test_str_replace_serializes_concurrent_edits_across_skill_scoped_local_sandb
             thread_b.join(timeout=5)
 
     assert not errors
-    assert not b_overlapped, "agent B entered read_file while agent A still held the str_replace lock"
     assert results == {"a": "OK", "b": "OK"}
     assert shared_file.read_text(encoding="utf-8") == "alpha=1\nbeta=1\n"
 

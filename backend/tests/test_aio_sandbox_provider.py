@@ -796,9 +796,14 @@ def test_subagent_skill_scope_shares_aio_file_operation_lock_for_thread_data(tmp
     from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
     from deerflow.sandbox.file_operation_lock import get_file_operation_lock
 
-    def _build_provider(*, thread_data_mounts: bool):
+    def _build_provider(*, thread_data_mounts: bool, mounts=(), remote_backend: bool = False):
+        from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
+
         p = _make_provider(tmp_path)
         p._config["thread_data_mounts"] = thread_data_mounts
+        p._config["mounts"] = list(mounts)
+        if remote_backend:
+            p._backend = RemoteSandboxBackend.__new__(RemoteSandboxBackend)
         p._lock = threading.Lock()
         p._sandbox_infos = {}
         p._warm_pool = {}
@@ -809,7 +814,15 @@ def test_subagent_skill_scope_shares_aio_file_operation_lock_for_thread_data(tmp
         monkeypatch.setattr(p, "_publish_ownership", lambda sandbox_id: 1)
         return p
 
-    provider = _build_provider(thread_data_mounts=True)
+    shared_host_dir = tmp_path / "shared-project"
+    readonly_host_dir = tmp_path / "readonly-data"
+    shared_host_dir.mkdir()
+    readonly_host_dir.mkdir()
+    configured_mounts = [
+        SimpleNamespace(host_path=str(shared_host_dir), container_path="/mnt/project", read_only=False),
+        SimpleNamespace(host_path=str(readonly_host_dir), container_path="/mnt/readonly", read_only=True),
+    ]
+    provider = _build_provider(thread_data_mounts=True, mounts=configured_mounts)
 
     thread_id = "thread-shared"
     scope_b = SkillSandboxScope(thread_id, {"specialist"})
@@ -853,11 +866,16 @@ def test_subagent_skill_scope_shares_aio_file_operation_lock_for_thread_data(tmp
     assert lock_a is lock_b
     assert lock_a is not get_file_operation_lock(sandbox_other_thread, "/mnt/user-data/workspace/shared.txt")
     assert lock_a is not get_file_operation_lock(sandbox_other_user, "/mnt/user-data/workspace/shared.txt")
-    # Container-private files stay isolated per sandbox container.
+    # Writable shared host mounts synchronize across skill-scoped and cross-thread containers.
+    mount_lock_a = get_file_operation_lock(sandbox_a, "/mnt/project/app.py")
+    assert mount_lock_a is get_file_operation_lock(sandbox_b, "//mnt/project/./app.py")
+    assert mount_lock_a is get_file_operation_lock(sandbox_other_thread, "/mnt/project/app.py")
+    # Read-only mounts and container-private files stay isolated per sandbox container.
+    assert get_file_operation_lock(sandbox_a, "/mnt/readonly/data.txt") is not get_file_operation_lock(sandbox_b, "/mnt/readonly/data.txt")
     assert get_file_operation_lock(sandbox_a, "/tmp/scratch.txt") is not get_file_operation_lock(sandbox_b, "/tmp/scratch.txt")
 
-    # Without shared thread data mounts, distinct containers must not contend.
-    remote_provider = _build_provider(thread_data_mounts=False)
+    # Without shared thread data mounts on a remote backend, distinct containers must not contend.
+    remote_provider = _build_provider(thread_data_mounts=False, mounts=configured_mounts, remote_backend=True)
     rid_a = remote_provider._register_created_sandbox(
         thread_id,
         "aio-remote-1",
@@ -875,6 +893,7 @@ def test_subagent_skill_scope_shares_aio_file_operation_lock_for_thread_data(tmp
     assert remote_a is not None
     assert remote_b is not None
     assert get_file_operation_lock(remote_a, "/mnt/user-data/workspace/shared.txt") is not get_file_operation_lock(remote_b, "/mnt/user-data/workspace/shared.txt")
+    assert get_file_operation_lock(remote_a, "/mnt/project/app.py") is not get_file_operation_lock(remote_b, "/mnt/project/app.py")
 
 
 def test_policy_scoped_sandbox_identity_changes_with_skills_container_root(
