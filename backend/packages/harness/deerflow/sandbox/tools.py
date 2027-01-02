@@ -3895,21 +3895,21 @@ def write_file_tool(
     placeholder_error = elision_placeholder_error(content)
     if placeholder_error is not None:
         return placeholder_error
-    if not append:
-        max_bytes = _effective_write_file_max_bytes()
-        if max_bytes > 0:
-            content_bytes = len(content.encode("utf-8"))
-            if content_bytes > max_bytes:
-                return (
-                    f"Error: write_file content ({content_bytes} bytes) exceeds the "
-                    f"{max_bytes}-byte single-call limit. Split the content into smaller "
-                    "pieces: either (a) write the first section now, then use `str_replace` "
-                    "for further edits, or (b) call write_file again with append=True "
-                    "carrying the next section. See SIZE POLICY in the tool docstring "
-                    "or issue #3189 for the rationale."
-                )
     try:
         requested_path = path
+        if not append:
+            max_bytes = _effective_write_file_max_bytes()
+            if max_bytes > 0:
+                content_bytes = len(content.encode("utf-8"))
+                if content_bytes > max_bytes:
+                    return (
+                        f"Error: write_file content ({content_bytes} bytes) exceeds the "
+                        f"{max_bytes}-byte single-call limit. Split the content into smaller "
+                        "pieces: either (a) write the first section now, then use `str_replace` "
+                        "for further edits, or (b) call write_file again with append=True "
+                        "carrying the next section. See SIZE POLICY in the tool docstring "
+                        "or issue #3189 for the rationale."
+                    )
         _reject_readonly_virtual_write_path(path)
         sandbox = ensure_sandbox_initialized(runtime)
         ensure_thread_directories_exist(runtime)

@@ -2,17 +2,20 @@
 
 These tests verify that write_file_tool rejects oversized single-shot payloads
 with an actionable message, while leaving append-mode and env-override paths
-untouched. They run purely against the tool's internal guard — no real sandbox
-or filesystem is exercised, so they're fast and hermetic.
+untouched. The encoding regression uses a local file to check its bytes.
 """
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from deerflow.sandbox import tools as tools_module
+from deerflow.sandbox.local.local_sandbox import LocalSandbox
 from deerflow.sandbox.tools import write_file_tool
 
 
@@ -47,6 +50,36 @@ def _call_write_file(*, content: str, append: bool = False) -> str:
             content=content,
             append=append,
         )
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+def test_size_guard_reports_encoding_error_without_overwriting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_async: bool):
+    monkeypatch.delenv("DEERFLOW_WRITE_FILE_MAX_BYTES", raising=False)
+    sandbox = LocalSandbox("local:t1")
+    monkeypatch.setattr(tools_module, "ensure_sandbox_initialized", lambda runtime: sandbox)
+    monkeypatch.setattr(tools_module, "ensure_sandbox_initialized_async", AsyncMock(return_value=sandbox))
+    thread_data = {f"{kind}_path": str(tmp_path / kind) for kind in ("workspace", "uploads", "outputs")}
+    runtime = SimpleNamespace(state={"sandbox": {"sandbox_id": sandbox.id}, "thread_data": thread_data}, context={"thread_id": "t1"}, config={})
+    path = "/mnt/user-data/outputs/report.md"
+    target = tmp_path / "outputs" / "report.md"
+
+    def write(content: str):
+        if use_async:
+            return asyncio.run(write_file_tool.coroutine(runtime=runtime, path=path, content=content))
+        return write_file_tool.func(runtime=runtime, path=path, content=content)
+
+    assert write("original\r\n") == "OK"
+    with patch.object(sandbox, "write_file", wraps=sandbox.write_file) as write_file:
+        result = write("bad\ud83d")
+    write_file.assert_not_called()
+    assert result.startswith(f"Error: Failed to write file '{path}': UnicodeEncodeError")
+    assert target.read_bytes() == b"original\r\n"
+
+
+def test_cap_counts_utf8_bytes(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("DEERFLOW_WRITE_FILE_MAX_BYTES", "3")
+    assert _call_write_file(content="界") == "OK"
+    assert _call_write_file(content="界!").startswith("Error: write_file content (4 bytes) exceeds the 3-byte")
 
 
 def test_below_cap_succeeds():

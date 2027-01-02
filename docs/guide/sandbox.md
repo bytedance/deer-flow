@@ -611,6 +611,8 @@ For a single `str_replace` edit, use `read_file` on the current version first wh
 
 With HarnessGuard syntax blocking enabled, a single edit to a valid Python or JSON file is checked against the complete candidate before writing. Single edits can repair files with existing syntax errors and can clear a JSON file. A single edit can proceed if parsing the original Python or JSON file reaches the parser's recursion limit, or if parsing a Python candidate reaches that limit. If the original JSON passes the syntax check and the candidate reaches the recursion limit, HarnessGuard blocks the edit.
 
+By default, `write_file` limits each overwrite to 80 KiB of UTF-8 text. If the size check cannot encode the text, the tool returns a write error and leaves the file unchanged. Set `DEERFLOW_WRITE_FILE_MAX_BYTES` to change the limit or to `0` to disable the check. Appends skip this check.
+
 Use one `str_replace` call with `edits` to make several changes to an existing file.
 
 ```json
