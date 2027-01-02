@@ -303,6 +303,7 @@ def test_rewriter_resolves_srcset_candidates(html, expected):
 
     assert _resolve_html_urls(html, PAGE_URL) == expected
 
+
 def test_rewriter_srcset_preserves_query_params_on_absolute_candidates():
     from deerflow.utils.readability import _resolve_html_urls
 
