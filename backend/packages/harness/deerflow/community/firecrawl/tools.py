@@ -8,6 +8,7 @@ from firecrawl import AsyncFirecrawlApp
 from langchain.tools import tool
 
 from deerflow.community.provider_credentials import resolve_api_key
+from deerflow.community.search_filters import domain_list, matches_domain_scope
 from deerflow.community.search_max_results import DEFAULT_MAX_RESULTS, coerce_max_results
 from deerflow.community.url_safety import safe_public_result_url, validate_delegated_backend_url, validate_public_http_url
 from deerflow.config import get_app_config
@@ -120,6 +121,16 @@ async def _get_firecrawl_client_async(
         raise
 
 
+def _get_domain_filters(cfg: dict) -> tuple[list[str], list[str]]:
+    """Parsing the first internationalized domain can load the IDNA tables from disk."""
+    return domain_list(cfg, "include_domains"), domain_list(cfg, "exclude_domains")
+
+
+def _filter_results(results: list, include: list[str], exclude: list[str]) -> list:
+    """Matching an internationalized host can load the Punycode codec from disk."""
+    return [item for item in results if matches_domain_scope(getattr(item, "url", None), include, exclude)]
+
+
 @tool("web_search", parse_docstring=True)
 async def web_search_tool(query: str) -> str:
     """Search the web.
@@ -132,6 +143,11 @@ async def web_search_tool(query: str) -> str:
         # Config resolution stats and hashes the config files; keep it off the
         # event loop, and build the client from the same read.
         cfg = await asyncio.to_thread(_get_tool_config_extra, "web_search")
+        try:
+            include, exclude = await asyncio.to_thread(_get_domain_filters, cfg)
+        except ValueError as exc:
+            logger.error("Invalid Firecrawl domain filters: %s", exc)
+            return f"Error: {exc}"
         max_results = coerce_max_results(cfg.get("max_results", DEFAULT_MAX_RESULTS), provider="Firecrawl", logger=logger)
 
         client = await _get_firecrawl_client_async("web_search", cfg=cfg)
@@ -139,6 +155,8 @@ async def web_search_tool(query: str) -> str:
 
         # result.web contains list of SearchResultWeb objects
         web_results = result.web or []
+        if include or exclude:
+            web_results = await asyncio.to_thread(_filter_results, web_results, include, exclude)
         normalized_results = [
             {
                 "title": getattr(item, "title", "") or "",

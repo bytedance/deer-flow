@@ -6,9 +6,11 @@ import json
 import logging
 import ssl
 import threading
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import httpx
 import pytest
 
 
@@ -51,6 +53,112 @@ class TestWebSearchTool:
         mock_get_app_config.return_value.get_tool_config.assert_called_with("web_search")
         mock_firecrawl_cls.assert_called_once_with(api_key="firecrawl-search-key")
         mock_firecrawl_cls.return_value.search.assert_called_once_with("test query", limit=7)
+
+
+async def _search_offline(
+    monkeypatch: pytest.MonkeyPatch,
+    settings: dict[str, object],
+    web: list[dict[str, str]],
+    *,
+    status: int = 200,
+) -> tuple[str, list[httpx.Request]]:
+    """Run the real tool and SDK, replacing only the SDK's HTTP transport."""
+    from firecrawl.v2.utils import http_client_async
+
+    from deerflow.community.firecrawl import tools
+    from deerflow.config.tool_config import ToolConfig
+
+    config = ToolConfig(name="web_search", group="web", use="deerflow.community.firecrawl.tools:web_search_tool", api_key="test-key", **settings)
+    monkeypatch.setattr(tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: config))
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(status, json={"success": status == 200, "data": {"web": web}})
+
+    client = partial(httpx.AsyncClient, transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(http_client_async, "httpx", SimpleNamespace(AsyncClient=client, Limits=httpx.Limits, HTTPError=httpx.HTTPError))
+    return await tools.web_search_tool.ainvoke({"query": "search terms"}), requests
+
+
+class TestWebSearchDomainFilters:
+    @pytest.mark.parametrize(
+        ("settings", "expected"),
+        [
+            ({}, ["ads", "docs", "lookalike", "local", "malformed"]),
+            ({"include_domains": [], "exclude_domains": []}, ["ads", "docs", "lookalike", "local", "malformed"]),
+            ({"include_domains": ["EXAMPLE.COM."]}, ["ads", "docs"]),
+            ({"exclude_domains": ["example.com"]}, ["lookalike", "local"]),
+            ({"include_domains": ["example.com"], "exclude_domains": ["ads.example.com"]}, ["docs"]),
+            ({"include_domains": ["search.localhost"]}, ["local"]),
+            ({"include_domains": ["unrelated.example"]}, []),
+        ],
+    )
+    @pytest.mark.anyio
+    async def test_filters_match_original_hosts_without_changing_the_request(self, monkeypatch, settings, expected):
+        urls = {
+            "ads": "https://ads.example.com/",
+            "docs": "https://docs.example.com/",
+            "lookalike": "https://example.com.evil.test/",
+            "local": "https://search.localhost/",
+            "malformed": "not-a-url",
+        }
+
+        result, requests = await _search_offline(monkeypatch, settings, [{"title": title, "url": url} for title, url in urls.items()])
+
+        assert json.loads(result) == [{"title": title, "url": "" if title in {"local", "malformed"} else urls[title], "snippet": ""} for title in expected]
+        (request,) = requests
+        body = json.loads(request.content)
+        assert (body["query"], body["limit"]) == ("search terms", 5)
+        assert not {"includeDomains", "excludeDomains"} & body.keys()
+
+    @pytest.mark.parametrize("field", ["include_domains", "exclude_domains"])
+    @pytest.mark.parametrize("value", [None, ["https://private.example/path"]], ids=["null", "url"])
+    @pytest.mark.anyio
+    async def test_invalid_filters_stop_before_http(self, monkeypatch, caplog, field, value):
+        result, requests = await _search_offline(monkeypatch, {field: value}, [])
+
+        assert not requests
+        assert result.startswith("Error: ") and field in result
+        (record,) = [record for record in caplog.records if record.levelno == logging.ERROR]
+        assert field in record.getMessage()
+        for text in ("private.example", "search terms"):
+            assert text not in result and text not in record.getMessage()
+
+    @pytest.mark.anyio
+    async def test_active_filter_with_empty_upstream_returns_empty_list(self, monkeypatch):
+        result, requests = await _search_offline(monkeypatch, {"include_domains": ["example.com"]}, [])
+
+        assert result == "[]"
+        assert len(requests) == 1
+
+    @pytest.mark.anyio
+    async def test_active_filter_preserves_provider_errors(self, monkeypatch):
+        result, requests = await _search_offline(monkeypatch, {"include_domains": ["example.com"]}, [], status=500)
+
+        assert result.startswith("Error: Internal Server Error")
+        assert len(requests) == 1
+
+    @pytest.mark.anyio
+    async def test_domain_parsing_and_matching_run_off_the_event_loop(self, monkeypatch):
+        """The first internationalized domain or host can load codec tables from disk."""
+        from deerflow.community.firecrawl import tools
+
+        threads: dict[str, list[int]] = {"domain_list": [], "matches_domain_scope": []}
+        for name, calls in threads.items():
+
+            def track(*args, original=getattr(tools, name), calls=calls):
+                calls.append(threading.get_ident())
+                return original(*args)
+
+            monkeypatch.setattr(tools, name, track)
+
+        web = [{"url": "https://xn--bcher-kva.de/"}, {"url": "https://example.com/"}]
+        result, _ = await _search_offline(monkeypatch, {"include_domains": ["bücher.de"]}, web)
+
+        assert [row["url"] for row in json.loads(result)] == ["https://xn--bcher-kva.de/"]
+        for calls in threads.values():
+            assert calls and threading.get_ident() not in calls
 
 
 class TestWebFetchTool:
