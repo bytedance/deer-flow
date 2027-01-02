@@ -235,6 +235,43 @@ def test_html_comments_exclude_all_heading_styles(tmp_path: Path, indent: str) -
     assert extract_outline(document) == [{"title": "Overview", "line": 1}, {"title": "Results", "line": 7}]
 
 
+@pytest.mark.parametrize(("marker", "indent"), [("-", "  "), ("+", "  "), ("*", "  "), ("1.", "   "), ("1)", "   ")])
+def test_html_comment_after_list_marker_excludes_atx_heading(tmp_path: Path, marker: str, indent: str) -> None:
+    document = tmp_path / "guide.md"
+    document.write_text(f"{marker} <!--\n{indent}# Hidden\n{indent}-->\n# Results\n", encoding="utf-8")
+
+    assert extract_outline(document) == [{"title": "Results", "line": 4}]
+
+
+@pytest.mark.parametrize("heading", ["**ITEM 1. HIDDEN**", "**2** **Hidden results**"])
+def test_html_comment_after_list_marker_excludes_pdf_heading_styles(tmp_path: Path, heading: str) -> None:
+    document = tmp_path / "guide.md"
+    document.write_text(f"- <!--\n  {heading}\n  -->\n# Results\n", encoding="utf-8")
+
+    assert extract_outline(document) == [{"title": "Results", "line": 4}]
+
+
+def test_list_html_comment_does_not_open_a_fence_or_hide_later_headings(tmp_path: Path) -> None:
+    document = tmp_path / "guide.md"
+    document.write_text("- <!--\n  ```python\n  # Hidden example\n  -->\n# Results\n", encoding="utf-8")
+
+    assert extract_outline(document) == [{"title": "Results", "line": 5}]
+
+
+def test_list_html_comment_ends_before_visible_nested_heading(tmp_path: Path) -> None:
+    document = tmp_path / "guide.md"
+    document.write_text("- <!--\n  # Hidden\n  -->\n  # Visible nested\n# Results\n", encoding="utf-8")
+
+    assert extract_outline(document) == [{"title": "Visible nested", "line": 4}, {"title": "Results", "line": 5}]
+
+
+def test_unclosed_list_html_comment_does_not_hide_dedented_root_heading(tmp_path: Path) -> None:
+    document = tmp_path / "guide.md"
+    document.write_text("- <!--\n  # Hidden\n# Visible root\n", encoding="utf-8")
+
+    assert extract_outline(document) == [{"title": "Visible root", "line": 3}]
+
+
 @pytest.mark.parametrize("fence", ["```", "~~~"])
 def test_fence_inside_comment_does_not_hide_later_headings(tmp_path: Path, fence: str) -> None:
     document = tmp_path / "guide.md"
