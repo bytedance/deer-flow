@@ -2285,6 +2285,7 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
   baseClient: T,
   getUnmountSignal: () => AbortSignal | undefined,
   followedRunId: { current: string | null },
+  lastRunId: { current: string | null },
   streamAbort: { current: AbortController },
 ): T {
   let readFinishesRun = false;
@@ -2328,6 +2329,7 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
         options?: Parameters<typeof runs.joinStream>[2],
       ) => {
         followedRunId.current = runId;
+        lastRunId.current = runId;
         const unmountSignal = newStreamSignal(getUnmountSignal());
         const nextOptions =
           options instanceof AbortSignal
@@ -2348,6 +2350,7 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
         assistantId: Parameters<typeof runs.stream>[1],
         payload?: Parameters<typeof runs.stream>[2],
       ) => {
+        lastRunId.current = "";
         // A message submitted after the chat was left is still sent.
         const current = getUnmountSignal();
         const unmountSignal = newStreamSignal(
@@ -2519,6 +2522,8 @@ export function useThreadStream({
   // SDK's own pointer is missing while a gap is repaired, and can outlive a
   // failed reply.
   const followedRunIdRef = useRef<string | null>(null);
+  // The last one, also after its stream. Empty until a new run has its ID.
+  const lastRunIdRef = useRef<string | null>(null);
   // Ends only this view's stream. The SDK's stop also cancels the run in the
   // tab's reconnect pointer, which can be another one.
   const streamAbortRef = useRef(new AbortController());
@@ -2725,6 +2730,7 @@ export function useThreadStream({
         baseClient,
         () => unmountAbortRef.current?.signal,
         followedRunIdRef,
+        lastRunIdRef,
         streamAbortRef,
       ),
     [baseClient],
@@ -2770,6 +2776,7 @@ export function useThreadStream({
       }
       submittedRunIdRef.current = meta.run_id;
       followedRunIdRef.current = meta.run_id;
+      lastRunIdRef.current = meta.run_id;
       handleStreamStart(meta.thread_id, meta.run_id);
       if (!hiddenFromThreadLists) {
         const now = new Date().toISOString();
@@ -3285,6 +3292,7 @@ export function useThreadStream({
     const pendingReplay = pendingPreparedReplayRef.current;
     const turn = localTurnAnchorRef.current;
     const runId = unfollowedActiveRunId ?? followedRunIdRef.current;
+    const lastRunId = lastRunIdRef.current;
     // Already stopped. A new join starts a new stream, and a new chat has no
     // thread yet while the SDK creates it.
     if (
@@ -3293,24 +3301,39 @@ export function useThreadStream({
       streamAbortRef.current.signal.aborted
     )
       return;
-    // A late answer must not touch the next reply or another chat. A run that
-    // was only polled is checked against the poll, which sees it end.
+    // A late answer must not touch the next reply or another chat. The run's
+    // own stream can have ended by then, or turned into the poll.
     const isStillShown = () =>
       !unmountAbortRef.current?.signal.aborted &&
       threadIdRef.current === stoppedThreadId &&
-      (followedRunIdRef.current ??
-        (unfollowedActiveRunId && unfollowedActiveRunRef.current?.runId)) ===
-        runId;
+      [lastRunId, runId].includes(lastRunIdRef.current) &&
+      (unfollowedActiveRunRef.current?.runId ?? runId) === runId;
     if (runId && stoppedThreadId) {
       if (stoppingRunIdRef.current === runId) return;
       stoppingRunIdRef.current = runId;
-      try {
-        await getAPIClient(isMock).runs.cancel(stoppedThreadId, runId);
-      } catch {
-        if (isStillShown()) toast.error(t.inputBox.stopUnconfirmed);
+      const { runs } = getAPIClient(isMock);
+      const isAccepted = await runs.cancel(stoppedThreadId, runId).then(
+        () => true,
+        () => false,
+      );
+      if (stoppingRunIdRef.current === runId) stoppingRunIdRef.current = null;
+      if (!isAccepted) {
+        if (!isStillShown()) return;
+        // Without a stream or a poll the run can be over, so ask for it.
+        if (
+          !followedRunIdRef.current &&
+          !(unfollowedActiveRunId && unfollowedActiveRunRef.current)
+        ) {
+          const run = await runs.get(stoppedThreadId, runId).catch(() => null);
+          if (
+            !isStillShown() ||
+            completedRunIdsRef.current.has(runId) ||
+            (run && !ACTIVE_RUN_STATUSES.has(String(run.status)))
+          )
+            return;
+        }
+        toast.error(t.inputBox.stopUnconfirmed);
         return;
-      } finally {
-        if (stoppingRunIdRef.current === runId) stoppingRunIdRef.current = null;
       }
       // The runs list can still call it active, which would rejoin it.
       completedRunIdsRef.current.add(runId);
@@ -3318,7 +3341,7 @@ export function useThreadStream({
       clearReconnectRun(stoppedThreadId, runId);
     }
     if (!runId || isStillShown()) {
-      if (unfollowedActiveRunId) setPollUnfollowedActiveRun(false);
+      setPollUnfollowedActiveRun(false);
       await stopThreadAndInvalidateCaches(
         queryClient,
         () => (runId ? streamAbortRef.current.abort() : thread.stop()),
