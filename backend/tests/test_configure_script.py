@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -9,6 +10,12 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_extensions_template_leaves_custom_interceptors_opt_in():
+    """A copied template must not import an uninstalled example package."""
+    example = json.loads((REPO_ROOT / "extensions_config.example.json").read_text(encoding="utf-8"))
+    assert example["mcpInterceptors"] == []
 
 
 @pytest.fixture
