@@ -49,6 +49,7 @@ _CODE_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
 # HTML comment blocks end on the first line containing -->.
 _HTML_COMMENT_START_RE = re.compile(r"^ {0,3}<!--")
+_LIST_MARKER_RE = re.compile(r"(?:[-+*]|[0-9]{1,9}[.)])")
 
 # ATX headings require 1-6 hashes and a space/tab separator (or end of line).
 # Match the original indentation so indented code cannot become a heading.
@@ -57,6 +58,50 @@ _ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+(.*))?$")
 # Root-level indented code starts at four columns, including
 # a tab after up to three spaces. Do not strip it into a heading.
 _INDENTED_CODE_RE = re.compile(r"^( {4}| {0,3}\t)")
+
+
+def _leading_columns(line: str) -> int:
+    column = 0
+    for char in line:
+        if char == " ":
+            column += 1
+        elif char == "\t":
+            column += 4 - (column % 4)
+        else:
+            break
+    return column
+
+
+def _list_html_comment_indent(line: str) -> int | None:
+    """Return the content column when a list item starts an HTML comment."""
+    text = line.rstrip("\r\n")
+    pos = 0
+    while pos < len(text) and pos < 3 and text[pos] == " ":
+        pos += 1
+    if pos < len(text) and text[pos] in " \t":
+        return None
+    marker = _LIST_MARKER_RE.match(text, pos)
+    if marker is None:
+        return None
+    column = pos + len(marker[0])
+    pos = marker.end()
+
+    padding_start = column
+    while pos < len(text) and text[pos] in " \t":
+        next_column = column + (4 - (column % 4) if text[pos] == "\t" else 1)
+        if next_column - padding_start > 4:
+            return None
+        column = next_column
+        pos += 1
+    if column == padding_start or not text.startswith("<!--", pos):
+        return None
+    return column
+
+
+def _html_comment_start_indent(line: str) -> int | None:
+    if _HTML_COMMENT_START_RE.match(line):
+        return 0
+    return _list_html_comment_indent(line)
 
 
 def _strip_atx_closing_hashes(raw: str) -> str:
@@ -131,13 +176,17 @@ def extract_outline(md_path: Path) -> list[dict]:
     outline: list[dict] = []
     fence_char = ""
     fence_length = 0
-    in_html_comment = False
+    html_comment_indent: int | None = None
     try:
         with md_path.open(encoding="utf-8-sig") as f:
             for lineno, line in enumerate(f, 1):
-                if in_html_comment:
-                    in_html_comment = "-->" not in line
-                    continue
+                if html_comment_indent is not None:
+                    if html_comment_indent > 0 and line.strip(" \t\r\n") and _leading_columns(line) < html_comment_indent:
+                        html_comment_indent = None
+                    else:
+                        if "-->" in line:
+                            html_comment_indent = None
+                        continue
 
                 fence = _CODE_FENCE_RE.match(line.rstrip("\r\n"))
                 if fence_char:
@@ -146,8 +195,10 @@ def extract_outline(md_path: Path) -> list[dict]:
                         if marker[0] == fence_char and len(marker) >= fence_length and not suffix.strip(" \t"):
                             fence_char = ""
                     continue
-                if _HTML_COMMENT_START_RE.match(line):
-                    in_html_comment = "-->" not in line
+                comment_start_indent = _html_comment_start_indent(line)
+                if comment_start_indent is not None:
+                    if "-->" not in line:
+                        html_comment_indent = comment_start_indent
                     continue
                 if fence:
                     marker, info = fence.groups()
