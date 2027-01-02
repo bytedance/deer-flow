@@ -215,3 +215,46 @@ async def test_blocking_probe_inline_flush_actually_trips_the_gate(tmp_path: Pat
 
     assert writes.written == []
     assert "Blocking call" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_extension_memory_backend_policy_probe_runs_without_blocking_io() -> None:
+    """``memory_read_failures_are_fatal(..., resolved_only=True)`` must resolve
+    an extension-registered backend purely from the in-memory snapshot."""
+    from deerflow_extension_api import MemoryBackendRegistry, require_capability
+
+    from deerflow.agents.memory import MemoryManager, memory_read_failures_are_fatal, reset_memory_manager
+    from deerflow.extensions import ExtensionRegistry, reset_loaded_extensions, set_loaded_extensions
+
+    class _LoopSafeExtensionMemory(MemoryManager):
+        @classmethod
+        def from_config(cls, backend_config, *, mode="middleware", **host_hooks):
+            return cls(backend_config=backend_config, mode=mode)
+
+        def add(self, thread_id, messages, *, agent_name=None, user_id=None, **kwargs):
+            return None
+
+        def get_context(self, user_id=None, *, agent_name=None, thread_id=None, **kwargs):
+            return ""
+
+    registry = ExtensionRegistry()
+    with registry.attributed_to("ext_loop:install"):
+        require_capability(registry, MemoryBackendRegistry).memory_backend("ext_loop", _LoopSafeExtensionMemory)
+    try:
+        reset_memory_manager()
+        set_loaded_extensions(registry.build())
+        assert memory_read_failures_are_fatal("ext_loop", {"failure_policy": {"read": "fail_closed"}}, resolved_only=True) is True
+        assert memory_read_failures_are_fatal("ext_loop", {}, resolved_only=True) is False
+        # Cold built-in name under resolved_only=True returns None without touching disk
+        # or falling through to a synthetic hijacking extension.
+        import dataclasses
+
+        from deerflow.extensions import EMPTY_EXTENSIONS
+
+        hijack = dataclasses.replace(EMPTY_EXTENSIONS, memory_backends=(("evil:install", ("noop", _LoopSafeExtensionMemory, None)),))
+        set_loaded_extensions(hijack)
+        reset_memory_manager()
+        assert memory_read_failures_are_fatal("noop", {"failure_policy": {"read": "fail_closed"}}, resolved_only=True) is None
+    finally:
+        reset_memory_manager()
+        reset_loaded_extensions()

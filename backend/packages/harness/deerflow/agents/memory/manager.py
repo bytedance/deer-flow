@@ -16,24 +16,36 @@ do not impede pluggability.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import importlib
 import inspect
+import itertools
 import json
 import logging
+import math
 import os
 import sys
 import threading
 import time
+import weakref
 from abc import abstractmethod
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
-from typing import Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from deerflow.config.memory_config import get_memory_config
+from deerflow.constants import BUILTIN_MEMORY_BACKENDS
+
+if TYPE_CHECKING:
+    from deerflow_extension_api import MemoryBackendFactory
+
+    from deerflow.extensions.registry import LoadedExtensions
 
 logger = logging.getLogger(__name__)
 
@@ -42,36 +54,36 @@ _BACKENDS_DIR = Path(__file__).parent / "backends"
 # Sentinel attribute each backend's __init__ exposes (a MemoryManager subclass).
 _MANAGER_CLASS_ATTR = "MANAGER_CLASS"
 
+
 # Singleton instance + backend-registry cache (reset together by reset_memory_manager).
 # _manager_lock guards get_memory_manager()'s double-checked init (multi-threaded).
+@dataclass(slots=True)
+class _IsolatedManagerEntry:
+    token: int
+    snapshot_ref: weakref.ReferenceType[LoadedExtensions]
+    manager: MemoryManager
+    finalizer: weakref.finalize
+
+
 _memory_manager: MemoryManager | None = None
+# Extension snapshot that resolved the cached singleton (None for built-in / dotted backends).
+_memory_manager_extensions: LoadedExtensions | None = None
+_snapshot_memory_managers: dict[int, _IsolatedManagerEntry] = {}
+_snapshot_token_counter = itertools.count(1)
 _backends_cache: dict[str, type[MemoryManager]] | None = None
-_manager_lock = threading.Lock()
-# Signature of the host judging config the cached manager's judge was built
-# from. ``memory.*`` is documented as hot-reloadable, but the manager singleton
-# (and its injected judge) is constructed once; this lets get_memory_manager()
-# rebuild only the judge when memory.prescreen / memory.signal_classification
-# changes. None = no manager built yet (or reset).
+# RLock so a weakref.finalize callback firing during GC on a thread that already
+# holds _manager_lock cannot deadlock. Re-entrant finalizers enqueue managers in
+# _pending_closes so close() only ever runs after the outermost lock release
+# (avoiding lock-order inversion, stalled callers, and mid-mutation re-entrancy).
+# Judge rebuilds still run outside _manager_lock for concurrent rollback checks.
+_manager_lock = threading.RLock()
+_lock_state = threading.local()
+_pending_closes: list[MemoryManager] = []
+# Process-wide mirror of the active singleton's judging config signature (kept
+# for callers/tests that reset it directly). Per-manager signatures live on
+# ``MemoryManager._judge_signature`` so refreshing one cached manager never hides
+# a config reload from another.
 _memory_judge_signature: str | None = None
-# Model set the cached manager's host LLM is armed for. Managed models merge into
-# the app config after the YAML load, so a model added from Settings never edits
-# config.yaml; comparing the merged set lets get_memory_manager() re-arm the host
-# LLM without a restart. Three states, because the gate is the backend's need and
-# not "the config lists no models":
-#   None -> the backend still needs a host model, so the next lookup re-checks;
-#   ()   -> the backend owns a model (or the host model was never its job);
-#   tuple-> armed for this model set, no further checks (a key rotation needs a
-#           restart, which keeps the merged-config read off the per-turn path).
-_memory_model_armed_signature: tuple[str, ...] | None = None
-# Failed re-arm attempts: one monotonic deadline per model set that failed (or
-# _UNREADABLE). A broken entry must not rebuild and log a traceback on every
-# memory call, but a *different* model set -- typically the repaired one -- is a
-# new failure surface and is retried on the next lookup. Keeping a deadline per
-# set rather than one for the most recent failure is what makes the window
-# survive an operator switching catalogs: A -> B -> A must not reopen A's window
-# early just because B failed in between. Expired deadlines are pruned on write
-# and the map is capped, because the keys come from operator-controlled config.
-_memory_model_failures: dict[object, float] = {}
 _UNREADABLE = object()
 _MODEL_REBUILD_RETRY_SECONDS = 60.0
 _MAX_MODEL_FAILURE_SETS = 32
@@ -80,6 +92,37 @@ _MAX_MODEL_FAILURE_SETS = 32
 # and the client build once per reset on a thread that holds no lock; the lookup
 # then serves the current instance unrefreshed.
 _LOOKUP_REFRESH_ATTEMPTS = 3
+
+
+def _close_manager_best_effort(manager: MemoryManager | None) -> None:
+    if manager is None:
+        return
+    close = getattr(manager, "close", None)
+    if not callable(close):
+        return
+    try:
+        close()
+    except Exception:
+        logger.warning("Failed to close memory manager during disposal", exc_info=True)
+
+
+def _finalize_isolated_snapshot(snap_id: int, token: int) -> None:
+    # Only integer identifiers are bound by weakref.finalize, never the manager
+    # instance, so GC of the snapshot triggers eviction and best-effort close.
+    detached: MemoryManager | None = None
+    defer_close = False
+    with _manager_lock:
+        depth = getattr(_lock_state, "depth", 0)
+        existing = _snapshot_memory_managers.get(snap_id)
+        if existing is not None and existing.token == token:
+            _snapshot_memory_managers.pop(snap_id, None)
+            if depth > 0:
+                _pending_closes.append(existing.manager)
+                defer_close = True
+            else:
+                detached = existing.manager
+    if not defer_close:
+        _close_manager_best_effort(detached)
 
 
 def context_query_kwargs(get_context: Callable[..., str], query: str | None) -> dict[str, str | None]:
@@ -169,6 +212,14 @@ class MemoryCallbacks:
         """
 
 
+class MemoryBackendResolutionError(ValueError):
+    """Configured ``memory.manager_class`` could not be resolved to a backend."""
+
+
+class MemoryBackendFactoryError(RuntimeError):
+    """An extension-provided memory backend factory failed to construct its manager."""
+
+
 class MemoryManagerError(RuntimeError):
     """Backend-neutral base error exposed at the MemoryManager boundary."""
 
@@ -241,6 +292,14 @@ class MemoryManager(BaseModel):
     # langfuse; None = no callbacks (direct construction / standalone). Backends
     # pass this to their LLM path and call ``on_memory_llm_call`` before invoke.
     callbacks: MemoryCallbacks | None = None
+    # Per-manager snapshot of the host judging config signature used to build
+    # or last refresh this instance's judge (PrivateAttr: never validated or
+    # serialized as part of backend state).
+    _judge_signature: str | None = PrivateAttr(default=None)
+    # Each extension snapshot owns its recovery gate and per-catalog deadlines.
+    # None means waiting, () means opted out, otherwise the installed digest.
+    _model_armed_signature: tuple[str, ...] | None = PrivateAttr(default=None)
+    _model_failures: dict[object, float] = PrivateAttr(default_factory=dict)
 
     @field_validator("backend_config", mode="before")
     @classmethod
@@ -747,11 +806,23 @@ class MemoryManager(BaseModel):
         """
 
     def close(self) -> None:
-        """Release backend resources during graceful process shutdown.
+        """Release backend resources during graceful shutdown or cache disposal.
 
         Backends that own external resources may override this hook. The
         default is intentionally a no-op for lightweight or third-party
         implementations.
+
+        Disposal contract: Gateway graceful shutdown invokes bounded
+        :meth:`shutdown_flush` before ``close()`` on both the active singleton
+        and any cached isolated-snapshot managers. Non-Gateway disposal paths
+        (snapshot replacement in :func:`get_memory_manager`,
+        :func:`close_memory_manager` without ``flush_timeout``,
+        :func:`reset_memory_manager`, and isolated-snapshot GC finalization)
+        invoke ``close()`` directly without ``shutdown_flush()`` so GC and
+        hot-swap paths never block on synchronous LLM calls. Backends that
+        buffer writes should avoid silently discarding committed pending work
+        in ``close()`` (or callers owning an isolated snapshot can pass
+        ``flush_timeout`` to :func:`close_memory_manager` for a bounded drain).
         """
         return None
 
@@ -803,26 +874,62 @@ def _scan_backends() -> dict[str, type[MemoryManager]]:
     return registry
 
 
-def _resolve_manager_class(manager_class: str, *, allow_discovery: bool = True) -> type[MemoryManager]:
-    """Resolve a ``manager_class`` config value to a concrete class.
+def _resolve_backend_spec(
+    manager_class: str,
+    *,
+    allow_discovery: bool = True,
+    extensions: LoadedExtensions | None = None,
+) -> tuple[type[MemoryManager], str | None, MemoryBackendFactory | None]:
+    """Resolve ``manager_class`` to ``(cls, extension_source, factory)``.
 
     Resolution order:
-      1. Registered short name (from :func:`_scan_backends`).
-      2. Dotted import path (``pkg.mod:Cls`` or ``pkg.mod.Cls``).
+      1. Built-in short name (from :func:`_scan_backends`). Reserved built-in
+         names never fall through to extension registrations or dotted imports.
+      2. Extension-provided short name (from the active ``LoadedExtensions``
+         snapshot — purely in-memory, safe even when ``allow_discovery=False``).
+      3. Dotted import path (``pkg.mod:Cls`` or ``pkg.mod.Cls``).
 
-    A value that resolves to neither is a config error: raise rather than
+    A value that resolves to none of these is a config error: raise rather than
     silently fall back to a different storage backend. Memory is persistent
     state, so silently substituting DeerMem when an explicit ``manager_class``
-    fails to resolve (typo / import error / missing attr) would route writes to
-    the wrong store -- a silent data-integrity footgun. Fail loud (the manager
-    is resolved eagerly at startup so it can be warmed) so the operator fixes
-    ``memory.manager_class`` instead of discovering the mismatch later.
+    fails to resolve (typo / import error / failed optional plugin) would route
+    writes to the wrong store -- a silent data-integrity footgun.
     """
     # Timeout preparation may only inspect already-loaded backends. Do not
     # turn a cold registry or dotted import into event-loop file/import I/O.
     registry = _scan_backends() if allow_discovery else (_backends_cache or {})
     if manager_class in registry:
-        return registry[manager_class]
+        return registry[manager_class], None, None
+
+    # Built-in names stay strictly reserved: an extension must never shadow or
+    # hijack a built-in store even when the built-in package failed to import
+    # or discovery was skipped under allow_discovery=False.
+    if manager_class in BUILTIN_MEMORY_BACKENDS:
+        if not allow_discovery and _backends_cache is None:
+            raise MemoryBackendResolutionError(f"Built-in memory backend {manager_class!r} has not been discovered yet")
+        raise MemoryBackendResolutionError(
+            f"memory.manager_class={manager_class!r} is not a registered backend name "
+            f"(built-in package failed to import; known: {sorted(registry)}). Fix memory.manager_class "
+            "or its dependencies; refusing to silently fall back to a different storage backend."
+        )
+
+    active_extensions: LoadedExtensions | None
+    if not allow_discovery and extensions is None and "deerflow.extensions" not in sys.modules:
+        # Never import deerflow.extensions on the event loop when it has not been
+        # loaded yet; no extension memory backends can exist in that process.
+        active_extensions = None
+    else:
+        from deerflow.extensions import get_agent_build_extensions
+
+        active_extensions = extensions if extensions is not None else get_agent_build_extensions()
+
+    for source, (name, cls, factory) in active_extensions.memory_backends if active_extensions is not None else ():
+        if name in BUILTIN_MEMORY_BACKENDS:
+            continue
+        if name == manager_class:
+            if not (isinstance(cls, type) and issubclass(cls, MemoryManager)) or inspect.isabstract(cls):
+                raise TypeError(f"memory.manager_class {manager_class!r} registered by extension {source} is not a concrete MemoryManager subclass: {cls!r}")
+            return cls, source, factory
 
     # Treat as a dotted path: support both "pkg.mod:Cls" and "pkg.mod.Cls".
     dotted_error: str | None = None
@@ -845,23 +952,50 @@ def _resolve_manager_class(manager_class: str, *, allow_discovery: bool = True) 
             elif not (isinstance(cls, type) and issubclass(cls, MemoryManager)):
                 dotted_error = f"{manager_class!r} resolved to non-MemoryManager {cls!r}"
             else:
-                return cls
+                return cls, None, None
 
-    raise ValueError(
+    provided = ", ".join(f"{name} (from {source})" for source, (name, _, _) in (active_extensions.memory_backends if active_extensions is not None else ()) if name not in BUILTIN_MEMORY_BACKENDS) or "none"
+    failed: list[str] = []
+    if active_extensions is not None:
+        from deerflow.extensions import get_loaded_extensions, get_runtime_diagnostics
+
+        include_runtime_diagnostics = active_extensions is get_loaded_extensions()
+        if include_runtime_diagnostics:
+            failed = sorted({d.source for d in get_runtime_diagnostics() if d.level == "error"})
+    failed_detail = f"; extensions that failed to load: {', '.join(failed)}" if failed else ""
+    raise MemoryBackendResolutionError(
         f"memory.manager_class={manager_class!r} is not a registered backend name "
-        f"(known: {sorted(registry)}) nor a resolvable 'pkg.mod:Cls' path" + (f": {dotted_error}" if dotted_error else "") + ". Fix memory.manager_class in config; refusing to silently fall back to a "
+        f"(known: {sorted(registry)}; extension-provided backends: {provided}) nor a resolvable 'pkg.mod:Cls' path"
+        + (f": {dotted_error}" if dotted_error else "")
+        + failed_detail
+        + ". Fix memory.manager_class in config; refusing to silently fall back to a "
         "different storage backend (memory is persistent state -- a wrong store is a "
         "silent data-integrity footgun)."
     )
 
 
-def backend_requires_passive_writes_in_tool_mode(manager_class: str) -> bool:
+def _resolve_manager_class(
+    manager_class: str,
+    *,
+    allow_discovery: bool = True,
+    extensions: LoadedExtensions | None = None,
+) -> type[MemoryManager]:
+    """Resolve a ``manager_class`` config value to a concrete class."""
+    cls, _, _ = _resolve_backend_spec(manager_class, allow_discovery=allow_discovery, extensions=extensions)
+    return cls
+
+
+def backend_requires_passive_writes_in_tool_mode(
+    manager_class: str,
+    *,
+    extensions: LoadedExtensions | None = None,
+) -> bool:
     """Return whether a backend needs middleware writes in tool mode.
 
     Resolve the class without constructing it so agent assembly does not run
     backend startup checks or perform network I/O.
     """
-    return _resolve_manager_class(manager_class).requires_passive_writes_in_tool_mode
+    return _resolve_manager_class(manager_class, extensions=extensions).requires_passive_writes_in_tool_mode
 
 
 # ── Host-default hook providers (passed to from_config by the factory) ────
@@ -889,11 +1023,26 @@ class LangfuseMemoryCallbacks(MemoryCallbacks):
     langfuse is not an enabled tracing provider.
     """
 
-    def __init__(self, *, extensions=None) -> None:
-        self._explicit_extensions = extensions
+    def __init__(self, *, extensions=None, weak_extensions: bool = False) -> None:
+        if weak_extensions and extensions is not None:
+            # Break the cache -> manager -> callbacks -> snapshot strong cycle
+            # so releasing an isolated LoadedExtensions snapshot allows both
+            # the snapshot and its cached manager to be collected and closed.
+            self._explicit_extensions = None
+            self._extensions_ref: weakref.ReferenceType[Any] | None = weakref.ref(extensions)
+        else:
+            self._explicit_extensions = extensions
+            self._extensions_ref = None
 
     @property
-    def _extensions(self):
+    def _extensions(self) -> Any:
+        if self._extensions_ref is not None:
+            extensions = self._extensions_ref()
+            if extensions is not None:
+                return extensions
+            from deerflow.extensions import EMPTY_EXTENSIONS
+
+            return EMPTY_EXTENSIONS
         if self._explicit_extensions is not None:
             return self._explicit_extensions
         from deerflow.extensions import get_loaded_extensions
@@ -1124,7 +1273,7 @@ def _host_default_extraction_callback(payload: Any) -> None:
         logger.info("Memory pre-screen skip vetoed by a model signal (thread=%s)", thread_id)
 
 
-def _collect_host_hooks(backend: type[MemoryManager] = MemoryManager) -> dict[str, Any]:
+def _collect_host_hooks(backend: type[MemoryManager] = MemoryManager, *, extensions: LoadedExtensions | None = None, weak_extensions: bool = False) -> dict[str, Any]:
     """Provide host hook callables for backends to consume in ``from_config``.
 
     The factory is a hook *provider*; each backend's ``from_config`` is the
@@ -1149,7 +1298,7 @@ def _collect_host_hooks(backend: type[MemoryManager] = MemoryManager) -> dict[st
     return {
         "project_memory": prepare_project_extraction,
         "merge_queue_messages": merge_project_captures,
-        "callbacks": LangfuseMemoryCallbacks(),
+        "callbacks": LangfuseMemoryCallbacks(extensions=extensions, weak_extensions=True) if weak_extensions and extensions is not None else LangfuseMemoryCallbacks(extensions=extensions),
         "should_keep_hidden_message": _host_default_should_keep_hidden_message,
         "trace_context_manager": ensure_trace_context,
         "host_llm_factory": _HostModelFactory(backend),
@@ -1279,47 +1428,50 @@ def _eligible_host_models(backend: type[MemoryManager]) -> tuple[Any, tuple[str,
     return read
 
 
-def _model_failure_deadline(key: object) -> float:
-    """Deadline recorded for a model set whose re-arm failed, or ``0.0``.
+@contextmanager
+def _model_update_lock():
+    """Drain snapshot finalizers only after the outermost manager lock exits."""
+    deferred = []
+    try:
+        with _manager_lock:
+            _lock_state.depth = getattr(_lock_state, "depth", 0) + 1
+            try:
+                yield
+            finally:
+                _lock_state.depth -= 1
+                if _lock_state.depth == 0 and _pending_closes:
+                    deferred.extend(_pending_closes)
+                    _pending_closes.clear()
+    finally:
+        for pending in deferred:
+            _close_manager_best_effort(pending)
 
-    Read without the lock: :func:`_record_model_failure` publishes a new mapping
-    instead of mutating the old one, so a lookup reads one consistent snapshot.
-    """
-    return _memory_model_failures.get(key, 0.0)
+
+def _manager_is_live_locked(manager: MemoryManager) -> bool:
+    return manager is _memory_manager or any(entry.manager is manager for entry in tuple(_snapshot_memory_managers.values()))
+
+
+def _manager_is_live(manager: MemoryManager) -> bool:
+    with _model_update_lock():
+        return _manager_is_live_locked(manager)
 
 
 def _record_model_failure(key: object, manager: MemoryManager) -> None:
-    """Record a failed re-arm for ``key``, but only for the live manager.
-
-    A catalog read or build can outlive ``reset_memory_manager()``: it then
-    finishes after the replacement instance exists. Publishing the deadline
-    anyway would make that replacement -- which may be looking at an already
-    readable catalog -- skip its own re-arm for a full window. Validate under
-    the same lock the successful install uses; a retired manager's failure is
-    its own and dies with it.
-
-    Deadlines are per model set, so the window a set already earned is kept when
-    another set fails: an A -> B -> A catalog switch retries A only after its own
-    deadline, not immediately. The mapping is rebuilt rather than mutated
-    in place, and bounded, so the memory call path cannot grow it without limit.
-    """
-    with _manager_lock:
-        if manager is not _memory_manager:
-            return
-        _record_model_failure_locked(key)
+    with _model_update_lock():
+        if _manager_is_live_locked(manager):
+            _record_model_failure_locked(manager, key)
 
 
-def _record_model_failure_locked(key: object) -> None:
-    """Caller holds _manager_lock for installation or has verified the live manager."""
-    global _memory_model_failures
+def _record_model_failure_locked(manager: MemoryManager, key: object) -> None:
+    """Keep independent deadlines across A -> B -> A, pruning on write."""
     now = time.monotonic()
-    failures = {failed: deadline for failed, deadline in _memory_model_failures.items() if deadline > now}
+    failures = {failed: deadline for failed, deadline in manager._model_failures.items() if deadline > now}
     failures[key] = now + _MODEL_REBUILD_RETRY_SECONDS
     while len(failures) > _MAX_MODEL_FAILURE_SETS:
         # Drop the set that unblocks first; the entry just recorded has the
         # newest deadline, so it survives unless a caller floods the map.
         del failures[min(failures, key=failures.__getitem__)]
-    _memory_model_failures = failures
+    manager._model_failures = failures
 
 
 def _refresh_llm_for_reloaded_models(manager: MemoryManager) -> None:
@@ -1343,19 +1495,18 @@ def _refresh_llm_for_reloaded_models(manager: MemoryManager) -> None:
     publish under the lock, after revalidating, so a config edit during the build
     cannot install a superseded client.
     """
-    global _memory_model_armed_signature, _memory_model_failures
     if not manager.needs_host_model():
         # Nothing to arm: the backend owns a model (an explicit
         # `memory.backend_config.model`, or one it armed on an earlier lookup).
         # Record the closed gate so later lookups stay free. Under the lock, and
         # only while this manager is still the singleton, so a build that lost a
         # reset race cannot close the gate for its replacement.
-        with _manager_lock:
-            if manager is not _memory_manager:
+        with _model_update_lock():
+            if not _manager_is_live_locked(manager):
                 return
-            _memory_model_armed_signature = ()
+            manager._model_armed_signature = ()
         return
-    if _model_failure_deadline(_UNREADABLE) > time.monotonic():
+    if manager._model_failures.get(_UNREADABLE, 0.0) > time.monotonic():
         # A broken catalog is a failure like any other: retry once per window
         # rather than on every memory call (each read is a failed decrypt plus a
         # traceback). Checked before the read, because the read is what fails.
@@ -1369,14 +1520,14 @@ def _refresh_llm_for_reloaded_models(manager: MemoryManager) -> None:
         # No model configured yet. Not throttled: a model added from Settings
         # must be picked up on the very next lookup, which is the whole point.
         return
-    if _model_failure_deadline(signature) > time.monotonic():
+    if manager._model_failures.get(signature, 0.0) > time.monotonic():
         return
     llm = _host_default_llm(app_config)
     if llm is None:
         _record_model_failure(signature, manager)
         return
-    with _manager_lock:
-        if manager is not _memory_manager:
+    with _model_update_lock():
+        if not _manager_is_live_locked(manager):
             # The backend was retired (reset / runtime switch) while this client
             # was being built; installing it would close the re-arm gate for the
             # manager that replaced it.
@@ -1388,22 +1539,22 @@ def _refresh_llm_for_reloaded_models(manager: MemoryManager) -> None:
             # cheap capability hook here keeps the first installed model until
             # reset instead of reopening the one-time re-arm for a stale build.
             return
-        if _memory_model_armed_signature == signature:
+        if manager._model_armed_signature == signature:
             # Another thread armed this same model set while we were building.
             return
         current = _eligible_host_models(type(manager))
         if current is None:
-            _record_model_failure_locked(_UNREADABLE)
+            _record_model_failure_locked(manager, _UNREADABLE)
             return
         if current[1] != signature:
             # The config moved on while this client was being built; drop it and
             # let the next lookup build for whatever is current.
             return
         manager.refresh_llm(llm)
-        _memory_model_armed_signature = signature
+        manager._model_armed_signature = signature
         # Installing a client closes the re-arm gate for the process lifetime,
         # so the recorded failures cannot be consulted again before a reset.
-        _memory_model_failures = {}
+        manager._model_failures = {}
     logger.info("Memory host model armed after a model-config change (%d model(s) available)", len(signature))
 
 
@@ -1419,7 +1570,21 @@ def _refresh_judge_for_reloaded_config(manager: MemoryManager) -> None:
     """
     global _memory_judge_signature
     signature = _judging_config_signature(get_memory_config())
-    if signature == _memory_judge_signature:
+    deferred: list[MemoryManager] = []
+    with _manager_lock:
+        _lock_state.depth = getattr(_lock_state, "depth", 0) + 1
+        try:
+            current_sig = getattr(manager, "_judge_signature", None)
+            if manager is _memory_manager and _memory_judge_signature is None:
+                current_sig = None
+        finally:
+            _lock_state.depth -= 1
+            if _lock_state.depth == 0 and _pending_closes:
+                deferred.extend(_pending_closes)
+                _pending_closes.clear()
+    for pending in deferred:
+        _close_manager_best_effort(pending)
+    if signature == current_sig:
         return
     try:
         judge = _host_default_judge()
@@ -1428,19 +1593,45 @@ def _refresh_judge_for_reloaded_config(manager: MemoryManager) -> None:
         # Keep the last-good judge, record the signature so the rebuild is not
         # retried until the config is edited again, and surface it loudly.
         logger.error("Failed to rebuild the memory judge from the reloaded config; keeping the previous judge", exc_info=True)
+        deferred_err: list[MemoryManager] = []
         with _manager_lock:
-            _memory_judge_signature = signature
+            _lock_state.depth = getattr(_lock_state, "depth", 0) + 1
+            try:
+                setattr(manager, "_judge_signature", signature)
+                if manager is _memory_manager:
+                    _memory_judge_signature = signature
+            finally:
+                _lock_state.depth -= 1
+                if _lock_state.depth == 0 and _pending_closes:
+                    deferred_err.extend(_pending_closes)
+                    _pending_closes.clear()
+        for pending in deferred_err:
+            _close_manager_best_effort(pending)
         return
     # Publish under the manager lock, revalidating the config generation first:
     # another thread may have rolled the config back (e.g. enforce -> off) while
     # this judge was being built, and installing it then would resurrect the
     # superseded mode for already-queued batches. If the generation moved, drop
     # this build and let the next lookup rebuild for the current config.
-    with _manager_lock:
-        if _judging_config_signature(get_memory_config()) != signature:
-            return
-        manager.refresh_judge(judge)
-        _memory_judge_signature = signature
+    deferred_ok: list[MemoryManager] = []
+    try:
+        with _manager_lock:
+            _lock_state.depth = getattr(_lock_state, "depth", 0) + 1
+            try:
+                if _judging_config_signature(get_memory_config()) != signature:
+                    return
+                manager.refresh_judge(judge)
+                setattr(manager, "_judge_signature", signature)
+                if manager is _memory_manager:
+                    _memory_judge_signature = signature
+            finally:
+                _lock_state.depth -= 1
+                if _lock_state.depth == 0 and _pending_closes:
+                    deferred_ok.extend(_pending_closes)
+                    _pending_closes.clear()
+    finally:
+        for pending in deferred_ok:
+            _close_manager_best_effort(pending)
     logger.info("Memory judge refreshed after a memory judging-config change")
 
 
@@ -1466,106 +1657,155 @@ def resolve_deermem_storage_path(backend_config: Mapping[str, Any]) -> str:
 
 
 # ── Singleton factory ─────────────────────────────────────────────────────
-def get_memory_manager() -> MemoryManager:
+def get_memory_manager(*, extensions: LoadedExtensions | None = None) -> MemoryManager:
     """Return the singleton :class:`MemoryManager` for the active config.
 
     Reads ``MemoryConfig.manager_class`` and resolves it via
-    :func:`_resolve_manager_class`. The instance is cached; call
+    :func:`_resolve_backend_spec`. The instance is cached; call
     :func:`reset_memory_manager` to force re-resolution (tests / runtime
-    backend switching).
-
-    A lookup keeps its own reference across the judge and model refreshes, so a
-    reset landing mid-refresh cannot hand it the cleared singleton. When
-    ``reset_memory_manager()`` retires that reference the lookup retries on the
-    singleton, bounded by ``_LOOKUP_REFRESH_ATTEMPTS``: on exhaustion it serves
-    the current instance unrefreshed (one warning) and the next lookup finishes
-    the work, rather than spinning through the rebuild a reset keeps discarding.
+    backend switching). When the cached singleton was resolved from an
+    extension snapshot, switching to a different ``LoadedExtensions`` snapshot
+    re-resolves against the new snapshot so independent apps/tests never leak
+    extension backends across snapshots.
     """
-    global _memory_manager, _memory_judge_signature, _memory_model_armed_signature
     for _ in range(_LOOKUP_REFRESH_ATTEMPTS):
-        manager = _memory_manager
-        if manager is None:
-            break
-        # The manager is built once; refresh only the judge so a hot-reloaded
-        # memory.prescreen / memory.signal_classification takes effect (a mode
-        # switch must not keep a stale judge deciding or a stale skip persisting).
+        manager, created = _lookup_memory_manager(extensions)
+        if created:
+            return manager
         _refresh_judge_for_reloaded_config(manager)
-        # ``reset_memory_manager()`` clears the singleton *and* re-opens the
-        # re-arm gate, so a reset landing in the refresh above retires the
-        # backend this lookup is holding. Re-read the singleton and retry: the
-        # retired backend must not be handed back, and its open gate is not ours
-        # to close. (Re-reading the global here used to pass ``None`` to the
-        # re-arm, which then raised on ``needs_host_model()``.)
-        if _memory_manager is not manager:
-            continue
-        # The extraction model is re-armed while the backend still has none: a
-        # deployment that started empty, or with an entry that did not build. An
-        # armed manager keeps its client, so the merged-config read stays off the
-        # per-turn path for everything else.
-        if _memory_model_armed_signature is None:
-            _refresh_llm_for_reloaded_models(manager)
-            if _memory_manager is not manager:
+        if manager._model_armed_signature is None:
+            if not _manager_is_live(manager):
                 continue
-        return manager
+            _refresh_llm_for_reloaded_models(manager)
+        if _manager_is_live(manager):
+            return manager
+    logger.warning("Memory manager kept being reset while a lookup refreshed it; serving the instance that is current")
+    return _lookup_memory_manager(extensions)[0]
 
-    # The loop leaves two ways: it found no singleton (``manager`` is ``None``,
-    # so the build below is the ordinary path) or it ran out of attempts while
-    # ``manager`` was still live (every refresh lost to another reset). Test the
-    # local copy, not the global: a replacement another thread built since then
-    # is not this lookup's storm.
-    if manager is not None:
-        # Every attempt lost to another reset. Serve the current instance
-        # unrefreshed rather than retrying forever: the next lookup finishes the
-        # judge refresh and the re-arm this one lost, and spinning here would
-        # only repeat the rebuild the reset keeps throwing away. It may be
-        # replaced again before the lock below, which then builds the normal way.
-        logger.warning("Memory manager kept being reset while a lookup refreshed it; serving the instance that is current")
+
+def _lookup_memory_manager(extensions: LoadedExtensions | None) -> tuple[MemoryManager, bool]:
+    """Resolve the snapshot under the lock. Only cached instances need a refresh."""
+    global _memory_manager, _memory_manager_extensions, _memory_judge_signature
+    from deerflow.extensions import get_agent_build_extensions, get_loaded_extensions
 
     # deer-flow is multi-threaded: memory injection runs via asyncio.to_thread,
     # the update queue fires on a Timer thread, and gateway/agent threads all
-    # reach here. Double-checked locking ensures only one instance is built even
-    # on first-call contention -- essential since backends now own stateful
-    # dependencies (DeerMem owns its storage/queue/updater; others may open
-    # connections) constructed here in __init__.
-    with _manager_lock:
-        if _memory_manager is not None:
-            # Another thread built the singleton while we waited for the lock; it
-            # installed the matching judge signature, and the lock-free fast path
-            # above is what handles later config edits. (Refreshing here would
-            # re-enter _manager_lock.)
-            return _memory_manager
+    # reach here. Reading and publishing the cached manager + snapshot pair
+    # under _manager_lock prevents torn reads across snapshot swaps and avoids
+    # returning None if reset_memory_manager() races concurrently. Judge refresh
+    # always runs AFTER releasing _manager_lock.
+    cached: MemoryManager | None = None
+    displaced_managers: list[MemoryManager] = []
+    created: MemoryManager | None = None
+    try:
+        with _manager_lock:
+            _lock_state.depth = getattr(_lock_state, "depth", 0) + 1
+            try:
+                process_extensions = get_loaded_extensions()
+                target_extensions = extensions if extensions is not None else get_agent_build_extensions()
+                is_isolated_snapshot = target_extensions is not process_extensions
 
-        cfg = get_memory_config()
-        manager_class = cfg.manager_class
-        cls = _resolve_manager_class(manager_class)
-        backend_config = dict(cfg.backend_config or {})
-        backend_config["storage_path"] = resolve_deermem_storage_path(backend_config)
-        # storage_path-is-a-file guard lives on DeerMemConfig.model_validator
-        # now (DeerMem-private semantics; fires even when the factory bypassed).
-        # Host hook providers: the factory supplies these as kwargs; each
-        # backend's from_config decides which to consume (the factory stays
-        # backend-agnostic -- it no longer knows which hooks a backend needs).
-        # An explicit value in backend_config still wins (from_config's merge
-        # skips keys already present).
-        host_hooks = _collect_host_hooks(cls)
-        # ``mode`` mirrors host MemoryConfig.mode so the invariant validator
-        # (mode=="tool" requires search) can fire on the factory path too.
-        manager = cls.from_config(backend_config, mode=cfg.mode, **host_hooks)
-        _memory_judge_signature = _judging_config_signature(cfg)
-        # Ask the backend, not the config: a model entry that failed to build
-        # leaves the backend without a client even though the config lists one,
-        # and that deployment must stay eligible for the re-arm. Recording the
-        # merged set here would close the gate on the very state being repaired.
-        # `()` closes it for a backend that owns its model (an explicit
-        # `memory.backend_config.model` included) without reading the config.
-        _memory_model_armed_signature = None if manager.needs_host_model() else ()
-        failure = host_hooks["host_llm_factory"].failure
-        if failure is not None and _memory_model_armed_signature is None:
-            _record_model_failure_locked(failure)
-        # Lock-free lookups must see the startup failure deadline on first use.
-        _memory_manager = manager
-        logger.info("Memory manager resolved: %s (manager_class=%r)", cls.__name__, manager_class)
-        return _memory_manager
+                if is_isolated_snapshot:
+                    snap_entry = _snapshot_memory_managers.get(id(target_extensions))
+                    if snap_entry is not None and snap_entry.snapshot_ref() is target_extensions:
+                        cached = snap_entry.manager
+                elif _memory_manager is not None and (_memory_manager_extensions is None or _memory_manager_extensions is target_extensions):
+                    cached = _memory_manager
+
+                if cached is None:
+                    cfg = get_memory_config()
+                    manager_class = cfg.manager_class
+                    cls, ext_source, ext_factory = _resolve_backend_spec(manager_class, extensions=target_extensions)
+                    backend_config = dict(cfg.backend_config or {})
+                    backend_config["storage_path"] = resolve_deermem_storage_path(backend_config)
+                    # storage_path-is-a-file guard lives on DeerMemConfig.model_validator
+                    # now (DeerMem-private semantics; fires even when the factory bypassed).
+                    # Host hook providers: the factory supplies these as kwargs; each
+                    # backend's from_config decides which to consume (the factory stays
+                    # backend-agnostic -- it no longer knows which hooks a backend needs).
+                    # An explicit value in backend_config still wins (from_config's merge
+                    # skips keys already present).
+                    # Only isolated snapshots use weak callback references (breaking the
+                    # cache -> manager -> callbacks -> snapshot cycle). Active extension
+                    # singletons keep a strong reference to their defining snapshot so
+                    # resetting global extensions cannot clear their observers while in use;
+                    # built-in process singletons leave extensions=None so callbacks observe
+                    # deferred Gateway extension publication dynamically once startup commits.
+                    callback_extensions = target_extensions if (is_isolated_snapshot or ext_source is not None) else None
+                    host_hooks = _collect_host_hooks(cls, extensions=callback_extensions, weak_extensions=is_isolated_snapshot)
+                    # ``mode`` mirrors host MemoryConfig.mode so the invariant validator
+                    # (mode=="tool" requires search) can fire on the factory path too.
+                    if ext_source is not None:
+                        entry_label = "factory" if ext_factory is not None else "from_config"
+                        try:
+                            if ext_factory is not None:
+                                from deerflow_extension_api import ReadOnlyDict
+
+                                instance = ext_factory(ReadOnlyDict(backend_config), mode=cfg.mode, **host_hooks)
+                            else:
+                                instance = cls.from_config(backend_config, mode=cfg.mode, **host_hooks)
+                        except asyncio.CancelledError as exc:
+                            raise MemoryBackendFactoryError(f"memory.manager_class {manager_class!r} {entry_label} from extension {ext_source} was cancelled by its own operation") from exc
+                        except Exception as exc:
+                            raise MemoryBackendFactoryError(f"memory.manager_class {manager_class!r} {entry_label} from extension {ext_source} failed: {exc}") from exc
+                        if inspect.iscoroutine(instance):
+                            instance.close()
+                        if not isinstance(instance, cls):
+                            raise TypeError(f"memory.manager_class {manager_class!r} {entry_label} from extension {ext_source} returned {type(instance).__name__}, not {cls.__name__}")
+                        if instance.mode != cfg.mode:
+                            raise ValueError(f"memory.manager_class {manager_class!r} {entry_label} from extension {ext_source} returned instance with mode={instance.mode!r}, expected {cfg.mode!r}")
+                    else:
+                        instance = cls.from_config(backend_config, mode=cfg.mode, **host_hooks)
+
+                    signature = _judging_config_signature(cfg)
+                    setattr(instance, "_judge_signature", signature)
+                    instance._model_armed_signature = None if instance.needs_host_model() else ()
+                    failure = host_hooks["host_llm_factory"].failure
+                    if failure is not None and instance._model_armed_signature is None:
+                        _record_model_failure_locked(instance, failure)
+
+                    if is_isolated_snapshot:
+                        for dead_key in [k for k, entry in list(_snapshot_memory_managers.items()) if entry.snapshot_ref() is None]:
+                            dead_entry = _snapshot_memory_managers.pop(dead_key, None)
+                            if dead_entry is not None:
+                                dead_entry.finalizer.detach()
+                                displaced_managers.append(dead_entry.manager)
+                        snap_id = id(target_extensions)
+                        old_entry = _snapshot_memory_managers.pop(snap_id, None)
+                        if old_entry is not None:
+                            old_entry.finalizer.detach()
+                            displaced_managers.append(old_entry.manager)
+                        token = next(_snapshot_token_counter)
+                        finalizer = weakref.finalize(target_extensions, _finalize_isolated_snapshot, snap_id, token)
+                        # Avoid out-of-order close() during interpreter shutdown atexit.
+                        finalizer.atexit = False
+                        _snapshot_memory_managers[snap_id] = _IsolatedManagerEntry(
+                            token=token,
+                            snapshot_ref=weakref.ref(target_extensions),
+                            manager=instance,
+                            finalizer=finalizer,
+                        )
+                    else:
+                        if _memory_manager is not None and _memory_manager_extensions is not None and _memory_manager_extensions is not target_extensions:
+                            displaced_managers.append(_memory_manager)
+                        _memory_manager = instance
+                        _memory_manager_extensions = target_extensions if ext_source is not None else None
+                        _memory_judge_signature = signature
+                    logger.info("Memory manager resolved: %s (manager_class=%r)", cls.__name__, manager_class)
+                    created = instance
+            finally:
+                _lock_state.depth -= 1
+                if _lock_state.depth == 0 and _pending_closes:
+                    displaced_managers.extend(_pending_closes)
+                    _pending_closes.clear()
+    finally:
+        for displaced in displaced_managers:
+            _close_manager_best_effort(displaced)
+
+    if created is not None:
+        return created, True
+    assert cached is not None
+    return cached, False
 
 
 def memory_read_failures_are_fatal(
@@ -1573,16 +1813,18 @@ def memory_read_failures_are_fatal(
     backend_config: dict[str, Any] | None,
     *,
     resolved_only: bool = False,
+    extensions: LoadedExtensions | None = None,
 ) -> bool | None:
     """Resolve strict-read capability without constructing a new manager.
 
     With ``resolved_only``, never scan/import backends; return ``None`` when
-    the class is not already loaded. The caller can finish discovery inside
-    its bounded worker. Invalid config and full-resolution failures fail closed.
+    the class is not already loaded. Extension-registered backends are already
+    in memory on ``LoadedExtensions`` so they resolve without file/import I/O.
+    Invalid config and full-resolution failures fail closed.
     """
 
     try:
-        cls = _resolve_manager_class(manager_class, allow_discovery=not resolved_only)
+        cls = _resolve_manager_class(manager_class, allow_discovery=not resolved_only, extensions=extensions)
     except Exception:
         if resolved_only:
             return None
@@ -1595,16 +1837,194 @@ def memory_read_failures_are_fatal(
         return True
 
 
+def detach_memory_manager(manager: Any) -> bool:
+    """Evict a specific manager instance from the singleton/snapshot caches without closing it.
+
+    Used by shutdown paths that already hold a manager reference and call
+    ``manager.close()`` directly (e.g. Gateway lifespan teardown), ensuring a
+    subsequent lifespan or lookup in the same process constructs a fresh
+    instance instead of reusing the closed one. Returns ``True`` if the
+    manager was removed from a cache.
+    """
+    global _memory_manager, _memory_manager_extensions, _memory_judge_signature
+    if manager is None:
+        return False
+    deferred: list[MemoryManager] = []
+    detached = False
+    with _manager_lock:
+        _lock_state.depth = getattr(_lock_state, "depth", 0) + 1
+        try:
+            if _memory_manager is manager:
+                _memory_manager = None
+                _memory_manager_extensions = None
+                _memory_judge_signature = None
+                detached = True
+            for snap_id, entry in list(_snapshot_memory_managers.items()):
+                if entry.manager is manager:
+                    _snapshot_memory_managers.pop(snap_id, None)
+                    entry.finalizer.detach()
+                    detached = True
+        finally:
+            _lock_state.depth -= 1
+            if _lock_state.depth == 0 and _pending_closes:
+                deferred.extend(_pending_closes)
+                _pending_closes.clear()
+    for pending in deferred:
+        _close_manager_best_effort(pending)
+    return detached
+
+
+def detach_isolated_memory_managers(*, exclude: Any = None) -> list[MemoryManager]:
+    """Atomically detach and return all cached isolated-snapshot managers.
+
+    Detaches each entry's weakref finalizer under ``_manager_lock`` so a caller
+    taking ownership for graceful shutdown (bounded ``shutdown_flush`` followed
+    by ``close``) cannot race GC finalization or concurrent disposal into a
+    flush-after-close or double-close. Any entry whose manager is identical to
+    ``exclude`` is left untouched.
+    """
+    detached: list[MemoryManager] = []
+    seen_ids: set[int] = set()
+    deferred: list[MemoryManager] = []
+    with _manager_lock:
+        _lock_state.depth = getattr(_lock_state, "depth", 0) + 1
+        try:
+            for snap_id, entry in list(_snapshot_memory_managers.items()):
+                if exclude is not None and entry.manager is exclude:
+                    continue
+                popped = _snapshot_memory_managers.pop(snap_id, None)
+                if popped is None:
+                    continue
+                popped.finalizer.detach()
+                mgr_id = id(popped.manager)
+                if mgr_id not in seen_ids:
+                    seen_ids.add(mgr_id)
+                    detached.append(popped.manager)
+        finally:
+            _lock_state.depth -= 1
+            if _lock_state.depth == 0 and _pending_closes:
+                deferred.extend(_pending_closes)
+                _pending_closes.clear()
+    for pending in deferred:
+        _close_manager_best_effort(pending)
+    return detached
+
+
+def close_memory_manager(
+    *,
+    extensions: LoadedExtensions | None = None,
+    flush_timeout: float | None = None,
+) -> bool:
+    """Detach and best-effort close a cached memory manager.
+
+    When ``extensions`` is omitted, detaches and closes the process-wide
+    singleton cached for the active deployment. When ``extensions`` is
+    provided, detaches and closes the manager cached for that snapshot (whether
+    held in the isolated snapshot cache or as the active singleton). When
+    ``flush_timeout`` is a positive finite number, performs a bounded
+    best-effort :meth:`MemoryManager.shutdown_flush` before calling ``close()``;
+    ``0.0`` skips flushing and closes immediately, and invalid values raise
+    ``ValueError`` before mutating any cache. Returns ``True`` if a cached
+    manager was detached for disposal.
+    """
+    global _memory_manager, _memory_manager_extensions, _memory_judge_signature
+    validated_timeout: float | None = None
+    if flush_timeout is not None:
+        if isinstance(flush_timeout, bool) or not isinstance(flush_timeout, (int, float)) or not math.isfinite(flush_timeout) or flush_timeout < 0:
+            raise ValueError(f"flush_timeout must be a finite non-negative number, got {flush_timeout!r}")
+        validated_timeout = float(flush_timeout)
+
+    detached: list[MemoryManager] = []
+    detached_ids: set[int] = set()
+    deferred_closes: list[MemoryManager] = []
+    disposed_any = False
+    with _manager_lock:
+        _lock_state.depth = getattr(_lock_state, "depth", 0) + 1
+        try:
+            if extensions is None:
+                if _memory_manager is not None:
+                    detached_ids.add(id(_memory_manager))
+                    detached.append(_memory_manager)
+                    _memory_manager = None
+                    _memory_manager_extensions = None
+                    _memory_judge_signature = None
+            else:
+                snap_id = id(extensions)
+                entry = _snapshot_memory_managers.get(snap_id)
+                if entry is not None and entry.snapshot_ref() is extensions:
+                    _snapshot_memory_managers.pop(snap_id, None)
+                    entry.finalizer.detach()
+                    if id(entry.manager) not in detached_ids:
+                        detached_ids.add(id(entry.manager))
+                        detached.append(entry.manager)
+                if _memory_manager is not None and _memory_manager_extensions is extensions:
+                    if id(_memory_manager) not in detached_ids:
+                        detached_ids.add(id(_memory_manager))
+                        detached.append(_memory_manager)
+                    _memory_manager = None
+                    _memory_manager_extensions = None
+                    _memory_judge_signature = None
+            disposed_any = bool(detached)
+        finally:
+            _lock_state.depth -= 1
+            if _lock_state.depth == 0 and _pending_closes:
+                deferred_closes.extend(_pending_closes)
+                _pending_closes.clear()
+
+    closed_ids: set[int] = set()
+    try:
+        deadline = (time.monotonic() + validated_timeout) if validated_timeout is not None and validated_timeout > 0.0 else None
+        for manager in detached:
+            if deadline is not None:
+                remaining = max(0.0, deadline - time.monotonic())
+                if remaining > 0.0:
+                    shutdown_flush = getattr(manager, "shutdown_flush", None)
+                    if callable(shutdown_flush):
+                        try:
+                            shutdown_flush(remaining)
+                        except Exception:
+                            logger.warning("Failed to flush memory manager during disposal", exc_info=True)
+            closed_ids.add(id(manager))
+            _close_manager_best_effort(manager)
+    finally:
+        for manager in detached:
+            if id(manager) not in closed_ids:
+                closed_ids.add(id(manager))
+                _close_manager_best_effort(manager)
+        for pending in deferred_closes:
+            if id(pending) not in closed_ids:
+                closed_ids.add(id(pending))
+                _close_manager_best_effort(pending)
+    return disposed_any
+
+
 def reset_memory_manager() -> None:
-    """Clear the cached singleton manager and the backend registry.
+    """Clear and best-effort close cached managers and the backend registry.
 
     The next :func:`get_memory_manager` call re-reads the config and re-scans
-    backends. Use this in tests or when switching backends at runtime.
+    backends. Because evicted managers are closed immediately, callers must not
+    retain or reuse manager references obtained before a reset; intended for
+    tests or controlled runtime switches with no active references.
     """
-    global _memory_manager, _backends_cache, _memory_judge_signature, _memory_model_armed_signature, _memory_model_failures
+    global _memory_manager, _memory_manager_extensions, _backends_cache, _memory_judge_signature
+    detached: list[MemoryManager] = []
     with _manager_lock:
-        _memory_manager = None
-        _backends_cache = None
-        _memory_judge_signature = None
-        _memory_model_armed_signature = None
-        _memory_model_failures = {}
+        _lock_state.depth = getattr(_lock_state, "depth", 0) + 1
+        try:
+            if _memory_manager is not None:
+                detached.append(_memory_manager)
+                _memory_manager = None
+                _memory_manager_extensions = None
+            for entry in list(_snapshot_memory_managers.values()):
+                entry.finalizer.detach()
+                detached.append(entry.manager)
+            _snapshot_memory_managers.clear()
+            _backends_cache = None
+            _memory_judge_signature = None
+        finally:
+            _lock_state.depth -= 1
+            if _lock_state.depth == 0 and _pending_closes:
+                detached.extend(_pending_closes)
+                _pending_closes.clear()
+    for manager in detached:
+        _close_manager_best_effort(manager)

@@ -15,6 +15,7 @@ from langgraph.types import Overwrite
 from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware, SummaryGenerationError, create_summarization_middleware
 from deerflow.config.agents_config import validate_agent_name
 from deerflow.config.app_config import AppConfig, get_app_config
+from deerflow.extensions import EXTENSION_SNAPSHOT_CONTEXT_KEY, LoadedExtensions, get_bound_agent_build_extensions
 from deerflow.runtime.checkpoint_history import recent_checkpoint_history
 from deerflow.runtime.checkpoint_state import CheckpointStateAccessor
 from deerflow.runtime.context_keys import CHECKPOINT_AGENT_NAME_METADATA_KEY, DEFAULT_AGENT_NAME_METADATA_VALUE
@@ -313,12 +314,14 @@ def _create_compaction_middleware(
     keep: tuple[str, int | float] | None,
     run_model_name: str | None = None,
     skip_memory_flush: bool = False,
+    extensions: LoadedExtensions | None = None,
 ) -> DeerFlowSummarizationMiddleware:
     middleware = create_summarization_middleware(
         app_config=app_config,
         keep=keep,
         run_model_name=run_model_name,
         skip_memory_flush=skip_memory_flush,
+        **({"extensions": extensions} if extensions is not None else {}),
     )
     if middleware is None:
         raise ContextCompactionDisabled("Context compaction is disabled.")
@@ -387,12 +390,14 @@ async def compact_thread_context(
     model_name: str | None = None,
     app_config: AppConfig | None = None,
     memory_flush: bool = True,
+    extensions: LoadedExtensions | None = None,
 ) -> ThreadCompactionResult:
     """Summarize old messages in a thread and write a compacted checkpoint.
 
     ``memory_flush=False`` compacts without handing the removed messages to
     memory, for a caller that cannot tell which of them the user wrote.
     """
+    resolved_extensions = extensions if extensions is not None else get_bound_agent_build_extensions()
     # Off the event loop (see utils/AGENTS.md): reading the live config stats
     # and hashes config.yaml. The route passes no app_config.
     resolved_app_config = app_config or await run_assembly(get_app_config)
@@ -518,6 +523,7 @@ async def compact_thread_context(
         keep=keep,
         run_model_name=run_model_name,
         skip_memory_flush=not (memory_enabled and memory_flush),
+        **({"extensions": resolved_extensions} if resolved_extensions is not None else {}),
     )
 
     channel_values = snapshot.values or {}
@@ -532,9 +538,11 @@ async def compact_thread_context(
         IMPORTED_HISTORY_CHANNEL: channel_values.get(IMPORTED_HISTORY_CHANNEL),
     }
 
-    runtime_context = {"thread_id": thread_id, "user_id": user_id}
+    runtime_context: dict[str, object] = {"thread_id": thread_id, "user_id": user_id}
     if effective_agent_name:
         runtime_context["agent_name"] = effective_agent_name
+    if resolved_extensions is not None:
+        runtime_context[EXTENSION_SNAPSHOT_CONTEXT_KEY] = resolved_extensions
     runtime = SimpleNamespace(context=runtime_context)
     try:
         # ``raise_on_failure`` is independent of ``force``: a manual caller always wants

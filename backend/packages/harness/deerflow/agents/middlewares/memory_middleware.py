@@ -16,6 +16,7 @@ from deerflow.agents.memory.locale import with_memory_locale
 from deerflow.agents.middlewares.pii_redaction_middleware import _make_redactor, _redact_content, _Redactor
 from deerflow.config.memory_config import get_memory_config
 from deerflow.config.pii_redaction_config import PiiRedactionConfig
+from deerflow.extensions import get_agent_build_extensions, get_bound_agent_build_extensions, resolve_run_extensions
 from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, resolve_trace_id
 from deerflow.utils.messages import (
@@ -28,6 +29,7 @@ from deerflow.utils.messages import (
 
 if TYPE_CHECKING:
     from deerflow.config.memory_config import MemoryConfig
+    from deerflow.extensions import LoadedExtensions
 
 logger = logging.getLogger(__name__)
 
@@ -183,6 +185,7 @@ class MemoryMiddleware(AgentMiddleware[MemoryMiddlewareState]):
         *,
         memory_config: "MemoryConfig | None" = None,
         pii_redaction_config: PiiRedactionConfig | None = None,
+        extensions: "LoadedExtensions | None" = None,
     ):
         """Initialize the MemoryMiddleware.
 
@@ -195,11 +198,16 @@ class MemoryMiddleware(AgentMiddleware[MemoryMiddlewareState]):
                 redaction leaves originals in thread state, and the buffered payload
                 is durable, so the extraction model's input and the persisted facts
                 would otherwise carry raw PII.
+            extensions: Optional run/build extension snapshot pinned to this middleware.
         """
         super().__init__()
         self._agent_name = agent_name
         self._memory_config = memory_config
         self._pii_redaction_config = pii_redaction_config
+        self._extensions = extensions if extensions is not None else get_bound_agent_build_extensions()
+
+    def _resolve_extensions(self, runtime: Runtime) -> "LoadedExtensions | None":
+        return resolve_run_extensions(getattr(runtime, "context", None)) or self._extensions
 
     def _resolve_add_args(self, state: MemoryMiddlewareState, runtime: Runtime) -> tuple[str, list, str, str] | None:
         """Resolve one write request without invoking the manager."""
@@ -251,7 +259,9 @@ class MemoryMiddleware(AgentMiddleware[MemoryMiddlewareState]):
 
         # Hand raw messages to the manager; the backend filters to user + final-AI
         # turns, validates, detects correction/reinforcement, and enqueues.
-        get_memory_manager().add(
+        ext = self._resolve_extensions(runtime)
+        manager = get_memory_manager(extensions=ext) if ext is not None and ext is not get_agent_build_extensions() else get_memory_manager()
+        manager.add(
             thread_id,
             messages,
             agent_name=self._agent_name,
@@ -268,7 +278,11 @@ class MemoryMiddleware(AgentMiddleware[MemoryMiddlewareState]):
         if add_args is None:
             return None
         thread_id, messages, user_id, trace_id = add_args
-        manager = await asyncio.to_thread(get_memory_manager)
+        ext = self._resolve_extensions(runtime)
+        if ext is not None and ext is not get_agent_build_extensions():
+            manager = await asyncio.to_thread(get_memory_manager, extensions=ext)
+        else:
+            manager = await asyncio.to_thread(get_memory_manager)
         await manager.aadd(
             thread_id,
             messages,
