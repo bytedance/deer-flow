@@ -4,7 +4,7 @@ import json
 import logging
 import os
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Self
 
 import httpx
 from langchain.tools import tool
@@ -22,6 +22,26 @@ _DEFAULT_API_RESULT_COUNT = 10
 _MAX_RESULTS = 50
 _REQUEST_TIMEOUT_S = 30.0
 _api_key_warned: set[str] = set()
+
+
+class TencentWsaHTTPFailure(str):
+    """Keep the client error string contract while carrying the WSA HTTP status."""
+
+    status_code: int
+
+    def __new__(cls, message: str, status_code: int) -> Self:
+        failure = super().__new__(cls, message)
+        failure.status_code = status_code
+        return failure
+
+    def __getnewargs__(self) -> tuple[str, int]:
+        return str(self), self.status_code
+
+
+def _provider_failure_artifact(error: str) -> dict | None:
+    if isinstance(error, TencentWsaHTTPFailure) and isinstance(error.status_code, int) and not isinstance(error.status_code, bool) and 400 <= error.status_code <= 599:
+        return {"deerflow_http_response": {"status_code": error.status_code}}
+    return None
 
 
 def _get_tool_extras(tool_name: str) -> Mapping[str, Any]:
@@ -140,7 +160,10 @@ def _search(api_key: str, payload: dict[str, object], query: str) -> tuple[dict[
         data = response.json()
     except httpx.HTTPStatusError as exc:
         logger.error("Tencent Cloud WSA API returned HTTP %s", exc.response.status_code)
-        return None, _error(f"Tencent Cloud WSA API error: HTTP {exc.response.status_code}", query)
+        return None, TencentWsaHTTPFailure(
+            _error(f"Tencent Cloud WSA API error: HTTP {exc.response.status_code}", query),
+            exc.response.status_code,
+        )
     except httpx.HTTPError as exc:
         logger.error("Tencent Cloud WSA request failed: %s", exc)
         return None, _error("Tencent Cloud WSA request failed", query)
@@ -230,8 +253,8 @@ def _parse_results(response: dict[str, Any], *, max_results: int) -> list[dict[s
     return results
 
 
-@tool("web_search", parse_docstring=True)
-def web_search_tool(query: str, max_results: int = _DEFAULT_MAX_RESULTS) -> str:
+@tool("web_search", parse_docstring=True, response_format="content_and_artifact")
+def web_search_tool(query: str, max_results: int = _DEFAULT_MAX_RESULTS) -> tuple[str, dict | None]:
     """Search the web using Tencent Cloud Web Search API.
 
     Args:
@@ -245,11 +268,11 @@ def web_search_tool(query: str, max_results: int = _DEFAULT_MAX_RESULTS) -> str:
     max_results = _coerce_max_results(max_results)
     query = query.strip()
     if not query:
-        return _error("Search query must not be empty", query)
+        return _error("Search query must not be empty", query), None
 
     api_key = _get_api_key("web_search", extras=extras)
     if not api_key:
-        return _missing_key_error(query, "web_search")
+        return _missing_key_error(query, "web_search"), None
 
     payload: dict[str, object] = {"Query": query}
     mode = _get_mode(extras=extras)
@@ -261,19 +284,19 @@ def web_search_tool(query: str, max_results: int = _DEFAULT_MAX_RESULTS) -> str:
 
     data, error_json = _search(api_key, payload, query)
     if error_json is not None:
-        return error_json
+        return str(error_json), _provider_failure_artifact(error_json)
     assert data is not None
 
     response, request_id, error_json = _get_response(data, query)
     if error_json is not None:
-        return error_json
+        return error_json, None
     assert response is not None
 
     results = _parse_results(response, max_results=max_results)
     if results is None:
-        return _error("Tencent Cloud WSA returned an unexpected response format", query, request_id=request_id)
+        return _error("Tencent Cloud WSA returned an unexpected response format", query, request_id=request_id), None
     if not results:
-        return _error("No results found", query, request_id=request_id)
+        return _error("No results found", query, request_id=request_id), None
 
     output: dict[str, object] = {
         "query": query,
@@ -282,4 +305,4 @@ def web_search_tool(query: str, max_results: int = _DEFAULT_MAX_RESULTS) -> str:
     }
     if request_id:
         output["request_id"] = request_id
-    return json.dumps(output, indent=2, ensure_ascii=False)
+    return json.dumps(output, indent=2, ensure_ascii=False), None
