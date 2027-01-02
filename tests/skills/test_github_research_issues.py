@@ -125,3 +125,30 @@ def test_later_page_failure_is_not_returned_as_partial_research(issue_client):
     with pytest.raises(Exception, match="403"):
         client.get_issues("owner", "repo", limit=2)
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("payload", "status", "expected"),
+    [
+        ({"total_count": 2, "incomplete_results": False}, 200, 2),
+        ({"total_count": 0, "incomplete_results": False}, 200, 0),
+        ({"total_count": 1, "incomplete_results": True}, 200, None),
+        ({"message": "rate limited"}, 403, None),
+    ],
+)
+def test_summary_counts_only_open_issues(issue_client, monkeypatch, payload, status, expected):
+    client, pages, calls = issue_client
+    monkeypatch.setattr(client, "get_repo_info", lambda *args: {"open_issues_count": 5, "stargazers_count": 7})
+    monkeypatch.setattr(client, "get_languages", lambda *args: {})
+    monkeypatch.setattr(client, "get_contributors", lambda *args, **kwargs: [])
+    monkeypatch.setattr(client, "get_releases", lambda *args, **kwargs: [])
+    pages.append((payload, status))
+
+    summary = client.summarize_repo("owner", "repo")
+
+    assert summary["open_issues"] == expected
+    assert summary["stars"] == 7
+    assert len(calls) == 1
+    request = urlsplit(calls[0])
+    assert request.path == "/search/issues"
+    assert parse_qs(request.query) == {"q": ["repo:owner/repo is:issue is:open"], "per_page": ["1"]}
