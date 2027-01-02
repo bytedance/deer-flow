@@ -738,16 +738,8 @@ class LocalSandbox(Sandbox):
     def _is_resolved_path_read_only(self, resolved: ResolvedPath) -> bool:
         return bool(resolved.mapping and resolved.mapping.read_only) or self._is_read_only_path(resolved.path)
 
-    def _reverse_resolve_path(self, path: str) -> str:
-        """
-        Reverse resolve local path back to container path using mappings.
-
-        Args:
-            path: Local path that might need to be mapped to container path
-
-        Returns:
-            Container path if mapping exists, otherwise original path
-        """
+    def _try_reverse_resolve_path(self, path: str) -> str | None:
+        """Reverse-resolve a local path back to a container path, or return ``None`` if unmapped."""
         normalized_path = path.replace("\\", "/")
         path_str = os.path.realpath(normalized_path)
 
@@ -758,20 +750,70 @@ class LocalSandbox(Sandbox):
             # rather than hand the model the link target's host path. ``normpath``
             # keeps ``mount/../x`` from passing as inside the mount.
             container_path = self._container_path_for_local(os.path.normpath(normalized_path))
+        return container_path
+
+    def _reverse_resolve_path(self, path: str) -> str:
+        """
+        Reverse resolve local path back to container path using mappings.
+
+        Args:
+            path: Local path that might need to be mapped to container path
+
+        Returns:
+            Container path if mapping exists, otherwise original path
+        """
+        container_path = self._try_reverse_resolve_path(path)
         if container_path is not None:
             return container_path
 
         # No mapping found, return original path
-        return path_str
+        return os.path.realpath(path.replace("\\", "/"))
 
-    def _remap_oserror(self, error: OSError) -> OSError:
-        """Reverse-resolve host paths attached to an ``OSError`` back to virtual paths."""
-        if error.filename is None:
-            return error
+    def _remap_oserror(
+        self,
+        error: OSError,
+        *,
+        fallback_virtual_path: str | None = None,
+        mapped: bool = False,
+    ) -> OSError:
+        """Reverse-resolve host paths attached to an ``OSError`` back to virtual paths.
+
+        When *fallback_virtual_path* is supplied for a mapped operation and an
+        attached path lies outside every mount (such as an unreadable ancestor
+        above the mount reported by strict resolution), fall back to
+        *fallback_virtual_path* while preserving the original exception type,
+        errno, and scrubbed message text.
+        """
+        strerror = error.strerror
+        unmapped_replacements: list[str] = []
+
+        def _remap_attached(raw_path: str | bytes | None) -> str | None:
+            if raw_path is None:
+                return None
+            decoded = os.fsdecode(raw_path)
+            container_path = self._try_reverse_resolve_path(decoded)
+            if container_path is not None:
+                return container_path
+            if mapped and fallback_virtual_path is not None:
+                if decoded:
+                    unmapped_replacements.append(decoded)
+                    resolved_host = os.path.realpath(decoded.replace("\\", "/"))
+                    if resolved_host != decoded:
+                        unmapped_replacements.append(resolved_host)
+                return fallback_virtual_path
+            return os.path.realpath(decoded.replace("\\", "/"))
+
         # Keep custom-mount host paths out of public listing and search errors.
-        filename = self._reverse_resolve_path(os.fsdecode(error.filename))
-        filename2 = self._reverse_resolve_path(os.fsdecode(error.filename2)) if error.filename2 is not None else None
-        return type(error)(error.errno, error.strerror, filename, getattr(error, "winerror", None), filename2)
+        filename = _remap_attached(error.filename)
+        filename2 = _remap_attached(error.filename2)
+        if filename is None and filename2 is None:
+            return error
+
+        if strerror is not None and unmapped_replacements and fallback_virtual_path is not None:
+            for candidate in sorted(set(unmapped_replacements), key=len, reverse=True):
+                strerror = strerror.replace(candidate, fallback_virtual_path)
+
+        return type(error)(error.errno, strerror, filename, getattr(error, "winerror", None), filename2)
 
     def _container_path_for_local(self, local_path: str) -> str | None:
         """Translate a native-separated host path under a mount, or return ``None``."""
@@ -1446,6 +1488,7 @@ class LocalSandbox(Sandbox):
             except OSError:
                 pass
 
+        is_mapped = self._find_path_mapping(path) is not None
         try:
             entries = list_dir(resolved_path, max_depth, user_data=self._is_user_data_path(path))
         except FileNotFoundError as e:
@@ -1456,13 +1499,13 @@ class LocalSandbox(Sandbox):
             # missing. An existing file is not a directory and must still
             # raise, as must a path without direct virtual children.
             if not virtual_children or os.path.exists(resolved_path):
-                remapped = self._remap_oserror(e)
+                remapped = self._remap_oserror(e, fallback_virtual_path=path, mapped=is_mapped)
                 if remapped is e:
                     raise
                 raise remapped from None
             entries = []
         except OSError as e:
-            remapped = self._remap_oserror(e)
+            remapped = self._remap_oserror(e, fallback_virtual_path=path, mapped=is_mapped)
             if remapped is e:
                 raise
             raise remapped from None
@@ -1690,12 +1733,16 @@ class LocalSandbox(Sandbox):
         # /mnt/user-data is the user's own files: their ``*.log`` upload is
         # content, not repository noise, even if the host path sits in a checkout.
         user_data = self._is_user_data_path(path)
+        fallback_virtual_path = path
+        is_mapped = self._find_path_mapping(path) is not None
         try:
             mounts = self._virtual_search_mounts(path)
             if mounts is not None:
                 results = []
                 for child, root in mounts:
                     virtual_dir = f"{path.rstrip('/')}/{child}"
+                    fallback_virtual_path = virtual_dir
+                    is_mapped = True
                     if include_dirs and path_matches(pattern, child):
                         results.append(virtual_dir)
                     if len(results) <= max_results:
@@ -1716,7 +1763,7 @@ class LocalSandbox(Sandbox):
             resolved_path = Path(self._resolve_path(path))
             matches, truncated = find_glob_matches(resolved_path, pattern, include_dirs=include_dirs, max_results=max_results, user_data=user_data)
         except OSError as e:
-            remapped = self._remap_oserror(e)
+            remapped = self._remap_oserror(e, fallback_virtual_path=fallback_virtual_path, mapped=is_mapped)
             if remapped is e:
                 raise
             raise remapped from None
@@ -1754,11 +1801,15 @@ class LocalSandbox(Sandbox):
         coverage: GrepCoverage | None = None,
     ) -> tuple[list[GrepMatch], bool]:
         user_data = self._is_user_data_path(path)
+        fallback_virtual_path = path
+        is_mapped = self._find_path_mapping(path) is not None
         try:
             mounts = self._virtual_search_mounts(path)
             if mounts is not None:
                 results = []
                 for child, root in mounts:
+                    fallback_virtual_path = f"{path.rstrip('/')}/{child}"
+                    is_mapped = True
                     matches, _ = find_grep_matches(
                         root,
                         pattern,
@@ -1788,7 +1839,7 @@ class LocalSandbox(Sandbox):
                 coverage=coverage,
             )
         except OSError as e:
-            remapped = self._remap_oserror(e)
+            remapped = self._remap_oserror(e, fallback_virtual_path=fallback_virtual_path, mapped=is_mapped)
             if remapped is e:
                 raise
             raise remapped from None
