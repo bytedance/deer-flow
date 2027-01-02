@@ -15,6 +15,10 @@ QUERY_MODES = ("naive", "local", "global", "hybrid", "mix")
 class LightRAGError(Exception):
     """Base class for normalized LightRAG failures."""
 
+    def __init__(self, *args: object, status_code: int | None = None) -> None:
+        super().__init__(*args)
+        self.status_code = status_code
+
 
 class LightRAGAPIError(LightRAGError):
     """LightRAG rejected the request with a readable failure."""
@@ -109,19 +113,20 @@ class LightRAGClient:
             raise LightRAGConnectionError(f"{type(exc).__name__}: {detail}") from None
 
         if response.is_error:
+            status_code = response.status_code
             # A 404 on the data-retrieval endpoint means either a wrong
             # base_url or a LightRAG older than v1.4.9, where /query/data did
             # not exist yet; the default "Not Found" body helps neither case.
-            if response.status_code == 404:
-                raise LightRAGAPIError("LightRAG data-retrieval endpoint not found; check base_url or upgrade LightRAG to v1.4.9 or newer.")
+            if status_code == 404:
+                raise LightRAGAPIError("LightRAG data-retrieval endpoint not found; check base_url or upgrade LightRAG to v1.4.9 or newer.", status_code=status_code)
             try:
                 error_payload = response.json()
             except ValueError:
-                raise LightRAGProtocolError(f"LightRAG request failed (HTTP {response.status_code}).") from None
-            message = self._error_message(error_payload, response.status_code)
+                error_payload = None
+            message = self._error_message(error_payload, status_code)
             if message is not None:
-                raise LightRAGAPIError(message)
-            raise LightRAGProtocolError(f"LightRAG request failed (HTTP {response.status_code}).")
+                raise LightRAGAPIError(message, status_code=status_code)
+            raise LightRAGProtocolError(f"LightRAG request failed (HTTP {status_code}).", status_code=status_code)
 
         try:
             payload = response.json()

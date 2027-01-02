@@ -19,7 +19,7 @@ from deerflow.knowledge.sources import redact_strings, source_artifact
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_RUNTIME_KEY
 from deerflow.tools.types import Runtime
 
-from .client import LightRAGAPIError, LightRAGClient, LightRAGConnectionError, LightRAGProtocolError
+from .client import LightRAGAPIError, LightRAGClient, LightRAGConnectionError, LightRAGError, LightRAGProtocolError
 from .formatting import CAPABILITIES, format_retrieval_result, normalize_retrieval_result
 
 logger = logging.getLogger(__name__)
@@ -159,7 +159,12 @@ async def _search(query: str, *, with_sources: bool = False) -> str | tuple[str,
         # reference identifiers never enter the formatted text at all.
         return redact_secret(formatted, _api_key(settings))
     except Exception as exc:
-        return _tool_error(exc, settings)
+        content = _tool_error(exc, settings)
+        if with_sources and isinstance(exc, LightRAGError) and exc.status_code is not None:
+            artifact = source_artifact([])
+            artifact["deerflow_http_response"] = {"status_code": exc.status_code}
+            return content, artifact
+        return content
 
 
 async def knowledge_search(query: str) -> str:
