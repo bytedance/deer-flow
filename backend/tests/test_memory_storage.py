@@ -590,3 +590,21 @@ class TestFactMarkdownBom:
         assert fact["title"] == "Shared decision"
         assert fact["content"] == memory["facts"][0]["content"]
         assert fact["scope"] == {"userId": "alice", "agentName": "agent-a"}
+
+
+@pytest.mark.parametrize("bad_id", ["fact.1", "../secret", "a/b", "fact with space"])
+def test_file_memory_storage_treats_invalid_fact_ids_as_missing_on_lookup_and_delete(tmp_path, bad_id: str):
+    storage = _storage_at(tmp_path / "memory.json")
+    try:
+        assert storage.get_fact(bad_id, agent_name="agent-a", user_id="alice") is None
+        deleted = storage.delete_fact(bad_id, agent_name="agent-a", user_id="alice")
+        assert deleted["deletedFactIds"] == []
+
+        with pytest.raises(ValueError, match="Fact id may contain only"):
+            storage.apply_changes(
+                {"upserts": [{"id": bad_id, "content": "cannot write invalid filename"}]},
+                agent_name="agent-a",
+                user_id="alice",
+            )
+    finally:
+        storage.close()

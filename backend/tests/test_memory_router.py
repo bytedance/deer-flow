@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 import threading
 from types import SimpleNamespace
@@ -11,9 +12,46 @@ from fastapi.testclient import TestClient
 from app.gateway.routers import memory
 from deerflow.agents.memory import MemoryConflictError, MemoryCorruptionError
 from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
+from deerflow.agents.memory.backends.deermem.deermem.core.storage import MemoryStorage
 from deerflow.agents.memory.backends.noop.noop_manager import NoopMemoryManager
 from deerflow.config.app_config import AppConfig
 from deerflow.config.memory_config import MemoryConfig
+
+
+class _DocumentMemoryStorage(MemoryStorage):
+    """Document-backed MemoryStorage that stores arbitrary fact IDs without filenames."""
+
+    def __init__(self, config) -> None:
+        self._config = config
+        self._documents: dict[tuple[str | None, str | None], dict] = {}
+
+    def load(self, agent_name: str | None = None, *, user_id: str | None = None) -> dict:
+        key = (user_id, agent_name)
+        stored = self._documents.get(key)
+        if stored is None:
+            return _sample_memory()
+        return copy.deepcopy(stored)
+
+    def reload(self, agent_name: str | None = None, *, user_id: str | None = None) -> dict:
+        return self.load(agent_name, user_id=user_id)
+
+    def save(
+        self,
+        memory_data: dict,
+        agent_name: str | None = None,
+        *,
+        user_id: str | None = None,
+        expected_revision: int | None = None,
+    ) -> bool:
+        key = (user_id, agent_name)
+        current = self._documents.get(key)
+        current_rev = int((current or {}).get("revision") or 0)
+        if expected_revision is not None and expected_revision != current_rev:
+            return False
+        updated = copy.deepcopy(memory_data)
+        updated["revision"] = current_rev + 1
+        self._documents[key] = updated
+        return True
 
 
 def _sample_memory(facts: list[dict] | None = None) -> dict:
@@ -989,33 +1027,100 @@ def test_confirm_memory_fact_route_returns_404_for_malformed_deermem_id(tmp_path
     assert response.json()["detail"] == "Memory fact 'fact.1' not found."
 
 
-def test_delete_memory_fact_route_returns_404_for_malformed_deermem_id(tmp_path) -> None:
+@pytest.mark.parametrize("storage_config", [{}, {"storage_class": "markdown"}], ids=["file", "markdown"])
+@pytest.mark.parametrize("fact_id", ["fact.1", "..secret"])
+def test_delete_memory_fact_route_returns_404_for_malformed_deermem_id(tmp_path, storage_config: dict[str, str], fact_id: str) -> None:
     app = make_authed_test_app()
     app.include_router(memory.router)
-    manager = DeerMem(backend_config={"storage_path": str(tmp_path)})
+    manager = DeerMem(backend_config={"storage_path": str(tmp_path), **storage_config})
     with (
         patch("app.gateway.routers.memory.get_memory_manager", return_value=manager),
         patch("app.gateway.routers.memory.get_effective_user_id", return_value="alice"),
         TestClient(app) as client,
     ):
-        response = client.delete("/api/memory/facts/fact.1")
+        response = client.delete(f"/api/memory/facts/{fact_id}")
     assert response.status_code == 404
-    assert response.json()["detail"] == "Memory fact 'fact.1' not found."
+    assert response.json()["detail"] == f"Memory fact '{fact_id}' not found."
 
 
+@pytest.mark.parametrize("storage_config", [{}, {"storage_class": "markdown"}], ids=["file", "markdown"])
+@pytest.mark.parametrize("fact_id", ["fact.1", "..secret"])
 @pytest.mark.parametrize("payload", [{"category": "preference"}, {"confidence": 0.9}, {"content": "Updated"}])
-def test_patch_memory_fact_route_returns_404_for_malformed_deermem_id(tmp_path, payload: dict[str, object]) -> None:
+def test_patch_memory_fact_route_returns_404_for_malformed_deermem_id(
+    tmp_path,
+    storage_config: dict[str, str],
+    fact_id: str,
+    payload: dict[str, object],
+) -> None:
     app = make_authed_test_app()
     app.include_router(memory.router)
-    manager = DeerMem(backend_config={"storage_path": str(tmp_path)})
+    manager = DeerMem(backend_config={"storage_path": str(tmp_path), **storage_config})
     with (
         patch("app.gateway.routers.memory.get_memory_manager", return_value=manager),
         patch("app.gateway.routers.memory.get_effective_user_id", return_value="alice"),
         TestClient(app) as client,
     ):
-        response = client.patch("/api/memory/facts/fact.1", json=payload)
+        response = client.patch(f"/api/memory/facts/{fact_id}", json=payload)
     assert response.status_code == 404
-    assert response.json()["detail"] == "Memory fact 'fact.1' not found."
+    assert response.json()["detail"] == f"Memory fact '{fact_id}' not found."
+
+
+def test_custom_document_storage_supports_dotted_fact_id_import_edit_confirm_and_delete(tmp_path) -> None:
+    app = make_authed_test_app()
+    app.include_router(memory.router)
+    manager = DeerMem(
+        backend_config={
+            "storage_path": str(tmp_path),
+            "storage_class": f"{__name__}._DocumentMemoryStorage",
+        }
+    )
+    payload = _sample_memory(
+        facts=[
+            {
+                "id": "fact.1",
+                "content": "Prefers concise answers",
+                "category": "context",
+                "confidence": 0.8,
+                "createdAt": "2026-03-20T00:00:00Z",
+                "source": "manual",
+            }
+        ]
+    )
+    with (
+        patch("app.gateway.routers.memory.get_memory_manager", return_value=manager),
+        patch("app.gateway.routers.memory.get_effective_user_id", return_value="alice"),
+        TestClient(app) as client,
+    ):
+        imported = client.post("/api/memory/import", json=payload)
+        assert imported.status_code == 200
+        exported = client.get("/api/memory/export")
+        assert exported.status_code == 200
+        assert [fact["id"] for fact in exported.json()["facts"]] == ["fact.1"]
+
+        edited = client.patch("/api/memory/facts/fact.1", json={"content": "Prefers bullet points"})
+        assert edited.status_code == 200
+        assert edited.json()["facts"][0]["content"] == "Prefers bullet points"
+
+        patched_category = client.patch("/api/memory/facts/fact.1", json={"category": "preference"})
+        assert patched_category.status_code == 200
+        assert patched_category.json()["facts"][0]["category"] == "preference"
+        assert patched_category.json()["facts"][0]["content"] == "Prefers bullet points"
+
+        confirmed = client.post("/api/memory/facts/fact.1/confirm")
+        assert confirmed.status_code == 200
+        assert confirmed.json()["facts"][0]["confirmationCount"] == 1
+
+        deleted = client.delete("/api/memory/facts/fact.1")
+        assert deleted.status_code == 200
+        assert deleted.json()["facts"] == []
+
+        after_export = client.get("/api/memory/export")
+        assert after_export.status_code == 200
+        assert after_export.json()["facts"] == []
+
+        missing = client.delete("/api/memory/facts/fact.1")
+        assert missing.status_code == 404
+        assert missing.json()["detail"] == "Memory fact 'fact.1' not found."
 
 
 def test_confirm_memory_fact_route_returns_501_for_noop_backend() -> None:

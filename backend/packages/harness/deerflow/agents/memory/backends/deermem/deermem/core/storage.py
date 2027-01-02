@@ -43,6 +43,7 @@ from .paths import (
     agent_usage_path,
     agent_watermark_path,
     fact_file_path,
+    is_valid_fact_id,
     memory_file_path,
     safe_user_id,
     validate_agent_name,
@@ -763,7 +764,7 @@ class FileMemoryStorage(MemoryStorage):
             # Coordinate with deletion under the same lock. If a search raced
             # with an explicit delete, never recreate usage metadata for a fact
             # whose canonical file is already gone.
-            existing_ids = [fact_id for fact_id in unique_ids if fact_file_path(path, fact_id, agent_name=agent_name).exists()]
+            existing_ids = [fact_id for fact_id in unique_ids if is_valid_fact_id(fact_id) and fact_file_path(path, fact_id, agent_name=agent_name).exists()]
             if not existing_ids:
                 return
             raw = self._read_json_sidecar(sidecar_path, expected_type=dict)
@@ -1436,6 +1437,8 @@ class FileMemoryStorage(MemoryStorage):
                 raise ValueError(f"Fact {fact_id!r} cannot be upserted and deleted together")
             if agent_name is None:  # guarded above
                 raise ValueError("agent_name is required for fact repository changes")
+            if not is_valid_fact_id(fact_id):
+                continue
             existing, fact_path = self._read_fact(path, fact_id, user_id=user_id, agent_name=agent_name)
             if existing is None:
                 continue
@@ -1899,6 +1902,8 @@ class FileMemoryStorage(MemoryStorage):
         if agent_name is None:
             raise ValueError("agent_name is required to get a fact")
         path = self._get_memory_file_path(agent_name, user_id=user_id)
+        if not is_valid_fact_id(fact_id):
+            return None
         key = self._cache_key(agent_name, user_id=user_id)
         with self._scope_lock(key), _process_file_lock(path.parent / ".memory.lock", float(getattr(self._config, "file_lock_timeout_seconds", 10))):
             # Migrating an agent rewrites the shared manifest, so migrate its global facts first.
