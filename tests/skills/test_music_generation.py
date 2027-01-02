@@ -123,6 +123,9 @@ def test_raises_on_missing_audio_data(monkeypatch, tmp_path):
     ("fields", "error_type", "field"),
     [
         ({"title": "X", "lyrics": "la la"}, ValueError, "prompt"),
+        ({"prompt": 42}, TypeError, "prompt"),
+        ({"prompt": "ballad", "lyrics": ["verse"]}, TypeError, "lyrics"),
+        ({"prompt": "ballad", "lyrics": False}, TypeError, "lyrics"),
         (
             {"prompt": "ballad", "is_instrumental": "false"},
             TypeError,
