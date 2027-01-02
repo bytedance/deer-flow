@@ -21,8 +21,22 @@ _ATTEMPT_TEXT = "I will save the nightly production deployment preference."
 _USER_TEXT = "Inspect the deployment settings before changing anything."
 _FINAL_TEXT = "The settings were inspected; no deployment preference was saved."
 
+_CONTENT_CALLS = {
+    "tool_use": {"id": "call-1", "input": {}},
+    "function_call": {"call_id": "call-1", "arguments": "{}"},
+    "custom_tool_call": {"call_id": "call-1", "input": "nightly"},
+    "tool_call": {"id": "call-1", "args": {}},
+    "tool_call_chunk": {"id": "call-1", "args": "{"},
+    "invalid_tool_call": {"id": "call-1", "args": "{broken"},
+}
+
 
 def _assistant_attempt(kind: str) -> AIMessage:
+    if kind in _CONTENT_CALLS:
+        # A restored provider transcript can carry the call only in content.
+        block = {"type": kind, "name": "memory_add", **_CONTENT_CALLS[kind]}
+        message = AIMessage(content=[{"type": "text", "text": _ATTEMPT_TEXT}, block])
+        return messages_from_dict(messages_to_dict([message]))[0]
     if kind == "parsed":
         return AIMessage(content=_ATTEMPT_TEXT, tool_calls=[{"name": "memory_add", "args": {}, "id": "call-1"}])
     if kind == "invalid":
@@ -41,7 +55,7 @@ def _assistant_attempt(kind: str) -> AIMessage:
 
 
 @pytest.mark.parametrize("filter_messages", [filter_deermem, filter_mem0], ids=["deermem", "mem0"])
-@pytest.mark.parametrize("kind", ["parsed", "invalid", "provider-invalid", "raw", "legacy"])
+@pytest.mark.parametrize("kind", ["parsed", "invalid", "provider-invalid", "raw", "legacy", *_CONTENT_CALLS])
 def test_filter_excludes_all_tool_call_views_without_mutating_history(filter_messages, kind: str) -> None:
     attempt = _assistant_attempt(kind)
     messages = [HumanMessage(content=_USER_TEXT), attempt, ToolMessage(content="Not executed", tool_call_id="call-1", status="error"), AIMessage(content=_FINAL_TEXT)]
@@ -71,13 +85,20 @@ def test_invalid_attempt_does_not_consume_upload_ack_filter(filter_messages) -> 
     assert filter_messages([upload, attempt, ack, user, final]) == [user, final]
 
 
+@pytest.mark.parametrize("filter_messages", [filter_deermem, filter_mem0], ids=["deermem", "mem0"])
+def test_final_text_with_server_tool_result_is_kept(filter_messages) -> None:
+    final = AIMessage(content=[{"type": "server_tool_use", "id": "srv-1"}, {"type": "web_search_tool_result", "tool_use_id": "srv-1"}, {"type": "text", "text": _FINAL_TEXT}])
+    assert filter_messages([final]) == [final]
+
+
+@pytest.mark.parametrize("kind", ["provider-invalid", "tool_use"])
 @pytest.mark.parametrize("method", ["add", "add_nowait"])
 @pytest.mark.parametrize("include_final", [False, True])
-def test_deermem_queue_contains_only_user_and_final_response(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, include_final: bool) -> None:
+def test_deermem_queue_contains_only_user_and_final_response(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, include_final: bool, kind: str) -> None:
     manager = DeerMem(backend_config={"storage_path": str(tmp_path)})
     # Keep the real queue deterministic; do not launch background extraction.
     monkeypatch.setattr(manager._queue, "_schedule_timer", lambda *args, **kwargs: None)
-    messages = [HumanMessage(content=_USER_TEXT), _assistant_attempt("provider-invalid")]
+    messages = [HumanMessage(content=_USER_TEXT), _assistant_attempt(kind)]
     if include_final:
         messages.append(AIMessage(content=_FINAL_TEXT))
     original = messages_to_dict(messages)
@@ -98,9 +119,10 @@ def test_deermem_queue_contains_only_user_and_final_response(tmp_path: Path, mon
         manager.close()
 
 
+@pytest.mark.parametrize("kind", ["provider-invalid", "tool_use"])
 @pytest.mark.parametrize("method", ["add", "aadd"])
 @pytest.mark.parametrize("include_final", [False, True])
-def test_mem0_http_payload_excludes_invalid_attempt(monkeypatch: pytest.MonkeyPatch, method: str, include_final: bool) -> None:
+def test_mem0_http_payload_excludes_tool_attempt(monkeypatch: pytest.MonkeyPatch, method: str, include_final: bool, kind: str) -> None:
     monkeypatch.setenv("MEM0_API_KEY", "offline-test-key")
     payloads: list[dict] = []
 
@@ -112,7 +134,7 @@ def test_mem0_http_payload_excludes_invalid_attempt(monkeypatch: pytest.MonkeyPa
     manager = Mem0Manager(backend_config={"startup_policy": "tolerate"})
     manager.close()
     manager._client = Mem0Client(base_url="https://mem0.test", api_key="offline-test-key", transport=httpx.MockTransport(record))
-    messages = [HumanMessage(content=_USER_TEXT), _assistant_attempt("provider-invalid")]
+    messages = [HumanMessage(content=_USER_TEXT), _assistant_attempt(kind)]
     if include_final:
         messages.append(AIMessage(content=_FINAL_TEXT))
     original = messages_to_dict(messages)
