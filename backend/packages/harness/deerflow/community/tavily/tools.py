@@ -3,7 +3,6 @@ import json
 import logging
 import os
 
-import httpx
 from langchain.tools import tool
 from tavily import AsyncTavilyClient
 from tavily.errors import TimeoutError as _SDKTimeoutError
@@ -24,15 +23,15 @@ _UNSET = object()
 async def _call_tavily(client: AsyncTavilyClient, fn, *args: object, **kwargs: object):
     """Run one SDK request while preserving wire HTTP status and builtin TimeoutError."""
     status_code: int | None = None
-    http_client = getattr(client, "_client", None)
-    hooks = http_client.event_hooks.get("response") if isinstance(http_client, httpx.AsyncClient) else None
+    event_hooks = getattr(getattr(client, "_client", None), "event_hooks", None)
+    hooks = event_hooks.get("response") if isinstance(event_hooks, dict) else None
 
-    async def _on_response(response: httpx.Response) -> None:
+    async def _on_response(response) -> None:
         nonlocal status_code
         status_code = response.status_code
 
     try:
-        if hooks is not None:
+        if isinstance(hooks, list):
             hooks.append(_on_response)
         return await fn(*args, **kwargs)
     except _SDKTimeoutError as exc:
@@ -42,7 +41,7 @@ async def _call_tavily(client: AsyncTavilyClient, fn, *args: object, **kwargs: o
             exc.status_code = status_code
         raise
     finally:
-        if hooks is not None and _on_response in hooks:
+        if isinstance(hooks, list) and _on_response in hooks:
             hooks.remove(_on_response)
 
 
