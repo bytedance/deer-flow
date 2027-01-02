@@ -826,10 +826,11 @@ def test_public_make_lead_agent_does_not_take_mode_from_runtime_context(monkeypa
 
     monkeypatch.setattr(checkpoint_mode, "_frozen_checkpoint_channel_mode", None)
 
-    def _capture(config, *, app_config, skill_storage=None):
+    def _capture(config, *, app_config, skill_storage=None, use_live_batch_sandbox_policy=False):
         captured["config"] = config
         captured["app_config"] = app_config
         captured["skill_storage"] = skill_storage
+        captured["use_live_batch_sandbox_policy"] = use_live_batch_sandbox_policy
         return lead_agent_module.LeadAgentAssembly(graph=object(), descriptor=object())
 
     monkeypatch.setattr(lead_agent_module, "_assemble_lead_agent", _capture)
@@ -845,6 +846,7 @@ def test_public_make_lead_agent_does_not_take_mode_from_runtime_context(monkeypa
 
     assert config["configurable"][INTERNAL_CHECKPOINT_MODE_KEY] == "full"
     assert captured["app_config"] is app_config
+    assert captured["use_live_batch_sandbox_policy"] is False
 
 
 def test_assemble_lead_agent_threads_skill_storage_to_build_middlewares(model_control_assembly, monkeypatch, tmp_path):
@@ -1077,6 +1079,7 @@ def test_make_lead_agent_reads_runtime_options_from_context(monkeypatch):
         include_conversation_reader=False,
         include_computer_tools=True,
         app_config=app_config,
+        use_live_batch_sandbox_policy=True,
         chat_model=result["model"],
     )
     assert result["model"] is not None
@@ -2054,6 +2057,7 @@ def test_scheduled_delegation_respects_agent_allowlist(monkeypatch, mcp_plugins,
         include_conversation_reader=False,
         include_computer_tools=False,
         app_config=app_config,
+        use_live_batch_sandbox_policy=False,
         chat_model=ANY,
     )
     assert config["context"]["subagent_enabled"] is enabled

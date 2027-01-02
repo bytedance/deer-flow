@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
+import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextvars import ContextVar
 from dataclasses import asdict, replace
+from functools import cache, partial
 from typing import Annotated, Any, cast
 
 from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
@@ -21,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, c
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.agents.middlewares.turn_budget_middleware import inheritable_recursion_limit
 from deerflow.authz.principal import normalize_authz_attributes
+from deerflow.config.app_config import AppConfig, peek_loaded_app_config, pop_current_app_config, push_current_app_config
 from deerflow.config.subagent_batches_config import MAX_ITEMS_PER_BATCH_CEILING
 from deerflow.config.tool_output_config import ToolOutputConfig
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_RUNTIME_KEY, execution_scope
@@ -32,9 +36,13 @@ from deerflow.mcp_scope import (
 from deerflow.runtime.user_context import DEFAULT_USER_ID, resolve_runtime_owner, resolve_runtime_user_id
 from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_KEY
 from deerflow.skills.projection import ThreadSkillViewRevision
+from deerflow.subagents.batch_manifest import MAX_MANIFEST_BYTES, BatchManifestError, BatchTaskManifest, manifest_source_mount
 from deerflow.subagents.batch_runtime import (
     BATCH_SUBMISSION_KEY_PREFIX,
+    MAX_BATCH_EXPANSION_CHARS,
+    MAX_BATCH_ITEM_PROMPT_CHARS,
     BatchItemInput,
+    BatchManifestSubmission,
     BatchSubmitRequest,
     SubagentBatchSubmitter,
     get_subagent_batch_submitter,
@@ -46,10 +54,12 @@ from deerflow.tools.sync import make_sync_tool_wrapper
 from deerflow.tools.types import Runtime
 from deerflow.utils.assembly_io import run_assembly
 
+logger = logging.getLogger(__name__)
+
 
 class BatchTaskItem(BaseModel):
     key: str = Field(min_length=1, max_length=128)
-    prompt: str = Field(min_length=1, max_length=100_000)
+    prompt: str = Field(min_length=1, max_length=MAX_BATCH_ITEM_PROMPT_CHARS)
     # The bounds are declared, not enforced: the model sees them in the tool
     # schema, and ``batch_task`` checks them for a new batch. Parsing does not
     # enforce them, because a checkpoint replay of a batch an earlier version
@@ -69,13 +79,6 @@ class BatchTaskItem(BaseModel):
 
 
 ITEM_NUMBER_PLACEHOLDER = "{n}"
-# Upper bound on the text one item_template may expand to: count times the
-# size of its largest built item. Listed items are bounded by the model's
-# output; a template is not, so a short call could otherwise make the Gateway
-# build gigabytes of prompts. At the 100,000-item ceiling this leaves about 100
-# characters per item; long shared instructions belong in a file that the item
-# prompt names, and larger runs split into several batches.
-MAX_TEMPLATE_EXPANSION_CHARS = 10_000_000
 # Item numbers stay short, so the size of the largest item bounds every item.
 MAX_TEMPLATE_FIRST = 1_000_000_000
 
@@ -85,7 +88,7 @@ class BatchTaskItemTemplate(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    prompt: str = Field(min_length=1, max_length=100_000, description="Self-contained item prompt; every {n} becomes the item number.")
+    prompt: str = Field(min_length=1, max_length=MAX_BATCH_ITEM_PROMPT_CHARS, description="Self-contained item prompt; every {n} becomes the item number.")
     count: StrictInt = Field(ge=1, le=MAX_ITEMS_PER_BATCH_CEILING, description="Number of items, at most the configured items-per-batch limit.")
     first: StrictInt = Field(default=1, ge=0, le=MAX_TEMPLATE_FIRST, description="Number of the first item; the last is first + count - 1.")
     key: str = Field(default="item-{n}", min_length=1, max_length=128, description="Item key; every {n} becomes the item number.")
@@ -131,7 +134,7 @@ def expand_item_template(template: BatchTaskItemTemplate) -> list[BatchTaskItem]
     Only the literal ``{n}`` is replaced, so other braces in a prompt stay as
     written. Raises ``ValueError`` when the items would not be distinct or a
     built item breaks a ``BatchTaskItem`` limit, or when ``count`` times the
-    size of the largest item exceeds ``MAX_TEMPLATE_EXPANSION_CHARS``. The item
+    size of the largest item exceeds ``MAX_BATCH_EXPANSION_CHARS``. The item
     with the highest number is built first: no item is longer, so both checks
     fail before the others are built.
     """
@@ -158,8 +161,8 @@ def expand_item_template(template: BatchTaskItemTemplate) -> list[BatchTaskItem]
 
     last = template.first + template.count - 1
     built_last = build(last)
-    if template.count * _item_chars(built_last) > MAX_TEMPLATE_EXPANSION_CHARS:
-        raise ValueError(f"The item template would expand to more than {MAX_TEMPLATE_EXPANSION_CHARS:,} characters. Shorten its prompt, for example by naming a file with the shared instructions, or use fewer items per batch.")
+    if template.count * _item_chars(built_last) > MAX_BATCH_EXPANSION_CHARS:
+        raise ValueError(f"The item template would expand to more than {MAX_BATCH_EXPANSION_CHARS:,} characters. Shorten its prompt, for example by naming a file with the shared instructions, or use fewer items per batch.")
     return [build(number) for number in range(template.first, last)] + [built_last]
 
 
@@ -177,6 +180,8 @@ _explicit_batch_app_config: ContextVar[Any | None] = ContextVar(
     "deerflow_explicit_subagent_batch_app_config",
     default=None,
 )
+_batch_sandbox_enabled: ContextVar[bool] = ContextVar("deerflow_batch_sandbox_enabled", default=False)
+_bound_sandbox_app_config: ContextVar[AppConfig | None] = ContextVar("deerflow_batch_sandbox_app_config", default=None)
 
 
 def _batch_submitter() -> SubagentBatchSubmitter | None:
@@ -198,6 +203,8 @@ def _bind_batch_tool(
     tool,
     submitter_provider: Callable[[], SubagentBatchSubmitter | None],
     app_config: Any | None,
+    sandbox_enabled: bool,
+    sandbox_app_config: AppConfig | None,
 ):
     original_coroutine = tool.coroutine
     if original_coroutine is None:  # pragma: no cover - all batch tools are async
@@ -206,9 +213,13 @@ def _bind_batch_tool(
     async def bound_coroutine(**kwargs):
         submitter_token = _explicit_batch_submitter.set(submitter_provider())
         config_token = _explicit_batch_app_config.set(app_config)
+        sandbox_token = _batch_sandbox_enabled.set(sandbox_enabled)
+        sandbox_config_token = _bound_sandbox_app_config.set(sandbox_app_config)
         try:
             return await original_coroutine(**kwargs)
         finally:
+            _bound_sandbox_app_config.reset(sandbox_config_token)
+            _batch_sandbox_enabled.reset(sandbox_token)
             _explicit_batch_app_config.reset(config_token)
             _explicit_batch_submitter.reset(submitter_token)
 
@@ -228,26 +239,56 @@ def bind_batch_tools(
     *,
     submitter_provider: Callable[[], SubagentBatchSubmitter | None] | None = None,
     app_config: Any | None = None,
+    sandbox_enabled: bool = False,
+    use_live_sandbox_policy: bool = False,
 ):
     """Return batch tools bound to an explicit SDK runtime submitter.
 
     A provider preserves runtime lifecycle semantics for already-compiled
     graphs: after their owned worker stops, the tools report unavailable and
     never fall through to another application's process-global submitter.
+    Hosts with sandbox support can enable manifest file admission explicitly.
+    Embedded hosts supply their policy through `app_config`. The Gateway
+    selects the process policy at invocation time with `use_live_sandbox_policy`.
     """
 
     if (submitter is None) == (submitter_provider is None):
         raise ValueError("Provide exactly one of submitter or submitter_provider")
     provider = submitter_provider if submitter_provider is not None else lambda: submitter
+    sandbox_app_config = app_config if isinstance(app_config, AppConfig) and not use_live_sandbox_policy else None
 
-    return tuple(_bind_batch_tool(tool, provider, app_config) for tool in (batch_task, batch_status, cancel_batch, read_batch_result))
+    submission_tool = batch_task
+    if not sandbox_enabled or getattr(provider(), "accepts_manifest", False) is not True or _known_nonlocal_sandbox(app_config):
+        submission_tool = _hide_batch_argument(batch_task, "manifest")
+    return tuple(_bind_batch_tool(tool, provider, app_config, sandbox_enabled, sandbox_app_config) for tool in (submission_tool, batch_status, cancel_batch, read_batch_result))
+
+
+def _configured_nonlocal_sandbox(app_config: AppConfig | None) -> bool:
+    from deerflow.sandbox.catalog import resolve_sandbox_descriptor
+
+    descriptor = resolve_sandbox_descriptor(app_config.sandbox.use) if app_config is not None else None
+    return descriptor is not None and descriptor.id != "local"
+
+
+def _known_nonlocal_sandbox(app_config: Any | None) -> bool:
+    from deerflow.sandbox.sandbox_provider import get_active_sandbox_binding
+
+    config = app_config if isinstance(app_config, AppConfig) else peek_loaded_app_config()
+    if _configured_nonlocal_sandbox(config):
+        return True
+    binding = get_active_sandbox_binding()
+    return binding is not None and binding.provider_id not in (None, "local")
+
+
+def batch_manifest_advertised(tools: Iterable[BaseTool]) -> bool:
+    return any(tool.name == batch_task.name and tool.args_schema is batch_task.args_schema and "manifest" in tool.tool_call_schema.model_fields for tool in tools)
 
 
 def restrict_batch_continuation(tools: list[BaseTool], *, available: bool) -> list[BaseTool]:
     """Hide the follow-up argument from the model when authority is absent."""
     if available:
         return tools
-    return [_BatchTaskWithoutAdvertisedContinuation(**dict(tool)) if tool.name == batch_task.name and tool.args_schema is batch_task.args_schema else tool for tool in tools]
+    return [_hide_batch_argument(tool, "continuation") if tool.name == batch_task.name and tool.args_schema is batch_task.args_schema else tool for tool in tools]
 
 
 def _result(tool_call_id: str, *, content: str, batch: dict[str, Any] | None = None, error: bool = False) -> Command:
@@ -290,6 +331,78 @@ async def _submission_exists(submitter: SubagentBatchSubmitter, *, user_id: str,
     return bool(await has_submission(user_id=user_id, thread_id=thread_id, submission_key=submission_key))
 
 
+async def _read_manifest(
+    source: str,
+    *,
+    runtime: Runtime,
+    sandbox_app_config: AppConfig | None,
+    require_config: bool,
+    thread_id: str,
+    user_id: str,
+) -> bytes:
+    if not _batch_sandbox_enabled.get():
+        raise BatchManifestError("The host must enable sandbox access to submit a batch manifest.")
+    # A cached local provider may belong to another SDK host in this process.
+    if _configured_nonlocal_sandbox(sandbox_app_config):
+        raise BatchManifestError("Batch manifests require LocalSandboxProvider.")
+
+    from deerflow.config.paths import get_paths
+    from deerflow.sandbox.exceptions import SandboxAuthorizationError
+    from deerflow.sandbox.lease import (
+        acquire_sandbox_client_lease,
+        run_sync_lifecycle_operation,
+    )
+    from deerflow.sandbox.local import LocalSandboxProvider
+    from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
+    from deerflow.sandbox.sandbox_provider import get_sandbox_provider
+    from deerflow.sandbox.tools import sandbox_authorization_scope_async
+
+    # Provider cold start and thread mount construction both read the current
+    # AppConfig. The lifecycle worker inherits this override and the provider
+    # registry applies its normal binding and singleton rules.
+    if sandbox_app_config is not None:
+        push_current_app_config(sandbox_app_config)
+    try:
+        async with sandbox_authorization_scope_async(runtime, app_config=sandbox_app_config, require_config=require_config):
+            mount = manifest_source_mount(source)
+            try:
+                provider = await run_sync_lifecycle_operation(get_sandbox_provider)
+            except FileNotFoundError:
+                raise BatchManifestError("Sandbox configuration is unavailable for batch manifests.") from None
+            if not isinstance(provider, LocalSandboxProvider):
+                raise BatchManifestError("Batch manifests require LocalSandboxProvider.")
+            # Use a fresh holder scoped to the submitting owner and data thread.
+            # Checkpoint sandbox IDs cannot authorize or select the source.
+            lease = await acquire_sandbox_client_lease(provider, thread_id, user_id=user_id, owner_prefix="batch-manifest")
+            try:
+                sandbox = lease.sandbox
+                if not isinstance(sandbox, LocalSandbox):
+                    raise BatchManifestError("Manifest source is unavailable in this thread's local sandbox.")
+                root = get_paths().sandbox_user_data_dir(thread_id, user_id=user_id) / mount.rsplit("/", 1)[-1]
+                return await lease.run_sync(
+                    sandbox.download_file,
+                    source,
+                    max_bytes=MAX_MANIFEST_BYTES,
+                    required_mount=PathMapping(mount, str(root)),
+                )
+            finally:
+                await lease.release()
+    except BatchManifestError:
+        raise
+    except SandboxAuthorizationError:
+        raise BatchManifestError("Sandbox access is not permitted for this manifest.") from None
+    except OSError as exc:
+        if exc.errno == errno.EFBIG:
+            raise BatchManifestError(f"Manifest file exceeds {MAX_MANIFEST_BYTES:,} bytes.") from None
+        raise BatchManifestError("Manifest source must be a readable regular file inside this thread's uploads or workspace.") from None
+    except Exception:
+        logger.exception("Could not read manifest from the thread sandbox")
+        raise BatchManifestError("Manifest source is unavailable in this thread's local sandbox.") from None
+    finally:
+        if sandbox_app_config is not None:
+            pop_current_app_config()
+
+
 @tool("batch_task", parse_docstring=True)
 async def batch_task(
     runtime: Runtime,
@@ -301,6 +414,7 @@ async def batch_task(
     max_live_items: int | None = None,
     max_running_items: int | None = None,
     continuation: str | None = None,
+    manifest: BatchTaskManifest | None = None,
 ) -> Command:
     """Submit durable native-subagent items with optional explicit prerequisites.
 
@@ -322,8 +436,8 @@ async def batch_task(
     JSON syntax up to 50,000 bytes, rejecting NaN/Infinity. Oversize files or incomplete
     reads return UNVERIFIED. No schema or business validation is performed.
 
-    Give exactly one of ``items`` and ``item_template``. When items differ only
-    by a number, such as chunk files 1..M, use ``item_template``: every ``{n}``
+    Give exactly one input form. When items differ only by a number, such as
+    chunk files 1..M, use ``item_template``: every ``{n}``
     in its key, prompt and criteria becomes the item number, so the call stays
     the same size for any count. Template items have no ``depends_on``, and a
     template cannot contain a literal ``{n}``. Keep the template prompt short;
@@ -331,8 +445,9 @@ async def batch_task(
 
     Args:
         title: Short batch name shown to the user.
-        items: Stable item keys, self-contained prompts, and optional per-item acceptance_criteria. Omit when item_template is given.
+        items: Stable item keys, self-contained prompts, and optional per-item acceptance_criteria. An empty list counts as absent.
         item_template: Instead of items: one key, prompt and criteria with {n}, plus count and optional first.
+        manifest: Instead of items or item_template: source, key_field, and instruction for an existing JSONL file in this thread's local uploads or workspace.
         subagent_type: Native subagent definition used for every item.
         max_live_items: Optional queued-plus-running item window; when set it must be >= 1.
         max_running_items: Optional per-batch real execution concurrency; when set it must be >= 1.
@@ -347,10 +462,13 @@ async def batch_task(
             content="Durable subagent batches are unavailable. Enable subagent_batches with a SQL database and restart Gateway.",
             error=True,
         )
-    if item_template is not None and items:
-        return _result(tool_call_id, content="Give either items or item_template, not both.", error=True)
-    if item_template is None and not items:
+    forms = sum((bool(items), item_template is not None, manifest is not None))
+    if forms > 1:
+        return _result(tool_call_id, content="Give exactly one of items, item_template, or manifest.", error=True)
+    if forms == 0:
         return _result(tool_call_id, content="A batch must contain at least one item.", error=True)
+    if manifest is not None and getattr(submitter, "accepts_manifest", False) is not True:
+        return _result(tool_call_id, content="Batch manifests are unavailable with this batch submitter.", error=True)
     if continuation is not None and (not continuation.strip() or len(continuation) > 4000):
         return _result(tool_call_id, content="The follow-up must contain 1 to 4000 characters.", error=True)
     keys = [item.key for item in items or ()]
@@ -398,7 +516,14 @@ async def batch_task(
     user_id = owner or DEFAULT_USER_ID
     identity = json.dumps((str(thread_id), context.get(THREAD_INCARNATION_CONTEXT_KEY), dispatch.id, tool_call_id), separators=(",", ":"))
     submission_key = BATCH_SUBMISSION_KEY_PREFIX + hashlib.sha256(identity.encode("utf-8")).hexdigest()
-    if item_template is not None:
+    manifest_submission = None
+    if manifest is not None:
+        # In live-policy mode the assembly snapshot can only require a live config.
+        require_config = getattr(getattr(app_config, "authorization", None), "enabled", None) is True
+        read = partial(_read_manifest, manifest.source, runtime=runtime, sandbox_app_config=_bound_sandbox_app_config.get(), require_config=require_config, thread_id=str(thread_id), user_id=user_id)
+        manifest_submission = BatchManifestSubmission(manifest, read)
+        payloads = []
+    elif item_template is not None:
         # Built and serialized after the cheap checks and off the event loop.
         # The configured limit is checked before any item exists and the size
         # bound after the largest one, so the bounded work fits the assembly
@@ -482,6 +607,7 @@ async def batch_task(
                 continuation=continuation,
                 continuation_authority=context.get(AGENT_RUNS_CONTEXT_KEY) if continuation else None,
                 continuation_context=continuation_context if continuation else None,
+                manifest=manifest_submission,
             )
         )
     except Exception as exc:
@@ -504,15 +630,39 @@ async def batch_task(
     )
 
 
+_BATCH_MANIFEST_GUIDANCE = """\n\nUse ``manifest`` when an independent item corresponds to each row of an
+existing local thread JSONL file. Records are frozen at submission and
+their IDs become result item_key values in file order."""
+batch_task.description += _BATCH_MANIFEST_GUIDANCE
 _BATCH_MODEL_SCHEMA = cast(type[BaseModel], batch_task.tool_call_schema)
-_BATCH_MODEL_FIELDS: dict[str, Any] = {name: (field.annotation, field) for name, field in _BATCH_MODEL_SCHEMA.model_fields.items() if name != "continuation"}
-_BATCH_MODEL_SCHEMA_WITHOUT_CONTINUATION = create_model(batch_task.name, __doc__=batch_task.description, **_BATCH_MODEL_FIELDS)
 
 
-class _BatchTaskWithoutAdvertisedContinuation(StructuredTool):
+@cache
+def _batch_model_schema(hidden_fields: frozenset[str], description: str) -> type[BaseModel]:
+    fields = {name: (field.annotation, field) for name, field in _BATCH_MODEL_SCHEMA.model_fields.items() if name not in hidden_fields}
+    return create_model(batch_task.name, __doc__=description, **fields)
+
+
+class _BatchTaskModelView(StructuredTool):
+    hidden_model_fields: frozenset[str]
+
     @property
     def tool_call_schema(self) -> type[BaseModel]:
-        return _BATCH_MODEL_SCHEMA_WITHOUT_CONTINUATION
+        return _batch_model_schema(self.hidden_model_fields, self.description)
+
+
+def _hide_batch_argument(tool: BaseTool, field: str) -> BaseTool:
+    hidden = tool.hidden_model_fields if isinstance(tool, _BatchTaskModelView) else frozenset()
+    description = tool.description.removesuffix(_BATCH_MANIFEST_GUIDANCE) if field == "manifest" else tool.description
+    # Keep args_schema and the callable intact so a checkpoint can replay a
+    # previously accepted request even when the current model view is narrower.
+    return _BatchTaskModelView(
+        **{
+            **dict(tool),
+            "description": description,
+            "hidden_model_fields": hidden | {field},
+        }
+    )
 
 
 @tool("batch_status", parse_docstring=True)

@@ -57,7 +57,7 @@ async def env(monkeypatch, tmp_path, request):
             async with get_session_factory()() as session:
                 assert (await session.execute(text("SELECT current_schema()"))).scalar_one() == schema
         repo = SubagentBatchRepository(get_session_factory())
-        state = SimpleNamespace(db=db, repo=repo, launches=0)
+        state = SimpleNamespace(db=db, repo=repo, launches=0, on_execute=None)
         state.result = SimpleNamespace(status=Status.COMPLETED, result='Report "引用"\n' * 1500, error=None, stop_reason=None, token_usage_records=[], bash_executions=[])
 
         class Executor:
@@ -66,6 +66,8 @@ async def env(monkeypatch, tmp_path, request):
 
             def execute_async(self, prompt, task_id=None):
                 state.launches += 1
+                if state.on_execute is not None:
+                    state.on_execute(prompt, task_id)
                 return task_id
 
         monkeypatch.setattr(batch_service, "SubagentExecutor", Executor)
@@ -107,11 +109,11 @@ def reader(service):
     return tools["read_batch_result"]
 
 
-async def submit(env):
+async def submit(env, *, manifest=None):
     # Use the real batch submission tool; the fake executor replaces only paid work.
     from deerflow.subagents.config import SubagentConfig
 
-    tool = {t.name: t for t in tools_module.bind_batch_tools(env.service)}["batch_task"]
+    tool = {t.name: t for t in tools_module.bind_batch_tools(env.service, sandbox_enabled=manifest is not None)}["batch_task"]
     call_id = "submit-1"
     tool_runtime = runtime()
     tool_runtime.state = {"messages": [AIMessage(content="", id="ai-submit-1", tool_calls=[{"name": "batch_task", "id": call_id, "args": {}}])]}
@@ -123,7 +125,8 @@ async def submit(env):
             title="Research",
             subagent_type="general-purpose",
             tool_call_id=call_id,
-            items=[tools_module.BatchTaskItem(key="one", prompt="Private item prompt", acceptance_criteria=["Human review required"]), tools_module.BatchTaskItem(key="two", prompt="Second")],
+            items=None if manifest is not None else [tools_module.BatchTaskItem(key="one", prompt="Private item prompt", acceptance_criteria=["Human review required"]), tools_module.BatchTaskItem(key="two", prompt="Second")],
+            manifest=manifest,
             max_live_items=2,
             max_running_items=2,
         )
@@ -192,6 +195,76 @@ async def test_real_submission_worker_reopen_and_toolnode_continuation(env):
     assert env.launches == launches  # Reads never schedule or re-execute work.
     assert document.keys() == {"id", "item_key", "position", "status", "attempt", "result", "result_truncated", "error", "stop_reason", "acceptance_criteria", "acceptance_verdict"}
     await service.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("env", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("directory", ["uploads", "workspace"])
+async def test_manifest_worker_and_manual_retry_use_frozen_records_after_reopen(env, local_batch_sandbox, monkeypatch, directory):
+    from app.gateway.routers import subagent_batches as router
+
+    source = local_batch_sandbox.sandbox_user_data_dir("thread-1", user_id="user-1") / directory / "papers.jsonl"
+    retry_key = 'B-二\r\nContinuation\u2028Quoted "ID"'
+    records = [{"paper_id": retry_key, "method": "interview"}, {"paper_id": "a", "method": "survey"}]
+    source.write_bytes("\n".join(json.dumps(record, ensure_ascii=False) for record in records).encode())
+    instruction = "Extract the research method."
+    batch_id = await submit(env, manifest=tools_module.BatchTaskManifest(source=f"/mnt/user-data/{directory}/papers.jsonl", key_field="paper_id", instruction=instruction))
+    source.unlink()
+    await env.service.stop()
+    await close_engine()
+    await init_engine_from_config(env.db)
+    env.repo = SubagentBatchRepository(get_session_factory())
+    env.service = batch_service.SubagentBatchService(repository=env.repo, config=SubagentBatchesConfig(max_attempts=1), runtime_config=SubagentRuntimeConfig(), app_config=SimpleNamespace())
+    delivered = {}
+    delivered_prompts = []
+    reports = {}
+
+    def model(prompt, task_id):
+        instruction_text, record_text = prompt.split("\n\nInput record (JSON):\n")
+        assert instruction in instruction_text
+        record = json.loads(record_text)
+        delivered_prompts.append((record["paper_id"], prompt))
+        seen = delivered.setdefault(record["paper_id"], [])
+        seen.append(record)
+        fail = record["paper_id"] == retry_key and len(seen) == 1
+        reports[task_id] = SimpleNamespace(
+            status=Status.FAILED if fail else Status.COMPLETED,
+            result=None if fail else json.dumps({"method": record["method"]}),
+            error="Synthetic model error" if fail else None,
+            stop_reason=None,
+            token_usage_records=[],
+            bash_executions=[],
+        )
+
+    env.on_execute = model
+    monkeypatch.setattr(batch_service, "get_background_task_result", reports.get)
+    try:
+        await complete(env, batch_id)
+        first = await read(env.service, batch_id, position=0)
+        assert json.loads(first["content"])["status"] == "failed"
+        item = (await env.repo.list_items(batch_id, user_id="user-1"))[0]
+        assert await env.repo.retry_item(batch_id, item["id"], user_id="user-1") is not None
+        await complete(env, batch_id)
+
+        status_tool = next(tool for tool in tools_module.bind_batch_tools(env.service) if tool.name == "batch_status")
+        status = json.loads(await status_tool.coroutine(runtime=runtime(), batch_id=batch_id))
+        assert status["status"] == "completed" and status["counts"]["succeeded"] == 2
+        reader_rows = [json.loads((await read(env.service, batch_id, position=position))["content"]) for position in range(2)]
+        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(subagent_batch_repo=env.repo)))
+        monkeypatch.setattr(router, "get_current_user", AsyncMock(return_value="user-1"))
+        response = await router.export_batch_results.__wrapped__(thread_id="thread-1", batch_id=batch_id, request=request)
+        export_rows = [json.loads(line) async for line in response.body_iterator]
+
+        expected = [(position, record["paper_id"], {"method": record["method"]}) for position, record in enumerate(records)]
+        for rows in (reader_rows, export_rows):
+            assert [(row["position"], row["item_key"], json.loads(row["result"])) for row in rows] == expected
+        assert delivered == {retry_key: [records[0], records[0]], "a": [records[1]]}
+        for key, prompt in delivered_prompts:
+            header, *lines = prompt.splitlines()
+            assert header == f"Durable batch item key: {json.dumps(key)}"
+            assert lines.count("Input record (JSON):") == 1
+    finally:
+        await env.service.stop()
 
 
 @pytest.mark.asyncio

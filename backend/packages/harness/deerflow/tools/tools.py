@@ -170,6 +170,7 @@ def get_available_tools(
     *,
     mcp_plugins: list[str] | None = None,
     batch_enabled: bool = True,
+    use_live_batch_sandbox_policy: bool = False,
     include_upload_tool: bool = True,
     include_conversation_reader: bool = False,
     scheduler_capability: SchedulerRunCapability | None = None,
@@ -195,6 +196,10 @@ def get_available_tools(
             guidance. When supplied, an absent cap omits the hint; only callers
             without a model fall back to the configured profile.
         subagent_enabled: Whether to include subagent tools (task, task_status).
+        use_live_batch_sandbox_policy: Resolve manifest authorization from the
+            process config at invocation time even when app_config is supplied.
+            By default a supplied app_config owns the policy. Without one, the
+            process policy is resolved at invocation time.
         include_upload_tool: Whether to include ``list_uploaded_files`` (default: True).
             Ordinary task subagents enable it only after snapshotting the
             parent's current-run upload state. Durable batch and non-standard
@@ -273,7 +278,14 @@ def get_available_tools(
             from deerflow.subagents.batch_runtime import get_subagent_batch_submitter
             from deerflow.tools.builtins.batch_task_tool import bind_batch_tools
 
-            builtin_tools.extend(bind_batch_tools(submitter_provider=get_subagent_batch_submitter, app_config=config))
+            builtin_tools.extend(
+                bind_batch_tools(
+                    submitter_provider=get_subagent_batch_submitter,
+                    app_config=config,
+                    sandbox_enabled=True,
+                    use_live_sandbox_policy=use_live_batch_sandbox_policy or app_config is None,
+                )
+            )
         logger.info("Including native subagent tools")
 
     # Add view_image_tool only if the model supports vision

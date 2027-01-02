@@ -1012,6 +1012,7 @@ def assemble_lead_agent(
     *,
     app_config: AppConfig | None = None,
     skill_storage: SkillStorage | None = None,
+    use_live_batch_sandbox_policy: bool = False,
     prerequisite_tool: BaseTool | None = None,
 ) -> LeadAgentAssembly:
     """Return the compiled lead graph together with its assembly descriptor.
@@ -1025,11 +1026,15 @@ def assemble_lead_agent(
     storage for skill discovery, activation, skill reads and the lead-owned
     sandbox projection. Use the configured sandbox skills mount as the storage's
     container root. The sandbox provider must support thread skill projections.
+
+    A supplied AppConfig owns manifest authorization by default. The Gateway
+    opts into the live process policy by setting `use_live_batch_sandbox_policy`.
     """
     runtime_config = _get_runtime_config(config)
     runtime_app_config = app_config or runtime_config.get("app_config")
     if not isinstance(runtime_app_config, AppConfig):
         runtime_app_config = get_app_config()
+        use_live_batch_sandbox_policy = True
     # Mode selection precedence, pinned by test_checkpoint_mode.py:
     # - First freeze: the app config owns the process mode; a client-supplied
     #   configurable key is ignored so a direct LangGraph request cannot
@@ -1052,9 +1057,13 @@ def assemble_lead_agent(
     # configurable key must not recompile the channel table either).
     freeze_checkpoint_snapshot_frequency(runtime_app_config.database.checkpoint_delta.snapshot_frequency)
     inject_checkpoint_mode(config, mode)
-    if prerequisite_tool is not None:
-        return _assemble_lead_agent(config, app_config=runtime_app_config, skill_storage=skill_storage, prerequisite_tool=prerequisite_tool)
-    return _assemble_lead_agent(config, app_config=runtime_app_config, skill_storage=skill_storage)
+    return _assemble_lead_agent(
+        config,
+        app_config=runtime_app_config,
+        skill_storage=skill_storage,
+        use_live_batch_sandbox_policy=use_live_batch_sandbox_policy,
+        **({"prerequisite_tool": prerequisite_tool} if prerequisite_tool is not None else {}),
+    )
 
 
 def _make_lead_agent(config: RunnableConfig, *, app_config: AppConfig):
@@ -1204,6 +1213,7 @@ def _assemble_lead_agent(
     *,
     app_config: AppConfig,
     skill_storage: SkillStorage | None = None,
+    use_live_batch_sandbox_policy: bool = False,
     prerequisite_tool: BaseTool | None = None,
 ) -> LeadAgentAssembly:
     # Lazy import to avoid circular dependency
@@ -1214,7 +1224,7 @@ def _assemble_lead_agent(
     from deerflow.runtime.run_origin import origin_kind_of
     from deerflow.tools import get_available_tools
     from deerflow.tools.builtins import setup_agent, update_agent
-    from deerflow.tools.builtins.batch_task_tool import restrict_batch_continuation
+    from deerflow.tools.builtins.batch_task_tool import batch_manifest_advertised, restrict_batch_continuation
     from deerflow.tools.builtins.list_tool_artifacts_tool import make_list_tool_artifacts_tool
     from deerflow.tools.builtins.tool_search import assemble_deferred_tools, build_mcp_routing_middleware, get_mcp_routing_hints_prompt_section
     from deerflow.tools.conversation import CONVERSATION_READER_CONTEXT_KEY
@@ -1464,7 +1474,15 @@ def _assemble_lead_agent(
             skill_authorization=skill_authorization,
         )
         chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, app_config=resolved_app_config, attach_tracing=False)
-        raw_tools = get_available_tools(model_name=model_name, subagent_enabled=subagent_enabled, app_config=resolved_app_config, chat_model=chat_model, mcp_user_id=owner, **batch_options) + [setup_agent]
+        raw_tools = get_available_tools(
+            model_name=model_name,
+            subagent_enabled=subagent_enabled,
+            app_config=resolved_app_config,
+            use_live_batch_sandbox_policy=use_live_batch_sandbox_policy,
+            chat_model=chat_model,
+            mcp_user_id=owner,
+            **batch_options,
+        ) + [setup_agent]
         configured_tools = restrict_batch_continuation(raw_tools, available=batch_continuation_available)
         configured_tools = [tool for tool in configured_tools if tool.name not in interaction_policy.disabled_tool_names]
         authorization_candidates = [*configured_tools]
@@ -1551,6 +1569,7 @@ def _assemble_lead_agent(
             interaction_policy=interaction_policy,
             memory_enabled=memory_enabled,
             bash_available=has_bash_tool(authorized_tools),
+            batch_manifest_enabled=batch_manifest_advertised(authorized_tools),
             **batch_options,
         )
         bound_middlewares = normalize_middleware_state_schemas(middlewares, mode)
@@ -1639,6 +1658,7 @@ def _assemble_lead_agent(
         **({"mcp_browser_user": runtime_context[MCP_BROWSER_USER_CONTEXT_KEY]} if isinstance(runtime_context, Mapping) and runtime_context.get(MCP_BROWSER_USER_CONTEXT_KEY) and not cfg.get("is_subagent") else {}),
         **({"scheduler_capability": scheduler_capability} if scheduler_capability is not None else {}),
         app_config=resolved_app_config,
+        use_live_batch_sandbox_policy=use_live_batch_sandbox_policy,
         chat_model=chat_model,
         include_computer_tools=(not bool(cfg.get("is_subagent")) and not is_bootstrap and interaction_policy.allows_clarification and not (config.get("context") or {}).get("_hitl_disabled_resume_escape", False)),
         **batch_options,
@@ -1750,6 +1770,7 @@ def _assemble_lead_agent(
         memory_enabled=memory_enabled,
         bash_available=has_bash_tool(authorized_tools),
         background_task_available=any(tool.name == "start_background_task" for tool in authorized_tools),
+        batch_manifest_enabled=batch_manifest_advertised(authorized_tools),
         **batch_options,
     )
     bound_middlewares = normalize_middleware_state_schemas(middlewares, mode)

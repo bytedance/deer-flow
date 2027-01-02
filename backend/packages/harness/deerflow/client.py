@@ -688,6 +688,8 @@ class DeerFlowClient:
         )
         verify_declared_tool_view(bound_middlewares, authorized_names=declared_authorized)
 
+        from deerflow.tools.builtins.batch_task_tool import batch_manifest_advertised
+
         kwargs: dict[str, Any] = {
             "model": chat_model,
             "tools": final_tools,
@@ -707,6 +709,7 @@ class DeerFlowClient:
                 subagent_execution_capacity=subagent_execution_capacity,
                 memory_enabled=memory_enabled,
                 bash_available=has_bash_tool(authorized_tools),
+                batch_manifest_enabled=batch_manifest_advertised(authorized_tools),
             ),
             "state_schema": get_thread_state_schema(self._checkpoint_channel_mode, self._checkpoint_snapshot_frequency),
         }
