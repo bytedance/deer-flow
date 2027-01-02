@@ -35,14 +35,31 @@ async def _seed_ai_messages(store):
         content={"type": "ai", "content": "last"},
         metadata={"caller": "lead_agent"},
     )
+    await store.put(
+        thread_id="t1",
+        run_id="r1",
+        event_type="llm.ai.response",
+        category="message",
+        content={"type": "ai", "content": "internal"},
+        metadata={"caller": "subagent:researcher"},
+    )
     other = await store.put(
         thread_id="t1",
         run_id="r2",
         event_type="llm.ai.response",
         category="message",
-        content={"type": "ai", "content": "other"},
+        content={"type": "ai", "content": "other", "additional_kwargs": {"hide_from_ui": False}},
         metadata={"caller": "lead_agent"},
     )
+    for run_id, hidden in (("r1", {"additional_kwargs": {"hide_from_ui": True}}), ("r2", {"name": "summary"})):
+        await store.put(
+            thread_id="t1",
+            run_id=run_id,
+            event_type="llm.ai.response",
+            category="message",
+            content={"type": "ai", "content": "hidden", **hidden},
+            metadata={"caller": "lead_agent"},
+        )
     await store.put(
         thread_id="t1",
         run_id="r_mw",
