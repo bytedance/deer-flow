@@ -16,7 +16,7 @@ from deerflow.config.paths import Paths
 from deerflow.sandbox.exceptions import RegexSearchTimeoutError
 from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
 from deerflow.sandbox.search import DEFAULT_MAX_FILE_SIZE_BYTES, GrepMatch, find_glob_matches, find_grep_matches
-from deerflow.sandbox.tools import glob_tool, grep_tool, ls_tool
+from deerflow.sandbox.tools import glob_tool, grep_tool, ls_tool, read_file_tool
 
 
 def _make_runtime(tmp_path):
@@ -1991,3 +1991,121 @@ def test_ls_tool_does_not_surface_disabled_custom_skill(tmp_path, monkeypatch) -
 
     assert "secret-custom" not in result
     assert "open-custom" in result
+
+
+@pytest.mark.parametrize("category", ["custom", "legacy"])
+def test_nested_skill_remains_readable_and_searchable_when_unrelated_prefix_skill_is_disabled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    category: str,
+) -> None:
+    """Disabling an unrelated skill named ``team`` must not block a nested package
+    at ``<category>/team/helper/SKILL.md`` whose declared name is ``team-helper``.
+    Disabling ``team-helper`` itself must block reads with its declared name and
+    hide it from searches, without poisoning enabled siblings under ``team/``.
+    """
+    from deerflow.skills.storage import reset_skill_storage
+
+    user_id = "user-nested"
+    base_dir = tmp_path / ".deer-flow"
+    skills_root = tmp_path / "skills"
+    (skills_root / "public" / "team").mkdir(parents=True)
+    (skills_root / "public" / "team" / "SKILL.md").write_text(
+        "---\nname: team\ndescription: Unrelated public skill\n---\n\nPUBLIC_TEAM_BODY\n",
+        encoding="utf-8",
+    )
+
+    if category == "custom":
+        category_dir = base_dir / "users" / user_id / "skills" / "custom"
+    else:
+        category_dir = skills_root / "custom"
+    (category_dir / "team" / "helper").mkdir(parents=True)
+    (category_dir / "team" / "helper" / "SKILL.md").write_text(
+        "---\nname: team-helper\ndescription: Nested helper skill\n---\n\nNESTED_HELPER_BODY = ok\n",
+        encoding="utf-8",
+    )
+    (category_dir / "team" / "helper" / "references").mkdir(parents=True)
+    (category_dir / "team" / "helper" / "references" / "guide.md").write_text("GUIDE_MARKER = ready\n", encoding="utf-8")
+    (category_dir / "team" / "blocked").mkdir(parents=True)
+    (category_dir / "team" / "blocked" / "SKILL.md").write_text(
+        "---\nname: team-blocked\ndescription: Disabled sibling nested skill\n---\n\nBLOCKED_SIBLING_BODY = secret\n",
+        encoding="utf-8",
+    )
+
+    ext_file = base_dir / "extensions_config.json"
+    ext_file.parent.mkdir(parents=True, exist_ok=True)
+    ext_file.write_text(
+        json.dumps({"skills": {"team": {"enabled": False}, "team-blocked": {"enabled": False}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(ext_file))
+
+    app_config = SimpleNamespace(
+        skills=SimpleNamespace(
+            get_skills_path=lambda: skills_root,
+            container_path="/mnt/skills",
+            use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage",
+        ),
+        skill_evolution=SimpleNamespace(enabled=False),
+    )
+    sandbox = LocalSandbox(
+        id=f"local:{user_id}:thread-1",
+        path_mappings=[
+            PathMapping(container_path="/mnt/skills/public", local_path=str(skills_root / "public"), read_only=True),
+            PathMapping(container_path=f"/mnt/skills/{category}", local_path=str(category_dir), read_only=True),
+        ],
+    )
+    runtime = _make_runtime(tmp_path)
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda _rt: sandbox)
+    monkeypatch.setattr("deerflow.sandbox.tools.resolve_runtime_user_id", lambda _rt: user_id)
+    reset_skill_storage()
+
+    helper_skill = f"/mnt/skills/{category}/team/helper/SKILL.md"
+    helper_ref = f"/mnt/skills/{category}/team/helper/references/guide.md"
+    blocked_skill = f"/mnt/skills/{category}/team/blocked/SKILL.md"
+    namespace_dir = f"/mnt/skills/{category}/team"
+
+    try:
+        with patch("deerflow.config.paths.get_paths", return_value=Paths(base_dir=base_dir)):
+            with patch("deerflow.config.paths._paths", None):
+                with patch("deerflow.config.get_app_config", return_value=app_config):
+                    # 1. Nested enabled skill and its support files remain readable.
+                    read_helper = read_file_tool.func(runtime=runtime, path=helper_skill)
+                    assert "NESTED_HELPER_BODY = ok" in read_helper
+                    read_ref = read_file_tool.func(runtime=runtime, path=helper_ref)
+                    assert "GUIDE_MARKER = ready" in read_ref
+
+                    # 2. Disabled nested sibling is blocked and reports its declared name.
+                    read_blocked = read_file_tool.func(runtime=runtime, path=blocked_skill)
+                    assert "Skill 'team-blocked' is disabled" in read_blocked
+                    assert "BLOCKED_SIBLING_BODY" not in read_blocked
+
+                    # 3. grep, glob, and ls from category root and namespace dir find
+                    #    team-helper while filtering out team-blocked.
+                    grep_res = grep_tool.func(runtime=runtime, pattern="BODY", path=f"/mnt/skills/{category}")
+                    assert "NESTED_HELPER_BODY = ok" in grep_res
+                    assert "BLOCKED_SIBLING_BODY" not in grep_res
+
+                    grep_ns = grep_tool.func(runtime=runtime, pattern="BODY", path=namespace_dir)
+                    assert "NESTED_HELPER_BODY = ok" in grep_ns
+                    assert "BLOCKED_SIBLING_BODY" not in grep_ns
+
+                    glob_res = glob_tool.func(runtime=runtime, pattern="**/*.md", path=f"/mnt/skills/{category}")
+                    assert helper_skill in glob_res
+                    assert helper_ref in glob_res
+                    assert blocked_skill not in glob_res
+
+                    glob_ns = glob_tool.func(runtime=runtime, pattern="**/*.md", path=namespace_dir)
+                    assert helper_skill in glob_ns
+                    assert blocked_skill not in glob_ns
+
+                    ls_root = ls_tool.func(runtime=runtime, path=f"/mnt/skills/{category}")
+                    assert f"/mnt/skills/{category}/team/" in ls_root
+                    assert f"/mnt/skills/{category}/team/helper/" in ls_root
+                    assert f"/mnt/skills/{category}/team/blocked/" not in ls_root
+
+                    ls_res = ls_tool.func(runtime=runtime, path=namespace_dir)
+                    assert f"/mnt/skills/{category}/team/helper/" in ls_res
+                    assert f"/mnt/skills/{category}/team/blocked/" not in ls_res
+    finally:
+        reset_skill_storage()
