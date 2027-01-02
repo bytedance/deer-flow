@@ -210,6 +210,9 @@ async def test_stops_when_cursor_does_not_advance_or_page_is_empty(page):
 
     assert client.get.call_count == 1
     assert result["row_count"] == len(page["rows"])
+    # The endpoint said has_more, so unreturned rows remain even though
+    # paging stopped defensively.
+    assert result["truncated"] is True
 
 
 @pytest.mark.anyio
