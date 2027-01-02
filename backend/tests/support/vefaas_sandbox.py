@@ -35,6 +35,7 @@ class FakeAioSandbox:
         self.commands: list[str] = []
         self.uploaded_files: dict[str, bytes] = {}
         self.remote_outputs: dict[str, bytes] = {}
+        self.remote_workspace: dict[str, bytes] = {}
         self.downloads: list[str] = []
         self.closed = False
         self.fail_upload_script = False
@@ -60,7 +61,11 @@ class FakeAioSandbox:
         if "UPLOAD_OK" in command:
             return "" if self.fail_upload_script else "UPLOAD_OK\n"
         if "find /mnt/user-data/outputs" in command:
-            return "\n".join(self.remote_outputs)
+            body = "\n".join(self.remote_outputs)
+            return f"{provider_mod._SYNC_LIST_BEGIN_MARKER}\n{body}\n{provider_mod._SYNC_LIST_OK_MARKER}\n"
+        if "find /mnt/user-data/workspace" in command:
+            body = "\n".join(self.remote_workspace)
+            return f"{provider_mod._SYNC_LIST_BEGIN_MARKER}\n{body}\n{provider_mod._SYNC_LIST_OK_MARKER}\n"
         return ""
 
     def update_file(self, path: str, content: bytes) -> None:
@@ -68,7 +73,7 @@ class FakeAioSandbox:
 
     def download_file(self, path: str, *, max_bytes: int | None = None) -> bytes:
         self.downloads.append(path)
-        data = self.remote_outputs[path]
+        data = self.remote_workspace[path] if path in self.remote_workspace else self.remote_outputs[path]
         if max_bytes is not None and len(data) > max_bytes:
             raise ValueError("download exceeded max_bytes")
         return data

@@ -46,6 +46,7 @@ from deerflow.community.vefaas_sandbox import (
     VeFaaSSandboxRecord,
     VeFaaSSnapshotNotFoundError,
     VeFaaSSnapshotRecord,
+    VeFaaSWriterFencedError,
     sign_v4_headers,
 )
 from deerflow.community.vefaas_sandbox import provider as provider_mod
@@ -4636,3 +4637,1922 @@ def test_vefaas_config_warns_about_nested_unknown_fields_with_or_without_binding
         assert "unknown_nested_field" in caplog.text
     finally:
         reset_sandbox_provider()
+
+
+class _WorkspaceAwareFakeAio(_FakeAioSandbox):
+    """FakeAioSandbox supporting both /mnt/user-data/outputs and /mnt/user-data/workspace."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.remote_workspace: dict[str, bytes] = {}
+
+    def execute_command(self, command: str) -> str:
+        if "find /mnt/user-data/workspace" in command:
+            self.commands.append(command)
+            body = "\n".join(self.remote_workspace)
+            return f"{provider_mod._SYNC_LIST_BEGIN_MARKER}\n{body}\n{provider_mod._SYNC_LIST_OK_MARKER}\n"
+        return super().execute_command(command)
+
+    def download_file(self, path: str, *, max_bytes: int | None = None) -> bytes:
+        if path in self.remote_workspace:
+            self.downloads.append(path)
+            data = self.remote_workspace[path]
+            if max_bytes is not None and len(data) > max_bytes:
+                raise ValueError("download exceeded max_bytes")
+            return data
+        return super().download_file(path, max_bytes=max_bytes)
+
+
+class TestVeFaaSBotsS5Contract:
+    """Offline tests for the DeerFlow Bots S5 veFaaS cloud hosting contract."""
+
+    def test_volcengine_cn_and_byteplus_global_auto_detection(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        for key in (
+            "BYTEPLUS_REGION",
+            "BYTEPLUS_VEFAAS_ENDPOINT",
+            "BYTEPLUS_ACCESS_KEY_ID",
+            "BYTEPLUS_SECRET_ACCESS_KEY",
+            "BYTEPLUS_SESSION_TOKEN",
+            "BYTEPLUS_VEFAAS_SANDBOX_APP_ID",
+            "BYTEPLUS_VEFAAS_SANDBOX_BASE_URL",
+            "BYTEPLUS_VEFAAS_SANDBOX_ACCESS_TOKEN",
+            "VOLC_REGION",
+            "VOLCENGINE_REGION",
+            "VOLC_VEFAAS_ENDPOINT",
+            "VOLCENGINE_VEFAAS_ENDPOINT",
+            "VOLC_ACCESSKEY",
+            "VOLC_SECRETKEY",
+            "VOLC_SESSION_TOKEN",
+            "VOLCENGINE_ACCESS_KEY",
+            "VOLCENGINE_SECRET_KEY",
+            "VOLCENGINE_SESSION_TOKEN",
+            "VOLC_VEFAAS_SANDBOX_APP_ID",
+            "VOLC_VEFAAS_SANDBOX_BASE_URL",
+            "VOLC_VEFAAS_SANDBOX_ACCESS_TOKEN",
+            "VEFAAS_FUNCTION_ID",
+            "VEFAAS_SANDBOX_BASE_URL",
+            "VEFAAS_SANDBOX_ACCESS_TOKEN",
+        ):
+            monkeypatch.delenv(key, raising=False)
+
+        monkeypatch.setenv("VOLC_REGION", "cn-beijing")
+        monkeypatch.setenv("VOLC_ACCESSKEY", "volc-ak")
+        monkeypatch.setenv("VOLC_SECRETKEY", "volc-sk")
+        monkeypatch.setenv("VOLC_VEFAAS_SANDBOX_APP_ID", "fn-cn")
+        monkeypatch.setenv("VOLC_VEFAAS_SANDBOX_BASE_URL", "https://sandbox.cn-beijing.volces.example")
+        monkeypatch.setenv("VOLC_VEFAAS_SANDBOX_ACCESS_TOKEN", "volc-tok")
+
+        from deerflow.config.sandbox_config import SandboxConfig
+
+        volc_cfg = SimpleNamespace(
+            sandbox=SandboxConfig(use="deerflow.community.vefaas_sandbox:VeFaaSSandboxProvider", idle_timeout=0),
+            skills=SimpleNamespace(container_path="/mnt/skills", path=str(tmp_path), get_skills_path=lambda: tmp_path),
+            stream_bridge=None,
+        )
+        monkeypatch.setattr(provider_mod, "get_app_config", lambda: volc_cfg)
+        provider = VeFaaSSandboxProvider()
+        try:
+            assert provider._config["region"] == "cn-beijing"
+            assert provider._config["endpoint"] == "https://open.volcengineapi.com"
+            assert provider._config["access_key"] == "volc-ak"
+            assert provider._config["secret_key"] == "volc-sk"
+            assert provider._config["function_id"] == "fn-cn"
+            assert provider._config["sandbox_base_url"] == "https://sandbox.cn-beijing.volces.example"
+            assert provider._config["sandbox_access_token"] == "volc-tok"
+        finally:
+            provider.shutdown()
+
+        # BytePlus credentials take precedence and select the regional BytePlus endpoint.
+        monkeypatch.setenv("BYTEPLUS_REGION", "ap-southeast-1")
+        monkeypatch.setenv("BYTEPLUS_ACCESS_KEY_ID", "bp-ak")
+        monkeypatch.setenv("BYTEPLUS_SECRET_ACCESS_KEY", "bp-sk")
+        bp_provider = VeFaaSSandboxProvider()
+        try:
+            assert bp_provider._config["region"] == "ap-southeast-1"
+            assert bp_provider._config["endpoint"] == "https://vefaas.ap-southeast-1.byteplusapi.com"
+            assert bp_provider._config["access_key"] == "bp-ak"
+            assert bp_provider._config["secret_key"] == "bp-sk"
+        finally:
+            bp_provider.shutdown()
+
+        # Explicit endpoint overrides auto-detection.
+        explicit_cfg = _make_app_config(tmp_path, sandbox_overrides={"vefaas": {"region": "cn-beijing", "endpoint": "https://vefaas.cn-beijing.volcengineapi.com"}})
+        monkeypatch.setattr(provider_mod, "get_app_config", lambda: explicit_cfg)
+        explicit_provider = VeFaaSSandboxProvider()
+        try:
+            assert explicit_provider._config["endpoint"] == "https://vefaas.cn-beijing.volcengineapi.com"
+        finally:
+            explicit_provider.shutdown()
+
+        # Invalid lifecycle and empty quarantine_state_path fail fast.
+        bad_lifecycle = _make_app_config(tmp_path, sandbox_overrides={"vefaas": {"lifecycle": "invalid"}})
+        monkeypatch.setattr(provider_mod, "get_app_config", lambda: bad_lifecycle)
+        with pytest.raises(ValueError, match="sandbox.lifecycle"):
+            VeFaaSSandboxProvider()
+
+        bad_qpath = _make_app_config(tmp_path, sandbox_overrides={"vefaas": {"quarantine_state_path": "  "}})
+        monkeypatch.setattr(provider_mod, "get_app_config", lambda: bad_qpath)
+        with pytest.raises(ValueError, match="sandbox.quarantine_state_path"):
+            VeFaaSSandboxProvider()
+
+    def test_poll_sandbox_ready_backoff_schedule(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        sleeps: list[float] = []
+        outcomes: list[int | Exception] = [provider_mod.requests.exceptions.ConnectionError("booting"), 503, 503, 200]
+
+        class _FakeSession:
+            def __init__(self) -> None:
+                self.trust_env = True
+                self.headers: dict[str, str] = {}
+
+            def __enter__(self) -> _FakeSession:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                pass
+
+            def get(self, url: str, timeout: float = 5.0) -> SimpleNamespace:
+                assert url == "https://sb.example/v1/sandbox"
+                assert timeout > 0
+                nxt = outcomes.pop(0)
+                if isinstance(nxt, Exception):
+                    raise nxt
+                return SimpleNamespace(status_code=nxt)
+
+        monkeypatch.setattr(provider_mod.requests, "Session", _FakeSession)
+        monkeypatch.setattr(provider_mod.time, "sleep", lambda s: sleeps.append(s))
+
+        assert provider_mod._poll_sandbox_ready_backoff(
+            "https://sb.example",
+            timeout=5.0,
+            headers={"X-Faas-Instance-Name": "sb-1"},
+        )
+        assert sleeps == [0.08, 0.15, 0.3]
+
+    def test_request_lifecycle_bypasses_warm_pool_discovery_and_replica_cap(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        server = _FakeVeFaaSServer()
+        server.create_status_sequence = ["Pending", "Pending", "Running"]
+        provider, _, _ = _install_provider(
+            monkeypatch,
+            tmp_path,
+            server=server,
+            sandbox_overrides={"replicas": 1, "idle_timeout": 600, "vefaas": {"lifecycle": "request"}},
+        )
+        sleeps: list[float] = []
+        fast_ready_calls: list[str] = []
+        monkeypatch.setattr(provider_mod.time, "sleep", lambda s: sleeps.append(s))
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: fast_ready_calls.append(url) or True)
+        try:
+            assert provider._idle_checker_thread is None
+            assert provider._config["sync_workspace_on_release"] is True
+
+            # Acquire two concurrent scopes despite replicas=1: no eviction, no ListSandboxes.
+            sid_1 = provider.acquire("t-req-1", user_id="u1")
+            sid_2 = provider.acquire("t-req-2", user_id="u1")
+            assert len(server.sandboxes) == 2
+            assert not any(action == "ListSandboxes" for action, _, _ in server.requests)
+            assert len(fast_ready_calls) == 2
+            assert sleeps[:2] == [0.08, 0.15]
+
+            # Release destroys immediately (0 idle cost, warm pool remains empty).
+            provider.release(sid_1)
+            assert sid_1 not in provider._warm_pool
+            assert len(server.sandboxes) == 1
+            provider.release(sid_2)
+            assert provider._warm_pool == {}
+            assert server.sandboxes == {}
+        finally:
+            provider.shutdown()
+
+    def test_workspace_and_outputs_round_trip_sync_and_alias_rejection(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        from deerflow.config.paths import get_paths
+
+        server = _FakeVeFaaSServer()
+        provider, _, _ = _install_provider(
+            monkeypatch,
+            tmp_path,
+            server=server,
+            sandbox_overrides={"vefaas": {"lifecycle": "request"}},
+        )
+        aio_instances: list[_WorkspaceAwareFakeAio] = []
+
+        def fake_ctor(**kwargs: Any) -> _WorkspaceAwareFakeAio:
+            inst = _WorkspaceAwareFakeAio(**kwargs)
+            aio_instances.append(inst)
+            return inst
+
+        monkeypatch.setattr(provider_mod, "AioSandbox", fake_ctor)
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+        try:
+            # Turn 1: agent creates workspace + outputs files (including a case-collision pair in workspace).
+            sid_1 = provider.acquire("t-ws", user_id="u-ws")
+            aio_1 = aio_instances[0]
+            aio_1.remote_workspace["/mnt/user-data/workspace/app/main.py"] = b"print('v1')\n"
+            aio_1.remote_workspace["/mnt/user-data/workspace/Dup/a.txt"] = b"upper"
+            aio_1.remote_workspace["/mnt/user-data/workspace/dup/a.txt"] = b"lower"
+            aio_1.remote_outputs["/mnt/user-data/outputs/summary.md"] = b"# Summary\n"
+
+            provider.release(sid_1)
+            assert server.sandboxes == {}
+
+            ws_dir = get_paths().sandbox_work_dir("t-ws", user_id="u-ws")
+            out_dir = get_paths().sandbox_outputs_dir("t-ws", user_id="u-ws")
+            assert (ws_dir / "app" / "main.py").read_bytes() == b"print('v1')\n"
+            assert not (ws_dir / "Dup").exists()
+            assert not (ws_dir / "dup").exists()
+            assert (out_dir / "summary.md").read_bytes() == b"# Summary\n"
+
+            # Turn 2: fresh sandbox receives both mirrored workspace/ and outputs/ in upload tar.
+            sid_2 = provider.acquire("t-ws", user_id="u-ws")
+            aio_2 = aio_instances[1]
+            assert sid_2 == sid_1
+            tar_bytes = next(content for path, content in aio_2.uploaded_files.items() if path.endswith(".tar.gz"))
+            with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as archive:
+                names = set(archive.getnames())
+            assert "workspace/app/main.py" in names
+            assert "outputs/summary.md" in names
+            provider.release(sid_2)
+        finally:
+            provider.shutdown()
+
+    def test_tos_mount_skips_both_workspace_and_outputs_mirroring(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        server = _FakeVeFaaSServer()
+        provider, _, _ = _install_provider(
+            monkeypatch,
+            tmp_path,
+            server=server,
+            sandbox_overrides={
+                "vefaas": {
+                    "lifecycle": "request",
+                    "tos_mount": {"enabled": True, "bucket": "my-bucket", "prefix": "bots"},
+                }
+            },
+        )
+        aio_instances: list[_WorkspaceAwareFakeAio] = []
+        monkeypatch.setattr(provider_mod, "AioSandbox", lambda **kw: aio_instances.append(_WorkspaceAwareFakeAio(**kw)) or aio_instances[-1])
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+        try:
+            sid = provider.acquire("t-tos-ws", user_id="u1")
+            aio_instances[0].remote_workspace["/mnt/user-data/workspace/f.txt"] = b"x"
+            aio_instances[0].remote_outputs["/mnt/user-data/outputs/o.txt"] = b"y"
+            provider.release(sid)
+            assert not any("find /mnt/user-data/workspace" in c for c in aio_instances[0].commands)
+            assert not any("find /mnt/user-data/outputs" in c for c in aio_instances[0].commands)
+        finally:
+            provider.shutdown()
+
+    def test_shutdown_retryable_while_workspace_mirror_in_progress(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        from deerflow.config.paths import get_paths
+
+        server = _FakeVeFaaSServer()
+        provider, _, _ = _install_provider(
+            monkeypatch,
+            tmp_path,
+            server=server,
+            sandbox_overrides={"vefaas": {"lifecycle": "request"}},
+        )
+        aio_instances: list[_WorkspaceAwareFakeAio] = []
+        monkeypatch.setattr(provider_mod, "AioSandbox", lambda **kw: aio_instances.append(_WorkspaceAwareFakeAio(**kw)) or aio_instances[-1])
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+
+        sid = provider.acquire("t-ws-drain", user_id="u1")
+        remote = aio_instances[0]
+        remote.remote_workspace["/mnt/user-data/workspace/state.txt"] = b"persisted"
+        orig_download = remote.download_file
+        started = threading.Event()
+        proceed = threading.Event()
+
+        def paused_download(path: str, *, max_bytes: int | None = None) -> bytes:
+            started.set()
+            assert proceed.wait(timeout=5)
+            return orig_download(path, max_bytes=max_bytes)
+
+        monkeypatch.setattr(remote, "download_file", paused_download)
+        try:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                rel = executor.submit(provider.release, sid)
+                try:
+                    assert started.wait(timeout=5)
+                    with pytest.raises(provider_mod._VeFaaSShutdownIncompleteError, match="output mirror"):
+                        provider.shutdown()
+                    assert not remote.closed
+                    assert len(server.sandboxes) == 1
+                finally:
+                    proceed.set()
+                rel.result(timeout=5)
+
+            assert (get_paths().sandbox_work_dir("t-ws-drain", user_id="u1") / "state.txt").read_bytes() == b"persisted"
+            provider.shutdown()
+            assert provider._shutdown_complete is True
+            assert server.sandboxes == {}
+        finally:
+            provider.shutdown()
+
+    def test_create_sandbox_timeout_persists_quarantine_and_fences_across_restart(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        qpath = tmp_path / "state" / "vefaas-quarantine.json"
+        server = _FakeVeFaaSServer()
+        orig_handler = server.handler
+        fail_create_timeout = True
+
+        def flaky_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.params.get("Action") == "CreateSandbox" and fail_create_timeout:
+                raise httpx.ReadTimeout("create timed out", request=request)
+            return orig_handler(request)
+
+        server.handler = flaky_handler  # type: ignore[method-assign]
+        overrides = {"vefaas": {"lifecycle": "request", "quarantine_state_path": str(qpath)}}
+        provider_1, _, _ = _install_provider(monkeypatch, tmp_path, server=server, sandbox_overrides=overrides)
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+        expected_sid = derive_sandbox_scope_token(user_id="u1", thread_id="t-create-to")
+        try:
+            with pytest.raises(VeFaaSApiError, match="timed out"):
+                provider_1.acquire("t-create-to", user_id="u1")
+            assert qpath.exists()
+            assert (qpath.stat().st_mode & 0o777) == 0o600
+            persisted = json.loads(qpath.read_text(encoding="utf-8"))
+            assert persisted["scopes"] == [expected_sid]
+        finally:
+            provider_1.shutdown()
+
+        # Restart with a fresh provider loading the persisted quarantine file.
+        fail_create_timeout = False
+        server.requests.clear()
+        provider_2, _, _ = _install_provider(monkeypatch, tmp_path, server=server, sandbox_overrides=overrides)
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+        try:
+            # Empty ListSandboxes cannot prove an unknown-outcome CreateSandbox never materialized.
+            with pytest.raises(VeFaaSWriterFencedError, match="writer-fenced"):
+                provider_2.acquire("t-create-to", user_id="u1")
+            with pytest.raises(VeFaaSWriterFencedError, match="writer-fenced"):
+                provider_2.delete_scoped_unit(expected_sid)
+            assert not any(a == "CreateSandbox" for a, _, _ in server.requests)
+
+            # Orphan materializes and stays Running after KillSandbox -> stays fenced.
+            server.sandboxes["vefaas-orphan"] = {
+                "Id": "vefaas-orphan",
+                "FunctionId": "fn-demo-app",
+                "Status": "Running",
+                "Pending": False,
+                "Metadata": {
+                    provider_mod.META_KEY_PROVIDER: provider_mod.META_VAL_PROVIDER,
+                    provider_mod.META_KEY_SANDBOX_ID: expected_sid,
+                },
+            }
+            server.describe_after_kill_keeps_running = True
+            with pytest.raises(VeFaaSWriterFencedError, match="vefaas-orphan"):
+                provider_2.acquire("t-create-to", user_id="u1")
+            assert not any(a == "CreateSandbox" for a, _, _ in server.requests)
+            persisted = json.loads(qpath.read_text(encoding="utf-8"))
+            assert persisted["remote_ids"] == {expected_sid: ["vefaas-orphan"]}
+
+            # Once DescribeSandbox confirms absent, quarantine clears and acquire creates a new sandbox.
+            server.describe_after_kill_keeps_running = False
+            sid = provider_2.acquire("t-create-to", user_id="u1")
+            assert sid == expected_sid
+            assert sum(1 for a, _, _ in server.requests if a == "CreateSandbox") == 1
+            persisted = json.loads(qpath.read_text(encoding="utf-8"))
+            assert persisted["scopes"] == []
+            assert persisted["remote_ids"] == {}
+            provider_2.release(sid)
+        finally:
+            provider_2.shutdown()
+
+    def test_create_sandbox_authoritative_400_does_not_fence_scope(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        qpath = tmp_path / "state" / "vefaas-q400.json"
+        server = _FakeVeFaaSServer()
+        orig_handler = server.handler
+
+        def refuse_once(request: httpx.Request) -> httpx.Response:
+            if request.url.params.get("Action") == "CreateSandbox":
+                return httpx.Response(
+                    400,
+                    json={"ResponseMetadata": {"RequestId": "req-400", "Error": {"Code": "QuotaExceeded", "Message": "quota"}}},
+                )
+            return orig_handler(request)
+
+        server.handler = refuse_once  # type: ignore[method-assign]
+        provider, _, _ = _install_provider(
+            monkeypatch,
+            tmp_path,
+            server=server,
+            sandbox_overrides={"vefaas": {"lifecycle": "request", "quarantine_state_path": str(qpath)}},
+        )
+        try:
+            with pytest.raises(VeFaaSApiError, match="QuotaExceeded"):
+                provider.acquire("t-400", user_id="u1")
+            assert provider._quarantined_scopes == set()
+        finally:
+            provider.shutdown()
+
+    def test_kill_sandbox_timeout_quarantine_and_release_quarantine_guard(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        qpath = tmp_path / "state" / "vefaas-qkill.json"
+        server = _FakeVeFaaSServer()
+        provider, _, _ = _install_provider(
+            monkeypatch,
+            tmp_path,
+            server=server,
+            sandbox_overrides={"vefaas": {"lifecycle": "request", "quarantine_state_path": str(qpath)}},
+        )
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+        try:
+            sid = provider.acquire("t-kill-to", user_id="u1")
+            server.kill_error = (504, "GatewayTimeout", "kill timed out")
+            provider.release(sid)
+
+            # Fence persisted and blocks both re-acquire and shutdown.
+            assert json.loads(qpath.read_text(encoding="utf-8"))["remote_ids"] == {sid: ["vefaas-sb-1"]}
+            with pytest.raises(VeFaaSWriterFencedError):
+                provider.acquire("t-kill-to", user_id="u1")
+            with pytest.raises(ValueError, match="confirm_absent=True"):
+                provider.release_quarantine(sid)
+            with pytest.raises(VeFaaSWriterFencedError, match="still active"):
+                provider.release_quarantine(sid, confirm_absent=True)
+            with pytest.raises(provider_mod._VeFaaSShutdownIncompleteError):
+                provider.shutdown()
+
+            # Once remote confirms Terminated, quarantine clears cleanly.
+            server.kill_error = None
+            server.sandboxes["vefaas-sb-1"]["Status"] = "Terminated"
+            server.sandboxes["vefaas-sb-1"]["_status_queue"] = ["Terminated"]
+            provider.release_quarantine(sid, confirm_absent=True)
+            assert json.loads(qpath.read_text(encoding="utf-8"))["remote_ids"] == {}
+            provider.shutdown()
+            assert provider._shutdown_complete is True
+        finally:
+            server.kill_error = None
+            server.sandboxes.clear()
+            provider.shutdown()
+
+    def test_corrupt_quarantine_state_fails_closed_on_startup(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        qpath = tmp_path / "corrupt-q.json"
+        qpath.write_text("{not-json", encoding="utf-8")
+        app_cfg = _make_app_config(tmp_path, sandbox_overrides={"vefaas": {"quarantine_state_path": str(qpath)}})
+        monkeypatch.setattr(provider_mod, "get_app_config", lambda: app_cfg)
+        with pytest.raises(RuntimeError, match="Failed to load veFaaS quarantine state"):
+            VeFaaSSandboxProvider()
+
+    def test_delete_scoped_unit_strict_order_and_partial_failure_retry(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        server = _FakeVeFaaSServer()
+        provider, _, _ = _install_provider(
+            monkeypatch,
+            tmp_path,
+            server=server,
+            sandbox_overrides={
+                "vefaas": {
+                    "lifecycle": "request",
+                    "tos_mount": {"enabled": True, "bucket": "bot-bucket", "prefix": "units"},
+                }
+            },
+        )
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+        try:
+            sid = provider.acquire("t-del", user_id="u-del")
+            other_sid = derive_sandbox_scope_token(user_id="u-other", thread_id="t-other")
+            server.snapshots["snap-target-1"] = {
+                "SnapshotId": "snap-target-1",
+                "SandboxId": "vefaas-sb-1",
+                "FunctionId": "fn-demo-app",
+                "Status": "Ready",
+                "CreatedAt": "2026-12-01T00:00:00Z",
+                "Metadata": {
+                    provider_mod.META_KEY_PROVIDER: provider_mod.META_VAL_PROVIDER,
+                    provider_mod.META_KEY_SANDBOX_ID: sid,
+                },
+            }
+            server.snapshots["snap-target-2"] = {
+                "SnapshotId": "snap-target-2",
+                "SandboxId": "vefaas-sb-1",
+                "FunctionId": "fn-demo-app",
+                "Status": "Ready",
+                "CreatedAt": "2026-12-01T01:00:00Z",
+                "Metadata": {
+                    provider_mod.META_KEY_PROVIDER: provider_mod.META_VAL_PROVIDER,
+                    provider_mod.META_KEY_SANDBOX_ID: sid,
+                },
+            }
+            server.snapshots["snap-other"] = {
+                "SnapshotId": "snap-other",
+                "SandboxId": "vefaas-other",
+                "FunctionId": "fn-demo-app",
+                "Status": "Ready",
+                "CreatedAt": "2026-12-01T02:00:00Z",
+                "Metadata": {
+                    provider_mod.META_KEY_PROVIDER: provider_mod.META_VAL_PROVIDER,
+                    provider_mod.META_KEY_SANDBOX_ID: other_sid,
+                },
+            }
+
+            events: list[str] = []
+
+            # Partial failure 1: sandbox not confirmed absent -> no snapshot/storage deletion.
+            server.describe_after_kill_keeps_running = True
+            with pytest.raises(VeFaaSWriterFencedError, match="still active"):
+                provider.delete_scoped_unit(
+                    sid,
+                    revoke_key=lambda: events.append("revoke"),
+                    purge_storage=lambda prefix: events.append(f"purge:{prefix}"),
+                )
+            assert events == ["revoke"]
+            assert "snap-target-1" in server.snapshots
+            assert "snap-target-2" in server.snapshots
+
+            # Partial failure 2: sandbox confirmed absent, but second snapshot delete fails -> no storage purge.
+            server.describe_after_kill_keeps_running = False
+            orig_handler = server.handler
+            fail_snap_2 = True
+
+            def flaky_snap_handler(request: httpx.Request) -> httpx.Response:
+                if request.url.params.get("Action") == "DeleteSandboxSnapshot" and fail_snap_2:
+                    body = json.loads(request.content.decode("utf-8"))
+                    if body.get("SnapshotId") == "snap-target-2":
+                        return httpx.Response(500, json={"ResponseMetadata": {"Error": {"Code": "InternalError", "Message": "boom"}}})
+                return orig_handler(request)
+
+            provider._get_client()._client = httpx.Client(transport=httpx.MockTransport(flaky_snap_handler))
+            with pytest.raises(RuntimeError, match="snap-target-2"):
+                provider.delete_scoped_unit(
+                    sid,
+                    revoke_key=lambda: events.append("revoke-2"),
+                    purge_storage=lambda prefix: events.append(f"purge:{prefix}"),
+                )
+            assert "snap-target-1" not in server.snapshots
+            assert "snap-target-2" in server.snapshots
+            assert "snap-other" in server.snapshots
+            assert not any(e.startswith("purge:") for e in events)
+
+            # Retry succeeds: deletes remaining snapshot, purges scoped prefix, leaves foreign snapshot intact.
+            fail_snap_2 = False
+            receipt = provider.delete_scoped_unit(
+                sid,
+                revoke_key=lambda: events.append("revoke-3"),
+                purge_storage=lambda prefix: events.append(f"purge:{prefix}"),
+            )
+            assert receipt["sandbox_id"] == sid
+            assert receipt["deleted_snapshot_ids"] == ["snap-target-2"]
+            assert receipt["storage_prefix"] == f"s3://bot-bucket/units/{sid}/"
+            assert receipt["storage_purged"] is True
+            assert events[-1] == f"purge:s3://bot-bucket/units/{sid}/"
+            assert "snap-target-2" not in server.snapshots
+            assert "snap-other" in server.snapshots
+
+            # delete_thread_storage delegates cleanly and is idempotent on empty scope.
+            provider.delete_thread_storage("t-del", user_id="u-del")
+        finally:
+            provider.shutdown()
+
+    def test_request_lifecycle_two_workers_claim_scope_before_create_and_unwind_on_failure(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        server = _FakeVeFaaSServer()
+        orig_handler = server.handler
+        fail_create_400 = True
+
+        def gated_handler(req: httpx.Request) -> httpx.Response:
+            if req.url.params.get("Action") == "CreateSandbox" and fail_create_400:
+                return httpx.Response(
+                    400,
+                    json={"ResponseMetadata": {"RequestId": "req-400", "Error": {"Code": "QuotaExceeded", "Message": "quota"}}},
+                )
+            return orig_handler(req)
+
+        server.handler = gated_handler  # type: ignore[method-assign]
+        overrides = {
+            "vefaas": {
+                "lifecycle": "request",
+                "tos_mount": {"enabled": True, "bucket": "bot-bucket", "prefix": "units"},
+            }
+        }
+        worker_a, _, _ = _install_provider(monkeypatch, tmp_path / "w-a", server=server, sandbox_overrides=overrides)
+        worker_b, _, _ = _install_provider(monkeypatch, tmp_path / "w-b", server=server, sandbox_overrides=overrides)
+        store_a = MemoryOwnershipStore(owner_id="worker-req-a", ttl_seconds=60.0)
+        store_b = MemoryOwnershipStore(owner_id="worker-req-b", ttl_seconds=60.0)
+        store_b._leases = store_a._leases
+        store_b._lock = store_a._lock
+        monkeypatch.setattr(store_a, "close", lambda: None)
+        monkeypatch.setattr(store_b, "close", lambda: None)
+        worker_a._ownership = store_a
+        worker_b._ownership = store_b
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+
+        expected_sid = derive_sandbox_scope_token(user_id="u-shared", thread_id="t-shared")
+        try:
+            # 1. Pre-CreateSandbox failure unwinds the exclusive scope claim cleanly.
+            with pytest.raises(VeFaaSApiError, match="QuotaExceeded"):
+                worker_a.acquire("t-shared", user_id="u-shared")
+            assert store_a.owner(expected_sid) is None
+
+            # 2. Post-CreateSandbox readiness failure rolls back the remote and unwinds the claim.
+            fail_create_400 = False
+            monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: False)
+            with pytest.raises(TimeoutError):
+                worker_a.acquire("t-shared", user_id="u-shared")
+            assert server.sandboxes == {}
+            assert store_a.owner(expected_sid) is None
+
+            # 3. Worker A acquires live request-scoped sandbox; Worker B is blocked before CreateSandbox.
+            monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+            server.requests.clear()
+            sid_a = worker_a.acquire("t-shared", user_id="u-shared")
+            assert sid_a == expected_sid
+            assert store_a.owner(expected_sid) == "worker-req-a"
+            assert sum(1 for action, _, _ in server.requests if action == "CreateSandbox") == 1
+
+            with pytest.raises(VeFaaSWriterFencedError, match="owned by a live peer"):
+                worker_b.acquire("t-shared", user_id="u-shared")
+            assert sum(1 for action, _, _ in server.requests if action == "CreateSandbox") == 1
+            assert len(server.sandboxes) == 1
+            assert store_a.owner(expected_sid) == "worker-req-a"
+
+            # Releasing both workers leaves zero leaked remote sandboxes.
+            worker_b.release(sid_a)
+            assert len(server.sandboxes) == 1
+            worker_a.release(sid_a)
+            assert server.sandboxes == {}
+            assert store_a.owner(expected_sid) is None
+
+            # Once Worker A releases, Worker B can claim and run the next request cleanly.
+            sid_b = worker_b.acquire("t-shared", user_id="u-shared")
+            assert sid_b == expected_sid
+            assert store_b.owner(expected_sid) == "worker-req-b"
+            assert sum(1 for action, _, _ in server.requests if action == "CreateSandbox") == 2
+            worker_b.release(sid_b)
+            assert server.sandboxes == {}
+            assert store_b.owner(expected_sid) is None
+        finally:
+            worker_a.shutdown()
+            worker_b.shutdown()
+
+    def test_create_sandbox_truncated_200_response_quarantines_until_reconciled(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        qpath = tmp_path / "state" / "vefaas-trunc-200.json"
+        server = _FakeVeFaaSServer()
+        orig_handler = server.handler
+        truncate_create = True
+
+        def truncated_200_handler(req: httpx.Request) -> httpx.Response:
+            if req.url.params.get("Action") == "CreateSandbox" and truncate_create:
+                # Server accepts CreateSandbox and provisions vefaas-sb-1, then truncates HTTP 200 JSON.
+                orig_handler(req)
+                return httpx.Response(
+                    200,
+                    content=b'{"ResponseMetadata":{"RequestId":"req-trunc"},"Result":{"SandboxId":"vefaas-',
+                    headers={"Content-Type": "application/json"},
+                )
+            return orig_handler(req)
+
+        server.handler = truncated_200_handler  # type: ignore[method-assign]
+        provider, _, _ = _install_provider(
+            monkeypatch,
+            tmp_path,
+            server=server,
+            sandbox_overrides={"vefaas": {"lifecycle": "request", "quarantine_state_path": str(qpath)}},
+        )
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+        expected_sid = derive_sandbox_scope_token(user_id="u1", thread_id="t-trunc-200")
+        try:
+            with pytest.raises(VeFaaSApiError) as exc_info:
+                provider.acquire("t-trunc-200", user_id="u1")
+            assert exc_info.value.status_code == 200
+            assert len(server.sandboxes) == 1
+            assert expected_sid in provider._quarantined_scopes
+            assert json.loads(qpath.read_text(encoding="utf-8"))["scopes"] == [expected_sid]
+            assert provider._ownership.owner(expected_sid) == provider._ownership.owner_id
+
+            # While the orphaned remote cannot be confirmed absent, retry blocks a second CreateSandbox.
+            truncate_create = False
+            server.describe_after_kill_keeps_running = True
+            with pytest.raises(VeFaaSWriterFencedError, match="vefaas-sb-1"):
+                provider.acquire("t-trunc-200", user_id="u1")
+            assert sum(1 for action, _, _ in server.requests if action == "CreateSandbox") == 1
+            assert len(server.sandboxes) == 1
+
+            # Once discovery + KillSandbox + DescribeSandbox confirm absence, replacement proceeds.
+            server.describe_after_kill_keeps_running = False
+            sid = provider.acquire("t-trunc-200", user_id="u1")
+            assert sid == expected_sid
+            assert sum(1 for action, _, _ in server.requests if action == "CreateSandbox") == 2
+            assert list(server.sandboxes) == ["vefaas-sb-2"]
+            assert provider._quarantined_scopes == set()
+            assert provider._quarantined_remote_ids == {}
+            provider.release(sid)
+            assert server.sandboxes == {}
+        finally:
+            server.describe_after_kill_keeps_running = False
+            provider.shutdown()
+
+    def test_request_lifecycle_snapshot_creating_fences_deferred_teardown_until_absent(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        from deerflow.config.paths import get_paths
+
+        server = _FakeVeFaaSServer()
+        server.snapshot_status_sequence = ["Creating"]
+        orig_handler = server.handler
+        allow_ready = threading.Event()
+
+        def gated_snapshot_handler(req: httpx.Request) -> httpx.Response:
+            if req.url.params.get("Action") == "DescribeSandboxSnapshot" and allow_ready.is_set():
+                payload = json.loads(req.content.decode("utf-8"))
+                snap_rec = server.snapshots.get(payload["SnapshotId"])
+                if snap_rec is not None:
+                    snap_rec["Status"] = "Ready"
+                    snap_rec["_status_queue"] = ["Ready"]
+            return orig_handler(req)
+
+        server.handler = gated_snapshot_handler  # type: ignore[method-assign]
+        provider, _, _ = _install_provider(
+            monkeypatch,
+            tmp_path,
+            server=server,
+            sandbox_overrides={"vefaas": {"lifecycle": "request"}},
+        )
+        provider._snapshot_watch_interval = 0.01
+        aio_instances: list[_WorkspaceAwareFakeAio] = []
+        monkeypatch.setattr(provider_mod, "AioSandbox", lambda **kw: aio_instances.append(_WorkspaceAwareFakeAio(**kw)) or aio_instances[-1])
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+        try:
+            sid = provider.acquire("t-req-snap-fence", user_id="u1")
+            remote_1 = provider._sandboxes[sid].remote_sandbox_id
+            aio_instances[0].remote_workspace["/mnt/user-data/workspace/note.txt"] = b"saved"
+
+            snap = provider.create_snapshot(sid, wait=False)
+            assert snap.status == "Creating"
+
+            # Workspace sync succeeds, but async snapshot defers remote kill -> scope stays fenced.
+            provider.release(sid)
+            assert (get_paths().sandbox_work_dir("t-req-snap-fence", user_id="u1") / "note.txt").read_bytes() == b"saved"
+            assert remote_1 in server.sandboxes
+            assert remote_1 in provider._pending_destroys
+            assert remote_1 in provider._quarantined_remote_ids.get(sid, set())
+
+            with pytest.raises(VeFaaSWriterFencedError, match=remote_1):
+                provider.acquire("t-req-snap-fence", user_id="u1")
+            assert sum(1 for action, _, _ in server.requests if action == "CreateSandbox") == 1
+
+            # Snapshot finishes, but DescribeSandbox still reports alive -> replacement stays blocked.
+            allow_ready.set()
+            wait_evt = threading.Event()
+            deadline = time.monotonic() + 5.0
+            while provider._snapshotting_remote_ids and time.monotonic() < deadline:
+                wait_evt.wait(0.01)
+            assert not provider._snapshotting_remote_ids
+
+            server.describe_after_kill_keeps_running = True
+            with pytest.raises(VeFaaSWriterFencedError, match=remote_1):
+                provider.acquire("t-req-snap-fence", user_id="u1")
+            assert sum(1 for action, _, _ in server.requests if action == "CreateSandbox") == 1
+
+            # Once absence is confirmed, replacement succeeds cleanly.
+            server.describe_after_kill_keeps_running = False
+            sid_2 = provider.acquire("t-req-snap-fence", user_id="u1")
+            assert sid_2 == sid
+            assert remote_1 not in server.sandboxes
+            assert sum(1 for action, _, _ in server.requests if action == "CreateSandbox") == 2
+            provider.release(sid_2)
+            assert server.sandboxes == {}
+        finally:
+            allow_ready.set()
+            server.describe_after_kill_keeps_running = False
+            wait_evt = threading.Event()
+            deadline = time.monotonic() + 5.0
+            while provider._snapshotting_remote_ids and time.monotonic() < deadline:
+                wait_evt.wait(0.01)
+            provider.shutdown()
+
+    def test_delete_scoped_unit_checks_snapshot_fences_on_discovered_remotes(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        server = _FakeVeFaaSServer()
+        provider, _, _ = _install_provider(
+            monkeypatch,
+            tmp_path,
+            server=server,
+            sandbox_overrides={"vefaas": {"lifecycle": "request"}},
+        )
+        owner_store = MemoryOwnershipStore(owner_id="worker-del", ttl_seconds=60.0)
+        peer_store = MemoryOwnershipStore(owner_id="worker-snap-peer", ttl_seconds=60.0)
+        peer_store._leases = owner_store._leases
+        peer_store._lock = owner_store._lock
+        provider._ownership = owner_store
+
+        sid = derive_sandbox_scope_token(user_id="u-disc-fence", thread_id="t-disc-fence")
+        remote_id = "vefaas-discovered-fenced-1"
+        server.sandboxes[remote_id] = {
+            "Id": remote_id,
+            "FunctionId": "fn-demo-app",
+            "Status": "Running",
+            "Pending": False,
+            "Metadata": {
+                provider_mod.META_KEY_PROVIDER: provider_mod.META_VAL_PROVIDER,
+                provider_mod.META_KEY_SANDBOX_ID: sid,
+            },
+        }
+        fence_key = provider_mod.VeFaaSSandboxProvider._snapshot_fence_key(remote_id)
+        assert peer_store.claim(fence_key, for_destroy=True) is True
+        assert provider._is_remote_snapshot_fenced(remote_id) is True
+
+        purged: list[str | None] = []
+        try:
+            with pytest.raises(VeFaaSWriterFencedError, match=remote_id):
+                provider.delete_scoped_unit(sid, purge_storage=lambda p: purged.append(p))
+            assert remote_id in server.sandboxes
+            assert not any(action == "KillSandbox" for action, _, _ in server.requests)
+            assert purged == []
+            assert owner_store.owner(sid) is None
+
+            # Releasing the peer snapshot fence allows delete_scoped_unit to complete cleanly.
+            peer_store.release(fence_key)
+            receipt = provider.delete_scoped_unit(sid, purge_storage=lambda p: purged.append(p))
+            assert receipt["killed_remote_ids"] == [remote_id]
+            assert remote_id not in server.sandboxes
+            assert len(purged) == 1
+        finally:
+            provider.shutdown()
+
+    def test_delete_scoped_unit_balances_local_teardown_on_quarantine_persist_oserror(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        qpath = tmp_path / "state" / "vefaas-disk-full.json"
+        server = _FakeVeFaaSServer()
+        provider, _, _ = _install_provider(
+            monkeypatch,
+            tmp_path,
+            server=server,
+            sandbox_overrides={"vefaas": {"lifecycle": "request", "quarantine_state_path": str(qpath)}},
+        )
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+        try:
+            sid = provider.acquire("t-persist-err", user_id="u1")
+            remote_id = provider._sandboxes[sid].remote_sandbox_id
+            orig_persist = provider._persist_quarantine_state
+            fail_first_persist = True
+
+            def flaky_persist() -> None:
+                nonlocal fail_first_persist
+                if fail_first_persist:
+                    fail_first_persist = False
+                    raise OSError("disk full")
+                orig_persist()
+
+            monkeypatch.setattr(provider, "_persist_quarantine_state", flaky_persist)
+
+            with pytest.raises(OSError, match="disk full"):
+                provider.delete_scoped_unit(sid)
+
+            # _local_teardown is balanced back to empty while in-memory quarantine is retained.
+            assert sid not in provider._local_teardown
+            assert remote_id in provider._quarantined_remote_ids.get(sid, set())
+            assert provider.get(sid) is None
+
+            # Retry deletion succeeds cleanly and subsequent acquire is not stuck on _local_teardown.
+            receipt = provider.delete_scoped_unit(sid)
+            assert receipt["killed_remote_ids"] == [remote_id]
+            assert sid not in provider._local_teardown
+            assert provider._quarantined_remote_ids == {}
+
+            reacquired = provider.acquire("t-persist-err", user_id="u1")
+            assert reacquired == sid
+            provider.release(reacquired)
+            assert server.sandboxes == {}
+        finally:
+            provider.shutdown()
+
+    def test_request_lifecycle_preserves_remote_workspace_when_release_sync_fails(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        from deerflow.config.paths import get_paths
+
+        server = _FakeVeFaaSServer()
+        provider, _, _ = _install_provider(
+            monkeypatch,
+            tmp_path,
+            server=server,
+            sandbox_overrides={"vefaas": {"lifecycle": "request"}},
+        )
+        aio_instances: list[_WorkspaceAwareFakeAio] = []
+        monkeypatch.setattr(provider_mod, "AioSandbox", lambda **kw: aio_instances.append(_WorkspaceAwareFakeAio(**kw)) or aio_instances[-1])
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+        try:
+            # Subcase A: Transient download failure preserves remote workspace; retry release() completes sync & kills.
+            sid = provider.acquire("t-sync-preserve", user_id="u1")
+            aio_1 = aio_instances[0]
+            aio_1.remote_workspace["/mnt/user-data/workspace/draft.md"] = b"# Unsynced Draft\n"
+            orig_download_1 = aio_1.download_file
+            fail_download = True
+
+            def flaky_download(path: str, *, max_bytes: int | None = None) -> bytes:
+                if fail_download:
+                    raise OSError("transient data-plane read error")
+                return orig_download_1(path, max_bytes=max_bytes)
+
+            monkeypatch.setattr(aio_1, "download_file", flaky_download)
+
+            with pytest.raises(VeFaaSWriterFencedError, match="preserving remote sandbox"):
+                provider.release(sid)
+            assert not any(action == "KillSandbox" for action, _, _ in server.requests)
+            assert "vefaas-sb-1" in server.sandboxes
+            assert aio_1.closed is False
+            assert provider.get(sid) is None
+
+            # While download still fails, acquire() also refuses to destroy or replace the unsynced sandbox.
+            with pytest.raises(VeFaaSWriterFencedError, match="release synchronization"):
+                provider.acquire("t-sync-preserve", user_id="u1")
+            assert not any(action == "KillSandbox" for action, _, _ in server.requests)
+            assert sum(1 for action, _, _ in server.requests if action == "CreateSandbox") == 1
+
+            # Healing the transient failure and retrying release() persists workspace and destroys remote.
+            fail_download = False
+            provider.release(sid)
+            ws_dir = get_paths().sandbox_work_dir("t-sync-preserve", user_id="u1")
+            assert (ws_dir / "draft.md").read_bytes() == b"# Unsynced Draft\n"
+            assert server.sandboxes == {}
+            assert aio_1.closed is True
+
+            # Subcase B: Transient host-write OSError('disk full') recovered automatically by the next acquire().
+            sid_2 = provider.acquire("t-sync-preserve", user_id="u1")
+            aio_2 = aio_instances[1]
+            aio_2.remote_workspace["/mnt/user-data/workspace/draft.md"] = b"# Updated In Turn 2\n"
+            orig_tempdir = provider_mod.tempfile.TemporaryDirectory
+            fail_host_write = True
+
+            def flaky_tempdir(*args: Any, **kwargs: Any) -> Any:
+                if fail_host_write:
+                    raise OSError("disk full while staging workspace sync")
+                return orig_tempdir(*args, **kwargs)
+
+            monkeypatch.setattr(provider_mod.tempfile, "TemporaryDirectory", flaky_tempdir)
+            with pytest.raises(VeFaaSWriterFencedError):
+                provider.release(sid_2)
+            assert "vefaas-sb-2" in server.sandboxes
+            assert (ws_dir / "draft.md").read_bytes() == b"# Unsynced Draft\n"
+
+            fail_host_write = False
+            sid_3 = provider.acquire("t-sync-preserve", user_id="u1")
+            assert sid_3 == sid_2
+            assert "vefaas-sb-2" not in server.sandboxes
+            assert "vefaas-sb-3" in server.sandboxes
+            assert (ws_dir / "draft.md").read_bytes() == b"# Updated In Turn 2\n"
+
+            aio_3 = aio_instances[2]
+            tar_bytes = next(content for path, content in aio_3.uploaded_files.items() if path.endswith(".tar.gz"))
+            with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as archive:
+                extracted = archive.extractfile("workspace/draft.md")
+                assert extracted is not None and extracted.read() == b"# Updated In Turn 2\n"
+            provider.release(sid_3)
+            assert server.sandboxes == {}
+        finally:
+            provider.shutdown()
+
+    def test_delete_scoped_unit_detaches_active_handle_when_kill_fails(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        server = _FakeVeFaaSServer()
+        provider, _, aio_instances = _install_provider(
+            monkeypatch,
+            tmp_path,
+            server=server,
+            sandbox_overrides={"vefaas": {"lifecycle": "request"}},
+        )
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+        try:
+            sid = provider.acquire("t-del-detach", user_id="u1")
+            closed_handle = aio_instances[0]
+            assert provider.get(sid) is closed_handle
+
+            server.kill_error = (502, "BadGateway", "kill failed")
+            with pytest.raises(VeFaaSWriterFencedError, match="vefaas-sb-1"):
+                provider.delete_scoped_unit(sid)
+
+            # Closed handle must be detached from active lookup maps immediately.
+            assert closed_handle.closed is True
+            assert provider.get(sid) is None
+            assert provider.get_scoped(sid, thread_id="t-del-detach", user_id="u1") is None
+            assert "vefaas-sb-1" in provider._quarantined_remote_ids.get(sid, set())
+
+            # Next acquire() must NOT hit the active fast path; it hits quarantine while kill still fails.
+            with pytest.raises(VeFaaSWriterFencedError, match="vefaas-sb-1"):
+                provider.acquire("t-del-detach", user_id="u1")
+            assert provider.get(sid) is None
+            assert sum(1 for action, _, _ in server.requests if action == "CreateSandbox") == 1
+
+            # Once kill succeeds, acquire() drains quarantine and returns a fresh open handle.
+            server.kill_error = None
+            reacquired = provider.acquire("t-del-detach", user_id="u1")
+            assert reacquired == sid
+            fresh_handle = provider.get(sid)
+            assert fresh_handle is not None and fresh_handle is not closed_handle
+            assert fresh_handle.closed is False
+            provider.release(reacquired)
+            assert server.sandboxes == {}
+        finally:
+            server.kill_error = None
+            provider.shutdown()
+
+    def test_workspace_sync_propagates_deletions_and_renames_only_when_complete(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        from deerflow.config.paths import get_paths
+
+        class _ExtractingWorkspaceFakeAio(_WorkspaceAwareFakeAio):
+            """Simulates tar extraction into /mnt/user-data/workspace on restore."""
+
+            def update_file(self, path: str, content: bytes) -> None:
+                super().update_file(path, content)
+                if path.endswith(".tar.gz"):
+                    with tarfile.open(fileobj=io.BytesIO(content), mode="r:gz") as archive:
+                        for member in archive.getmembers():
+                            if not member.isfile():
+                                continue
+                            extracted = archive.extractfile(member)
+                            if extracted is None:
+                                continue
+                            data = extracted.read()
+                            if member.name.startswith("workspace/"):
+                                rel = member.name.removeprefix("workspace/")
+                                self.remote_workspace[f"/mnt/user-data/workspace/{rel}"] = data
+                            elif member.name.startswith("outputs/"):
+                                rel = member.name.removeprefix("outputs/")
+                                self.remote_outputs[f"/mnt/user-data/outputs/{rel}"] = data
+
+        server = _FakeVeFaaSServer()
+        provider, _, _ = _install_provider(
+            monkeypatch,
+            tmp_path,
+            server=server,
+            sandbox_overrides={"vefaas": {"lifecycle": "request"}},
+        )
+        aio_instances: list[_ExtractingWorkspaceFakeAio] = []
+        monkeypatch.setattr(provider_mod, "AioSandbox", lambda **kw: aio_instances.append(_ExtractingWorkspaceFakeAio(**kw)) or aio_instances[-1])
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+        try:
+            # Request 1: create workspace files + an output artifact, then release to host.
+            sid_1 = provider.acquire("t-ws-del", user_id="u1")
+            aio_1 = aio_instances[0]
+            aio_1.remote_workspace["/mnt/user-data/workspace/keep.txt"] = b"keep-v1"
+            aio_1.remote_workspace["/mnt/user-data/workspace/remove_me.txt"] = b"to-be-deleted"
+            aio_1.remote_workspace["/mnt/user-data/workspace/old_dir/old_name.txt"] = b"renamed-payload"
+            aio_1.remote_outputs["/mnt/user-data/outputs/turn1_report.txt"] = b"additive-output"
+            provider.release(sid_1)
+
+            ws_dir = get_paths().sandbox_work_dir("t-ws-del", user_id="u1")
+            out_dir = get_paths().sandbox_outputs_dir("t-ws-del", user_id="u1")
+            assert (ws_dir / "keep.txt").read_bytes() == b"keep-v1"
+            assert (ws_dir / "remove_me.txt").read_bytes() == b"to-be-deleted"
+            assert (ws_dir / "old_dir" / "old_name.txt").read_bytes() == b"renamed-payload"
+            assert (out_dir / "turn1_report.txt").read_bytes() == b"additive-output"
+
+            # Request 2: restored into fresh sandbox; user deletes remove_me.txt and renames old_dir/old_name.txt.
+            sid_2 = provider.acquire("t-ws-del", user_id="u1")
+            aio_2 = aio_instances[1]
+            assert set(aio_2.remote_workspace) == {
+                "/mnt/user-data/workspace/keep.txt",
+                "/mnt/user-data/workspace/remove_me.txt",
+                "/mnt/user-data/workspace/old_dir/old_name.txt",
+            }
+            del aio_2.remote_workspace["/mnt/user-data/workspace/remove_me.txt"]
+            moved = aio_2.remote_workspace.pop("/mnt/user-data/workspace/old_dir/old_name.txt")
+            aio_2.remote_workspace["/mnt/user-data/workspace/new_dir/new_name.txt"] = moved
+            # Output removed remotely must NOT prune additive host outputs.
+            aio_2.remote_outputs.clear()
+            aio_2.remote_outputs["/mnt/user-data/outputs/turn2_report.txt"] = b"second-output"
+
+            # Safeguard check: truncated transfer cap refuses pruning and preserves both host files & remote sandbox.
+            orig_max_files = provider_mod._MAX_SYNC_FILES
+            monkeypatch.setattr(provider_mod, "_MAX_SYNC_FILES", 1)
+            with pytest.raises(VeFaaSWriterFencedError):
+                provider.release(sid_2)
+            assert (ws_dir / "remove_me.txt").exists()
+            assert (ws_dir / "old_dir" / "old_name.txt").exists()
+            assert "vefaas-sb-2" in server.sandboxes
+
+            # Complete sync propagates rm + mv on workspace (including removing empty old_dir) while keeping outputs additive.
+            monkeypatch.setattr(provider_mod, "_MAX_SYNC_FILES", orig_max_files)
+            provider.release(sid_2)
+            assert server.sandboxes == {}
+            assert (ws_dir / "keep.txt").read_bytes() == b"keep-v1"
+            assert (ws_dir / "new_dir" / "new_name.txt").read_bytes() == b"renamed-payload"
+            assert not (ws_dir / "remove_me.txt").exists()
+            assert not (ws_dir / "old_dir").exists()
+            assert (out_dir / "turn1_report.txt").read_bytes() == b"additive-output"
+            assert (out_dir / "turn2_report.txt").read_bytes() == b"second-output"
+
+            # Request 3: neither deleted nor old renamed filename resurrects in the next fresh sandbox.
+            sid_3 = provider.acquire("t-ws-del", user_id="u1")
+            aio_3 = aio_instances[2]
+            assert set(aio_3.remote_workspace) == {
+                "/mnt/user-data/workspace/keep.txt",
+                "/mnt/user-data/workspace/new_dir/new_name.txt",
+            }
+            provider.release(sid_3)
+            assert server.sandboxes == {}
+        finally:
+            provider.shutdown()
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX persistent shell test")
+    def test_list_remote_files_posix_shell_detects_find_errors_and_truncation(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        provider, _, _ = _install_provider(monkeypatch, tmp_path)
+        remote_ws = tmp_path / "remote-ws"
+        (remote_ws / "sub").mkdir(parents=True)
+        (remote_ws / "a.txt").write_text("alpha", encoding="utf-8")
+        (remote_ws / "sub" / "b.txt").write_text("beta", encoding="utf-8")
+
+        proc = subprocess.Popen(
+            ["/bin/sh"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        seq = 0
+
+        def run_shell(cmd: str) -> str:
+            nonlocal seq
+            seq += 1
+            marker = f"__LIST_DONE_{seq}__"
+            proc.stdin.write(f"{cmd}\nprintf '%s\\n' '{marker}'\n")
+            proc.stdin.flush()
+            out_lines: list[str] = []
+            while True:
+                line = proc.stdout.readline()
+                assert line != "", "persistent shell exited unexpectedly"
+                if line.strip() == marker:
+                    break
+                out_lines.append(line)
+            return "".join(out_lines)
+
+        class _RealShellAio:
+            def execute_command(self, command: str) -> str:
+                return run_shell(command)
+
+            def download_file(self, path: str, *, max_bytes: int | None = None) -> bytes:
+                data = Path(path).read_bytes()
+                assert max_bytes is None or len(data) <= max_bytes
+                return data
+
+        host_ws = tmp_path / "host-ws"
+        host_ws.mkdir()
+        (host_ws / "stale.txt").write_text("remove-me", encoding="utf-8")
+        shell_aio = _RealShellAio()
+        try:
+            assert provider._sync_directory_to_host(
+                shell_aio,  # type: ignore[arg-type]
+                remote_root=str(remote_ws),
+                host_root=host_ws,
+                label="workspace",
+                prune_deleted=True,
+            )
+            assert not (host_ws / "stale.txt").exists()
+            assert (host_ws / "a.txt").read_text(encoding="utf-8") == "alpha"
+            assert (host_ws / "sub" / "b.txt").read_text(encoding="utf-8") == "beta"
+
+            # Listing byte truncation fails closed without pruning host files.
+            (host_ws / "keep_on_trunc.txt").write_text("survives", encoding="utf-8")
+            monkeypatch.setattr(provider_mod, "_MAX_SYNC_LISTING_BYTES", 10)
+            assert not provider._sync_directory_to_host(
+                shell_aio,  # type: ignore[arg-type]
+                remote_root=str(remote_ws),
+                host_root=host_ws,
+                label="workspace",
+                prune_deleted=True,
+            )
+            assert (host_ws / "keep_on_trunc.txt").exists()
+
+            # Symlinked remote root fails closed without pruning host files.
+            monkeypatch.undo()
+            provider2, _, _ = _install_provider(monkeypatch, tmp_path / "p2")
+            try:
+                sym_ws = tmp_path / "sym-ws"
+                sym_ws.symlink_to(remote_ws)
+                assert not provider2._sync_directory_to_host(
+                    shell_aio,  # type: ignore[arg-type]
+                    remote_root=str(sym_ws),
+                    host_root=host_ws,
+                    label="workspace",
+                    prune_deleted=True,
+                )
+                assert (host_ws / "keep_on_trunc.txt").exists()
+
+                # Unreadable subdirectory causing non-zero find exit also fails closed without pruning.
+                if hasattr(os, "geteuid") and os.geteuid() != 0:
+                    (remote_ws / "sub").chmod(0o000)
+                    try:
+                        assert not provider2._sync_directory_to_host(
+                            shell_aio,  # type: ignore[arg-type]
+                            remote_root=str(remote_ws),
+                            host_root=host_ws,
+                            label="workspace",
+                            prune_deleted=True,
+                        )
+                        assert (host_ws / "sub" / "b.txt").exists()
+                    finally:
+                        (remote_ws / "sub").chmod(0o755)
+
+                assert "ALIVE" in run_shell("false; echo ALIVE")
+            finally:
+                provider2.shutdown()
+        finally:
+            if proc.stdin:
+                proc.stdin.close()
+            proc.wait(timeout=5)
+            provider.shutdown()
+
+    def test_partial_restore_packs_workspace_before_uploads_and_disables_prune_when_workspace_incomplete(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        from deerflow.config.paths import get_paths
+
+        class _ExtractingWorkspaceFakeAio(_WorkspaceAwareFakeAio):
+            def update_file(self, path: str, content: bytes) -> None:
+                super().update_file(path, content)
+                if path.endswith(".tar.gz"):
+                    with tarfile.open(fileobj=io.BytesIO(content), mode="r:gz") as archive:
+                        for member in archive.getmembers():
+                            if not member.isfile():
+                                continue
+                            extracted = archive.extractfile(member)
+                            if extracted is None:
+                                continue
+                            data = extracted.read()
+                            if member.name.startswith("workspace/"):
+                                rel = member.name.removeprefix("workspace/")
+                                self.remote_workspace[f"/mnt/user-data/workspace/{rel}"] = data
+
+        server = _FakeVeFaaSServer()
+        provider, _, _ = _install_provider(
+            monkeypatch,
+            tmp_path,
+            server=server,
+            sandbox_overrides={"vefaas": {"lifecycle": "request"}},
+        )
+        aio_instances: list[_ExtractingWorkspaceFakeAio] = []
+        monkeypatch.setattr(provider_mod, "AioSandbox", lambda **kw: aio_instances.append(_ExtractingWorkspaceFakeAio(**kw)) or aio_instances[-1])
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+        try:
+            # Subcase 1 (exact repro): host workspace/notes.md + two 40 MiB uploads.
+            ws_dir = get_paths().sandbox_work_dir("t-partial-ws", user_id="u1")
+            uploads_dir = get_paths().sandbox_uploads_dir("t-partial-ws", user_id="u1")
+            ws_dir.mkdir(parents=True, exist_ok=True)
+            uploads_dir.mkdir(parents=True, exist_ok=True)
+            (ws_dir / "notes.md").write_text("# Keep Me\n", encoding="utf-8")
+            (uploads_dir / "big1.bin").write_bytes(b"a" * (40 * 1024 * 1024))
+            (uploads_dir / "big2.bin").write_bytes(b"b" * (40 * 1024 * 1024))
+
+            sid = provider.acquire("t-partial-ws", user_id="u1")
+            aio_1 = aio_instances[0]
+            assert provider._sandboxes[sid].workspace_restore_complete is True
+            tar_bytes = next(content for path, content in aio_1.uploaded_files.items() if path.endswith(".tar.gz"))
+            with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as archive:
+                names = set(archive.getnames())
+            assert "workspace/notes.md" in names
+            assert "uploads/big1.bin" in names
+            assert "uploads/big2.bin" not in names
+            assert "/mnt/user-data/workspace/notes.md" in aio_1.remote_workspace
+
+            provider.release(sid)
+            assert (ws_dir / "notes.md").read_text(encoding="utf-8") == "# Keep Me\n"
+
+            # Subcase 2: workspace/ itself exceeds upload cap -> never prune skipped host files on release.
+            ws_dir_2 = get_paths().sandbox_work_dir("t-partial-ws-2", user_id="u1")
+            ws_dir_2.mkdir(parents=True, exist_ok=True)
+            (ws_dir_2 / "a.txt").write_text("alpha", encoding="utf-8")
+            (ws_dir_2 / "b.txt").write_text("beta", encoding="utf-8")
+            monkeypatch.setattr(provider_mod, "_MAX_UPLOAD_FILES", 1)
+
+            sid_2 = provider.acquire("t-partial-ws-2", user_id="u1")
+            assert provider._sandboxes[sid_2].workspace_restore_complete is False
+            provider.release(sid_2)
+            assert (ws_dir_2 / "a.txt").read_text(encoding="utf-8") == "alpha"
+            assert (ws_dir_2 / "b.txt").read_text(encoding="utf-8") == "beta"
+        finally:
+            provider.shutdown()
+
+    def test_request_mode_snapshot_restore_replaces_remote_workspace_from_host(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        from deerflow.config.paths import get_paths
+
+        snapshot_workspace: dict[str, bytes] = {}
+
+        class _SnapshotWorkspaceAio(_WorkspaceAwareFakeAio):
+            def __init__(self, **kwargs: Any) -> None:
+                super().__init__(**kwargs)
+                self.init_marker_present = False
+
+            def execute_command(self, command: str) -> str:
+                if "INIT_MARKER:" in command:
+                    self.commands.append(command)
+                    if self.init_marker_present:
+                        return f"INIT_MARKER:{self.id}\n"
+                    return "INIT_MARKER:MISSING\n"
+                return super().execute_command(command)
+
+            def update_file(self, path: str, content: bytes) -> None:
+                super().update_file(path, content)
+                if path.endswith(".tar.gz"):
+                    with tarfile.open(fileobj=io.BytesIO(content), mode="r:gz") as archive:
+                        # Simulate replace=("workspace",) by clearing stale snapshot files before extracting.
+                        if any("rm -rf -- /mnt/user-data/workspace" in c for c in self.commands):
+                            self.remote_workspace.clear()
+                        elif not self.init_marker_present:
+                            self.remote_workspace.clear()
+                        for member in archive.getmembers():
+                            if not member.isfile():
+                                continue
+                            extracted = archive.extractfile(member)
+                            if extracted is None:
+                                continue
+                            if member.name.startswith("workspace/"):
+                                rel = member.name.removeprefix("workspace/")
+                                self.remote_workspace[f"/mnt/user-data/workspace/{rel}"] = extracted.read()
+
+        server = _FakeVeFaaSServer()
+        provider, _, _ = _install_provider(
+            monkeypatch,
+            tmp_path,
+            server=server,
+            sandbox_overrides={"vefaas": {"lifecycle": "request", "snapshot_on_idle": True}},
+        )
+        aio_instances: list[_SnapshotWorkspaceAio] = []
+        next_has_snapshot_state = False
+
+        def ctor(**kwargs: Any) -> _SnapshotWorkspaceAio:
+            inst = _SnapshotWorkspaceAio(**kwargs)
+            if next_has_snapshot_state:
+                inst.init_marker_present = True
+                inst.remote_workspace = dict(snapshot_workspace)
+            aio_instances.append(inst)
+            return inst
+
+        monkeypatch.setattr(provider_mod, "AioSandbox", ctor)
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+        try:
+            ws_dir = get_paths().sandbox_work_dir("t-snap-req", user_id="u1")
+
+            # Run 1: write v1.txt and capture a snapshot containing only v1.txt + init marker.
+            sid_1 = provider.acquire("t-snap-req", user_id="u1")
+            aio_1 = aio_instances[0]
+            aio_1.remote_workspace["/mnt/user-data/workspace/v1.txt"] = b"version-1"
+            snapshot_workspace.update(aio_1.remote_workspace)
+            snapshot_workspace["/mnt/user-data/workspace/stale_in_snap.txt"] = b"stale"
+            provider.create_snapshot(sid_1, wait=True)
+            provider.release(sid_1)
+            assert (ws_dir / "v1.txt").read_bytes() == b"version-1"
+
+            # Run 2: write v2.txt (host now has both v1.txt and v2.txt).
+            sid_2 = provider.acquire("t-snap-req", user_id="u1")
+            aio_2 = aio_instances[1]
+            aio_2.remote_workspace["/mnt/user-data/workspace/v1.txt"] = b"version-1"
+            aio_2.remote_workspace["/mnt/user-data/workspace/v2.txt"] = b"version-2"
+            provider.release(sid_2)
+            assert (ws_dir / "v1.txt").read_bytes() == b"version-1"
+            assert (ws_dir / "v2.txt").read_bytes() == b"version-2"
+
+            # Run 3: boots from the Run 1 snapshot with init marker present.
+            # Host workspace/ must replace the snapshot's workspace/ so v2.txt survives release().
+            next_has_snapshot_state = True
+            sid_3 = provider.acquire("t-snap-req", user_id="u1")
+            aio_3 = aio_instances[2]
+            assert any("rm -rf -- /mnt/user-data/workspace" in c for c in aio_3.commands)
+            tar_bytes = next(content for path, content in aio_3.uploaded_files.items() if path.endswith(".tar.gz"))
+            with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as archive:
+                names = set(archive.getnames())
+            assert names == {"workspace/v1.txt", "workspace/v2.txt"}
+            # Ensure remote has replaced workspace state before release.
+            aio_3.remote_workspace = {
+                "/mnt/user-data/workspace/v1.txt": b"version-1",
+                "/mnt/user-data/workspace/v2.txt": b"version-2",
+            }
+            provider.release(sid_3)
+            assert (ws_dir / "v1.txt").read_bytes() == b"version-1"
+            assert (ws_dir / "v2.txt").read_bytes() == b"version-2"
+            assert not (ws_dir / "stale_in_snap.txt").exists()
+        finally:
+            provider.shutdown()
+
+    def test_request_mode_dirty_during_sync_fences_without_killing(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        qpath = tmp_path / "state" / "vefaas-dirty-sync.json"
+        server = _FakeVeFaaSServer()
+        provider, _, _ = _install_provider(
+            monkeypatch,
+            tmp_path,
+            server=server,
+            sandbox_overrides={"vefaas": {"lifecycle": "request", "quarantine_state_path": str(qpath)}},
+        )
+        aio_instances: list[_WorkspaceAwareFakeAio] = []
+        monkeypatch.setattr(provider_mod, "AioSandbox", lambda **kw: aio_instances.append(_WorkspaceAwareFakeAio(**kw)) or aio_instances[-1])
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+        try:
+            # Subcase A: sandbox becomes dirty DURING sync and download fails -> fenced, NOT killed.
+            sid = provider.acquire("t-dirty-sync", user_id="u1")
+            aio_1 = aio_instances[0]
+            aio_1.remote_workspace["/mnt/user-data/workspace/important.txt"] = b"do-not-lose"
+
+            def fail_and_dirty(path: str, *, max_bytes: int | None = None) -> bytes:
+                aio_1.requires_container_recycle = True
+                raise OSError("network dropped mid-sync")
+
+            monkeypatch.setattr(aio_1, "download_file", fail_and_dirty)
+            with pytest.raises(VeFaaSWriterFencedError, match="preserving remote sandbox"):
+                provider.release(sid)
+            assert not any(a == "KillSandbox" for a, _, _ in server.requests)
+            assert "vefaas-sb-1" in server.sandboxes
+            assert sid in provider._pending_sync_releases
+            persisted = json.loads(qpath.read_text(encoding="utf-8"))
+            assert persisted["unsynced_remote_ids"] == {sid: ["vefaas-sb-1"]}
+
+            # Subcase B: sandbox already dirty BEFORE release() in request mode -> fenced, NOT killed.
+            sid_2 = provider.acquire("t-dirty-pre", user_id="u1")
+            aio_2 = aio_instances[1]
+            aio_2.requires_container_recycle = True
+            with pytest.raises(VeFaaSWriterFencedError, match="preserving remote sandbox"):
+                provider.release(sid_2)
+            assert not any(a == "KillSandbox" for a, _, _ in server.requests)
+            assert "vefaas-sb-2" in server.sandboxes
+            assert sid_2 in provider._pending_sync_releases
+            persisted = json.loads(qpath.read_text(encoding="utf-8"))
+            assert persisted["unsynced_remote_ids"][sid_2] == ["vefaas-sb-2"]
+        finally:
+            server.sandboxes.clear()
+            provider.shutdown()
+
+    def test_unsynced_remote_persists_across_restart_and_never_auto_kills(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        qpath = tmp_path / "state" / "vefaas-unsynced-restart.json"
+        server = _FakeVeFaaSServer()
+        overrides = {"vefaas": {"lifecycle": "request", "quarantine_state_path": str(qpath)}}
+        provider_1, _, _ = _install_provider(monkeypatch, tmp_path / "p1", server=server, sandbox_overrides=overrides)
+        aio_instances: list[_WorkspaceAwareFakeAio] = []
+        monkeypatch.setattr(provider_mod, "AioSandbox", lambda **kw: aio_instances.append(_WorkspaceAwareFakeAio(**kw)) or aio_instances[-1])
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+        expected_sid = derive_sandbox_scope_token(user_id="u1", thread_id="t-unsynced-restart")
+        try:
+            sid = provider_1.acquire("t-unsynced-restart", user_id="u1")
+            assert sid == expected_sid
+            aio_1 = aio_instances[0]
+            aio_1.remote_workspace["/mnt/user-data/workspace/unsaved.txt"] = b"keep-remote"
+            monkeypatch.setattr(aio_1, "download_file", lambda path, max_bytes=None: (_ for _ in ()).throw(OSError("boom")))
+            with pytest.raises(VeFaaSWriterFencedError):
+                provider_1.release(sid)
+            persisted = json.loads(qpath.read_text(encoding="utf-8"))
+            assert persisted["unsynced_remote_ids"] == {expected_sid: ["vefaas-sb-1"]}
+            assert persisted["remote_ids"] == {expected_sid: ["vefaas-sb-1"]}
+        finally:
+            with pytest.raises(provider_mod._VeFaaSShutdownIncompleteError):
+                provider_1.shutdown()
+
+        # Simulate process restart with a fresh provider loading quarantine_state_path.
+        server.requests.clear()
+        provider_2, _, _ = _install_provider(monkeypatch, tmp_path / "p2", server=server, sandbox_overrides=overrides)
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+        try:
+            # While remote is still live, acquire() MUST keep it fenced and NEVER auto-KillSandbox.
+            with pytest.raises(VeFaaSWriterFencedError, match="Unsynced"):
+                provider_2.acquire("t-unsynced-restart", user_id="u1")
+            assert not any(a == "KillSandbox" for a, _, _ in server.requests)
+            assert not any(a == "CreateSandbox" for a, _, _ in server.requests)
+            assert "vefaas-sb-1" in server.sandboxes
+
+            # Once confirmed absent, release_quarantine clears unsynced state and acquire proceeds.
+            server.sandboxes.pop("vefaas-sb-1", None)
+            provider_2.release_quarantine(expected_sid, confirm_absent=True)
+            persisted = json.loads(qpath.read_text(encoding="utf-8"))
+            assert persisted["unsynced_remote_ids"] == {}
+            assert persisted["remote_ids"] == {}
+
+            new_sid = provider_2.acquire("t-unsynced-restart", user_id="u1")
+            assert new_sid == expected_sid
+            provider_2.release(new_sid)
+        finally:
+            provider_2.shutdown()
+
+    def test_pending_sync_and_unsynced_entries_clear_when_describe_confirms_absent(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        qpath = tmp_path / "state" / "vefaas-absent-pending.json"
+        server = _FakeVeFaaSServer()
+        overrides = {"vefaas": {"lifecycle": "request", "quarantine_state_path": str(qpath)}}
+        provider, _, _ = _install_provider(monkeypatch, tmp_path, server=server, sandbox_overrides=overrides)
+        aio_instances: list[_WorkspaceAwareFakeAio] = []
+        monkeypatch.setattr(provider_mod, "AioSandbox", lambda **kw: aio_instances.append(_WorkspaceAwareFakeAio(**kw)) or aio_instances[-1])
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+        try:
+            # Part 4(a): filename with newline causes sync failure, then remote disappears -> auto-clears!
+            sid = provider.acquire("t-absent-sync", user_id="u1")
+            aio_1 = aio_instances[0]
+            aio_1.remote_workspace["/mnt/user-data/workspace/bad\nname.txt"] = b"impossible"
+            with pytest.raises(VeFaaSWriterFencedError):
+                provider.release(sid)
+            assert sid in provider._pending_sync_releases
+            assert sid in provider._unsynced_remote_ids
+
+            # Remote expires/disappears on veFaaS.
+            server.sandboxes.pop("vefaas-sb-1", None)
+            sid_2 = provider.acquire("t-absent-sync", user_id="u1")
+            assert sid_2 == sid
+            assert sid not in provider._pending_sync_releases
+            assert sid not in provider._unsynced_remote_ids
+            assert aio_1.closed is True
+            persisted = json.loads(qpath.read_text(encoding="utf-8"))
+            assert persisted["unsynced_remote_ids"] == {}
+            assert persisted["remote_ids"] == {}
+            provider.release(sid_2)
+        finally:
+            provider.shutdown()
+
+    def test_release_quarantine_clears_pending_sync_and_persisted_unsynced_state(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        qpath = tmp_path / "state" / "vefaas-relq-sync.json"
+        server = _FakeVeFaaSServer()
+        provider, _, _ = _install_provider(
+            monkeypatch,
+            tmp_path,
+            server=server,
+            sandbox_overrides={"vefaas": {"lifecycle": "request", "quarantine_state_path": str(qpath)}},
+        )
+        aio_instances: list[_WorkspaceAwareFakeAio] = []
+        monkeypatch.setattr(provider_mod, "AioSandbox", lambda **kw: aio_instances.append(_WorkspaceAwareFakeAio(**kw)) or aio_instances[-1])
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+        try:
+            sid = provider.acquire("t-relq-sync", user_id="u1")
+            aio_1 = aio_instances[0]
+            aio_1.remote_workspace["/mnt/user-data/workspace/file.txt"] = b"x"
+            monkeypatch.setattr(aio_1, "download_file", lambda path, max_bytes=None: (_ for _ in ()).throw(OSError("fail")))
+            with pytest.raises(VeFaaSWriterFencedError):
+                provider.release(sid)
+            assert sid in provider._pending_sync_releases
+
+            # Still active -> guarded.
+            with pytest.raises(VeFaaSWriterFencedError, match="still active"):
+                provider.release_quarantine(sid, confirm_absent=True)
+            assert sid in provider._pending_sync_releases
+
+            # Once absent -> clears pending_sync, unsynced_remote_ids, remote_ids, and closes handle.
+            server.sandboxes.pop("vefaas-sb-1", None)
+            provider.release_quarantine(sid, confirm_absent=True)
+            assert sid not in provider._pending_sync_releases
+            assert sid not in provider._unsynced_remote_ids
+            assert sid not in provider._quarantined_remote_ids
+            assert aio_1.closed is True
+            persisted = json.loads(qpath.read_text(encoding="utf-8"))
+            assert persisted["unsynced_remote_ids"] == {}
+            assert persisted["remote_ids"] == {}
+        finally:
+            provider.shutdown()
+
+    def test_shutdown_continues_tearing_down_remaining_sandboxes_when_one_sync_fails(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        server = _FakeVeFaaSServer()
+        provider, _, _ = _install_provider(
+            monkeypatch,
+            tmp_path,
+            server=server,
+            sandbox_overrides={"vefaas": {"lifecycle": "request"}},
+        )
+        aio_instances: list[_WorkspaceAwareFakeAio] = []
+        monkeypatch.setattr(provider_mod, "AioSandbox", lambda **kw: aio_instances.append(_WorkspaceAwareFakeAio(**kw)) or aio_instances[-1])
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+        try:
+            sid_bad = provider.acquire("t-sd-bad", user_id="u1")
+            aio_bad = aio_instances[0]
+            aio_bad.remote_workspace["/mnt/user-data/workspace/stuck.txt"] = b"stuck"
+            monkeypatch.setattr(aio_bad, "download_file", lambda path, max_bytes=None: (_ for _ in ()).throw(OSError("permanent read error")))
+            with pytest.raises(VeFaaSWriterFencedError):
+                provider.release(sid_bad)
+
+            provider.acquire("t-sd-good", user_id="u1")
+            aio_good = aio_instances[1]
+            assert "vefaas-sb-1" in server.sandboxes
+            assert "vefaas-sb-2" in server.sandboxes
+
+            with pytest.raises(provider_mod._VeFaaSShutdownIncompleteError, match=sid_bad):
+                provider.shutdown()
+
+            # Good sandbox MUST still be torn down even though bad sandbox failed sync!
+            assert "vefaas-sb-2" not in server.sandboxes
+            assert aio_good.closed is True
+            # Bad sandbox MUST remain preserved until resolved.
+            assert "vefaas-sb-1" in server.sandboxes
+            assert aio_bad.closed is False
+        finally:
+            server.sandboxes.clear()
+            provider.shutdown()
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX executable mode test")
+    def test_workspace_sync_and_restore_preserves_executable_bit(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        provider, _, _ = _install_provider(monkeypatch, tmp_path)
+        remote_ws = tmp_path / "remote-exec-ws"
+        remote_ws.mkdir(parents=True)
+        script_path = remote_ws / "run.sh"
+        script_path.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        script_path.chmod(0o755)
+        data_path = remote_ws / "notes.txt"
+        data_path.write_text("hello", encoding="utf-8")
+        data_path.chmod(0o644)
+
+        proc = subprocess.Popen(
+            ["/bin/sh"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        seq = 0
+
+        def run_shell(cmd: str) -> str:
+            nonlocal seq
+            seq += 1
+            marker = f"__EXEC_DONE_{seq}__"
+            proc.stdin.write(f"{cmd}\nprintf '%s\\n' '{marker}'\n")
+            proc.stdin.flush()
+            out_lines: list[str] = []
+            while True:
+                line = proc.stdout.readline()
+                assert line != "", "persistent shell exited unexpectedly"
+                if line.strip() == marker:
+                    break
+                out_lines.append(line)
+            return "".join(out_lines)
+
+        uploaded: dict[str, bytes] = {}
+
+        class _ExecShellAio:
+            def execute_command(self, command: str) -> str:
+                return run_shell(command)
+
+            def download_file(self, path: str, *, max_bytes: int | None = None) -> bytes:
+                return Path(path).read_bytes()
+
+            def update_file(self, path: str, content: bytes) -> None:
+                uploaded[path] = content
+                Path(path).write_bytes(content)
+
+        host_ws = tmp_path / "host-exec-ws"
+        host_ws.mkdir()
+        restored_root = tmp_path / "restored-exec-root"
+        restored_root.mkdir()
+        shell_aio = _ExecShellAio()
+        try:
+            # Sync from remote -> host preserves 0o755 and 0o644.
+            monkeypatch.setattr(provider_mod, "WORKSPACE_ROOT", str(remote_ws))
+            assert provider._sync_directory_to_host(
+                shell_aio,  # type: ignore[arg-type]
+                remote_root=str(remote_ws),
+                host_root=host_ws,
+                label="workspace",
+                prune_deleted=True,
+            )
+            assert ((host_ws / "run.sh").stat().st_mode & 0o777) == 0o755
+            assert ((host_ws / "notes.txt").stat().st_mode & 0o777) == 0o644
+
+            # Upload/restore tar preserves 0o755 even when remote umask strips group/other bits.
+            assert provider._upload_trees(
+                shell_aio,  # type: ignore[arg-type]
+                [(host_ws, "workspace")],
+                dest_root=str(restored_root),
+            )
+            assert ((restored_root / "workspace" / "run.sh").stat().st_mode & 0o777) == 0o755
+            assert ((restored_root / "workspace" / "notes.txt").stat().st_mode & 0o777) == 0o644
+        finally:
+            for p in list(uploaded):
+                Path(p).unlink(missing_ok=True)
+            if proc.stdin:
+                proc.stdin.close()
+            proc.wait(timeout=5)
+            provider.shutdown()
+
+    def test_rejected_workspace_path_preserves_host_files_and_fences_release(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        from deerflow.config.paths import get_paths
+
+        class _ExtractingWorkspaceFakeAio(_WorkspaceAwareFakeAio):
+            def update_file(self, path: str, content: bytes) -> None:
+                super().update_file(path, content)
+                if path.endswith(".tar.gz"):
+                    with tarfile.open(fileobj=io.BytesIO(content), mode="r:gz") as archive:
+                        for member in archive.getmembers():
+                            if not member.isfile():
+                                continue
+                            extracted = archive.extractfile(member)
+                            if extracted is None:
+                                continue
+                            if member.name.startswith("workspace/"):
+                                rel = member.name.removeprefix("workspace/")
+                                self.remote_workspace[f"/mnt/user-data/workspace/{rel}"] = extracted.read()
+
+        server = _FakeVeFaaSServer()
+        provider, _, _ = _install_provider(
+            monkeypatch,
+            tmp_path,
+            server=server,
+            sandbox_overrides={"vefaas": {"lifecycle": "request"}},
+        )
+        aio_instances: list[_ExtractingWorkspaceFakeAio] = []
+        monkeypatch.setattr(provider_mod, "AioSandbox", lambda **kw: aio_instances.append(_ExtractingWorkspaceFakeAio(**kw)) or aio_instances[-1])
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+        try:
+            ws_dir = get_paths().sandbox_work_dir("t-unsafe-ws", user_id="u1")
+            ws_dir.mkdir(parents=True, exist_ok=True)
+            (ws_dir / "13:05.log").write_text("colon-name", encoding="utf-8")
+            (ws_dir / "aux.txt").write_text("reserved-name", encoding="utf-8")
+            (ws_dir / "keep.txt").write_text("safe-name", encoding="utf-8")
+
+            sid = provider.acquire("t-unsafe-ws", user_id="u1")
+            with pytest.raises(VeFaaSWriterFencedError, match="preserving remote sandbox"):
+                provider.release(sid)
+
+            assert not any(a == "KillSandbox" for a, _, _ in server.requests)
+            assert "vefaas-sb-1" in server.sandboxes
+            assert (ws_dir / "13:05.log").read_text(encoding="utf-8") == "colon-name"
+            assert (ws_dir / "aux.txt").read_text(encoding="utf-8") == "reserved-name"
+            assert (ws_dir / "keep.txt").read_text(encoding="utf-8") == "safe-name"
+        finally:
+            server.sandboxes.clear()
+            provider.shutdown()
+
+    def test_truncated_200_create_keeps_scope_fenced_across_workers(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        server = _FakeVeFaaSServer()
+        orig_handler = server.handler
+        truncate_create = True
+
+        def truncated_200_handler(req: httpx.Request) -> httpx.Response:
+            if req.url.params.get("Action") == "CreateSandbox" and truncate_create:
+                orig_handler(req)
+                return httpx.Response(
+                    200,
+                    content=b'{"ResponseMetadata":{"RequestId":"req-trunc"},"Result":{"SandboxId":"vefaas-',
+                    headers={"Content-Type": "application/json"},
+                )
+            return orig_handler(req)
+
+        server.handler = truncated_200_handler  # type: ignore[method-assign]
+        overrides = {
+            "vefaas": {
+                "lifecycle": "request",
+                "tos_mount": {"enabled": True, "bucket": "bot-bucket", "prefix": "units"},
+            }
+        }
+        worker_a, _, _ = _install_provider(monkeypatch, tmp_path / "wa", server=server, sandbox_overrides=overrides)
+        worker_b, _, _ = _install_provider(monkeypatch, tmp_path / "wb", server=server, sandbox_overrides=overrides)
+        store_a = MemoryOwnershipStore(owner_id="worker-trunc-a", ttl_seconds=60.0)
+        store_b = MemoryOwnershipStore(owner_id="worker-trunc-b", ttl_seconds=60.0)
+        store_b._leases = store_a._leases
+        store_b._lock = store_a._lock
+        monkeypatch.setattr(store_a, "close", lambda: None)
+        monkeypatch.setattr(store_b, "close", lambda: None)
+        worker_a._ownership = store_a
+        worker_b._ownership = store_b
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+
+        expected_sid = derive_sandbox_scope_token(user_id="u-trunc", thread_id="t-trunc")
+        try:
+            with pytest.raises(VeFaaSApiError) as exc_info:
+                worker_a.acquire("t-trunc", user_id="u-trunc")
+            assert exc_info.value.status_code == 200
+            assert "vefaas-sb-1" in server.sandboxes
+            assert store_a.owner(expected_sid) == "worker-trunc-a"
+
+            # Worker B MUST be blocked before issuing CreateSandbox while Worker A's uncertain create is fenced.
+            truncate_create = False
+            with pytest.raises(VeFaaSWriterFencedError, match="owned by a live peer"):
+                worker_b.acquire("t-trunc", user_id="u-trunc")
+            assert sum(1 for a, _, _ in server.requests if a == "CreateSandbox") == 1
+            assert list(server.sandboxes) == ["vefaas-sb-1"]
+
+            # Even if ListSandboxes returns empty during Worker A reconciliation, Worker A retains the shared claim.
+            saved_sb = server.sandboxes.pop("vefaas-sb-1")
+            with pytest.raises(VeFaaSWriterFencedError, match="writer-fenced"):
+                worker_a.acquire("t-trunc", user_id="u-trunc")
+            assert store_a.owner(expected_sid) == "worker-trunc-a"
+            with pytest.raises(VeFaaSWriterFencedError, match="owned by a live peer"):
+                worker_b.acquire("t-trunc", user_id="u-trunc")
+            assert sum(1 for a, _, _ in server.requests if a == "CreateSandbox") == 1
+
+            # Restore orphan so Worker A can discover, kill, confirm absent, and release the fence.
+            server.sandboxes["vefaas-sb-1"] = saved_sb
+            sid_a = worker_a.acquire("t-trunc", user_id="u-trunc")
+            assert sid_a == expected_sid
+            worker_a.release(sid_a)
+            assert store_a.owner(expected_sid) is None
+
+            sid_b = worker_b.acquire("t-trunc", user_id="u-trunc")
+            assert sid_b == expected_sid
+            worker_b.release(sid_b)
+        finally:
+            worker_a.shutdown()
+            worker_b.shutdown()
+
+    def test_delete_scoped_unit_holds_destructive_claim_through_snapshot_cleanup_and_purge(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        server = _FakeVeFaaSServer()
+        overrides = {
+            "vefaas": {
+                "lifecycle": "request",
+                "tos_mount": {"enabled": True, "bucket": "bot-bucket", "prefix": "units"},
+            }
+        }
+        worker_a, _, _ = _install_provider(monkeypatch, tmp_path / "da", server=server, sandbox_overrides=overrides)
+        worker_b, _, _ = _install_provider(monkeypatch, tmp_path / "db", server=server, sandbox_overrides=overrides)
+        store_a = MemoryOwnershipStore(owner_id="worker-del-a", ttl_seconds=60.0)
+        store_b = MemoryOwnershipStore(owner_id="worker-del-b", ttl_seconds=60.0)
+        store_b._leases = store_a._leases
+        store_b._lock = store_a._lock
+        monkeypatch.setattr(store_a, "close", lambda: None)
+        monkeypatch.setattr(store_b, "close", lambda: None)
+        worker_a._ownership = store_a
+        worker_b._ownership = store_b
+        monkeypatch.setattr(provider_mod, "_poll_sandbox_ready_backoff", lambda url, timeout=30, headers=None: True)
+
+        sid = derive_sandbox_scope_token(user_id="u-del-claim", thread_id="t-del-claim")
+        events: list[str] = []
+        orig_list_snapshots = worker_a._list_scoped_snapshots
+
+        def hooked_list_snapshots(function_id: str, sandbox_id: str | None = None, *, status: str | None = None):
+            assert store_a.owner(sid) == "worker-del-a"
+            with pytest.raises(VeFaaSWriterFencedError, match="owned by a live peer"):
+                worker_b.acquire("t-del-claim", user_id="u-del-claim")
+            events.append("peer_blocked_during_snapshot_list")
+            return orig_list_snapshots(function_id, sandbox_id, status=status)
+
+        def hooked_purge(prefix: str | None) -> None:
+            assert store_a.owner(sid) == "worker-del-a"
+            with pytest.raises(VeFaaSWriterFencedError, match="owned by a live peer"):
+                worker_b.acquire("t-del-claim", user_id="u-del-claim")
+            events.append(f"purged:{prefix}")
+
+        monkeypatch.setattr(worker_a, "_list_scoped_snapshots", hooked_list_snapshots)
+        try:
+            acquired = worker_a.acquire("t-del-claim", user_id="u-del-claim")
+            assert acquired == sid
+            assert sum(1 for a, _, _ in server.requests if a == "CreateSandbox") == 1
+
+            receipt = worker_a.delete_scoped_unit(sid, purge_storage=hooked_purge)
+            assert receipt["storage_purged"] is True
+            assert events == [
+                "peer_blocked_during_snapshot_list",
+                f"purged:s3://bot-bucket/units/{sid}/",
+            ]
+            assert sum(1 for a, _, _ in server.requests if a == "CreateSandbox") == 1
+            assert store_a.owner(sid) is None
+
+            # After delete_scoped_unit finishes, Worker B can acquire cleanly.
+            sid_b = worker_b.acquire("t-del-claim", user_id="u-del-claim")
+            assert sid_b == sid
+            worker_b.release(sid_b)
+        finally:
+            worker_a.shutdown()
+            worker_b.shutdown()
