@@ -82,6 +82,9 @@ _pending_closes: list[MemoryManager] = []
 # ``MemoryManager._judge_signature`` so refreshing one cached manager never hides
 # a config reload from another.
 _memory_judge_signature: str | None = None
+# Last host memory.enabled value applied to the cached manager, so a hot
+# disabled -> enabled transition can refresh the backend gate and resume replay.
+_memory_enabled_state: bool | None = None
 
 
 def _close_manager_best_effort(manager: MemoryManager | None) -> None:
@@ -1202,7 +1205,7 @@ def _host_default_extraction_callback(payload: Any) -> None:
         logger.info("Memory pre-screen skip vetoed by a model signal (thread=%s)", thread_id)
 
 
-def _collect_host_hooks(*, extensions: LoadedExtensions | None = None, weak_extensions: bool = False) -> dict[str, Any]:
+def _collect_host_hooks(*, extensions: LoadedExtensions | None = None, weak_extensions: bool = False, memory_enabled: bool | None = None) -> dict[str, Any]:
     """Provide host hook callables for backends to consume in ``from_config``.
 
     The factory is a hook *provider*; each backend's ``from_config`` is the
@@ -1218,15 +1221,22 @@ def _collect_host_hooks(*, extensions: LoadedExtensions | None = None, weak_exte
     extraction path byte-identical to a deployment without the feature. A
     configured-but-unusable judge fails *here* (agent build time) rather than
     silently degrading on the first batch: it can decide whether a call happens,
-    so a half-configured one must not run.
+    so a half-configured one must not run. ``memory_enabled`` mirrors the host
+    ``memory.enabled`` gate so backends with durable startup work (DeerMem's
+    pending pre-compaction replay) keep it dormant while disabled.
     """
     from deerflow.projects.memory import prepare_project_extraction
-    from deerflow.projects.rule_proposals import merge_project_captures
+    from deerflow.projects.rule_proposals import export_queue_capture, merge_project_captures, restore_queue_capture
     from deerflow.trace_context import ensure_trace_context
 
+    if memory_enabled is None:
+        memory_enabled = get_memory_config().enabled
     return {
+        "memory_enabled": memory_enabled,
         "project_memory": prepare_project_extraction,
         "merge_queue_messages": merge_project_captures,
+        "export_queue_capture": export_queue_capture,
+        "restore_queue_capture": restore_queue_capture,
         "callbacks": LangfuseMemoryCallbacks(extensions=extensions, weak_extensions=True) if weak_extensions and extensions is not None else LangfuseMemoryCallbacks(extensions=extensions),
         "should_keep_hidden_message": _host_default_should_keep_hidden_message,
         "trace_context_manager": ensure_trace_context,
@@ -1374,6 +1384,26 @@ def _refresh_judge_for_reloaded_config(manager: MemoryManager) -> None:
     logger.info("Memory judge refreshed after a memory judging-config change")
 
 
+def _refresh_memory_enabled_for_reloaded_config(manager: MemoryManager) -> None:
+    """Apply a hot-reloaded host memory.enabled gate to the cached manager."""
+    global _memory_enabled_state
+    enabled = get_memory_config().enabled
+    with _manager_lock:
+        if _memory_enabled_state is None or enabled == _memory_enabled_state:
+            return
+        previous = _memory_enabled_state
+        _memory_enabled_state = enabled
+    refresh = getattr(manager, "refresh_memory_enabled", None)
+    if not callable(refresh):
+        return
+    try:
+        refresh(enabled)
+    except Exception:
+        logger.exception("Failed to refresh the memory enablement gate")
+        with _manager_lock:
+            _memory_enabled_state = previous
+
+
 def resolve_deermem_storage_path(backend_config: Mapping[str, Any]) -> str:
     """Return the absolute DeerMem data root the host injects for ``backend_config``.
 
@@ -1407,7 +1437,7 @@ def get_memory_manager(*, extensions: LoadedExtensions | None = None) -> MemoryM
     re-resolves against the new snapshot so independent apps/tests never leak
     extension backends across snapshots.
     """
-    global _memory_manager, _memory_manager_extensions, _memory_judge_signature
+    global _memory_manager, _memory_manager_extensions, _memory_judge_signature, _memory_enabled_state
     from deerflow.extensions import get_agent_build_extensions, get_loaded_extensions
 
     # deer-flow is multi-threaded: memory injection runs via asyncio.to_thread,
@@ -1454,7 +1484,7 @@ def get_memory_manager(*, extensions: LoadedExtensions | None = None) -> MemoryM
                     # built-in process singletons leave extensions=None so callbacks observe
                     # deferred Gateway extension publication dynamically once startup commits.
                     callback_extensions = target_extensions if (is_isolated_snapshot or ext_source is not None) else None
-                    host_hooks = _collect_host_hooks(extensions=callback_extensions, weak_extensions=is_isolated_snapshot)
+                    host_hooks = _collect_host_hooks(extensions=callback_extensions, weak_extensions=is_isolated_snapshot, memory_enabled=cfg.enabled)
                     # ``mode`` mirrors host MemoryConfig.mode so the invariant validator
                     # (mode=="tool" requires search) can fire on the factory path too.
                     if ext_source is not None:
@@ -1481,6 +1511,7 @@ def get_memory_manager(*, extensions: LoadedExtensions | None = None) -> MemoryM
 
                     signature = _judging_config_signature(cfg)
                     setattr(instance, "_judge_signature", signature)
+                    _memory_enabled_state = cfg.enabled
 
                     if is_isolated_snapshot:
                         for dead_key in [k for k, entry in list(_snapshot_memory_managers.items()) if entry.snapshot_ref() is None]:
@@ -1523,6 +1554,7 @@ def get_memory_manager(*, extensions: LoadedExtensions | None = None) -> MemoryM
     if created is not None:
         return created
     _refresh_judge_for_reloaded_config(cached)
+    _refresh_memory_enabled_for_reloaded_config(cached)
     return cached
 
 
@@ -1724,7 +1756,7 @@ def reset_memory_manager() -> None:
     retain or reuse manager references obtained before a reset; intended for
     tests or controlled runtime switches with no active references.
     """
-    global _memory_manager, _memory_manager_extensions, _backends_cache, _memory_judge_signature
+    global _memory_manager, _memory_manager_extensions, _backends_cache, _memory_judge_signature, _memory_enabled_state
     detached: list[MemoryManager] = []
     with _manager_lock:
         _lock_state.depth = getattr(_lock_state, "depth", 0) + 1
@@ -1739,6 +1771,7 @@ def reset_memory_manager() -> None:
             _snapshot_memory_managers.clear()
             _backends_cache = None
             _memory_judge_signature = None
+            _memory_enabled_state = None
         finally:
             _lock_state.depth -= 1
             if _lock_state.depth == 0 and _pending_closes:
