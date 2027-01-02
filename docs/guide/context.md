@@ -206,6 +206,8 @@ DeepSeek `web_search` records only the HTTP status code in the tool artifact whe
 
 For You.com `web_search`, the agent uses the HTTP status code alone to classify API failures such as invalid credentials (401), rate limits (429) and temporary outages (503). Errors without an HTTP response carry no status artifact. Direct calls still return the same JSON string.
 
+For SearXNG `web_search`, a non-2xx response records only the HTTP status code in the tool artifact, so the agent can classify authentication failures (401/403), rate limits (429) and temporary outages (503). Errors without an HTTP response, a malformed 2xx payload and a successful search carry no status artifact. Direct calls still return the same JSON string.
+
 For a 4xx or 5xx response from BytePlus InfoQuest, `web_search`, `web_fetch`, and `image_search` record only the HTTP status code in the tool artifact. Empty search results, malformed 2xx payloads, and non-HTTP errors carry no HTTP status artifact.
 
 File reads report actual failures and truncation at the producer; producer-stamped successful reads preserve document examples, including text beginning with `Error:`.
