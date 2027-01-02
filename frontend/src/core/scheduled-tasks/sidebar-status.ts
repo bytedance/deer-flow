@@ -131,7 +131,9 @@ export function indexSidebarSchedules(tasks: readonly ScheduledTask[]) {
       id: task.id,
       run,
       // Task edits should not revive a dismissed occurrence result.
-      revision: `schedule:${task.id}:${task.last_run_id ?? task.last_run_at ?? task.latest_occurrence_created_at ?? task.updated_at}`,
+      // A queued occurrence that never launched has no run of its own, so
+      // its revision follows the occurrence, not the previous launch.
+      revision: `schedule:${task.id}:${run?.id ?? task.latest_occurrence_created_at ?? task.last_run_at ?? task.updated_at}`,
     };
     const targets = [
       task.origin_thread_id,

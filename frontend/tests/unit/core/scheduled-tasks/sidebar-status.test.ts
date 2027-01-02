@@ -108,6 +108,28 @@ describe("sidebar schedule markers", () => {
     ).toBe("completed");
     expect(resolveSidebarStatus(null, marker).state).toBe("failed");
   });
+  it("gives a queued occurrence that never launched its own revision", () => {
+    const before = task({
+      latest_occurrence_status: "failed",
+      latest_occurrence_created_at: "2027-01-01T09:00:00Z",
+      last_run_id: "launched-run-1",
+      last_run_at: "2027-01-01T09:01:00Z",
+      updated_at: "2027-01-01T09:02:00Z",
+      run_count: 1,
+    });
+    const expired = {
+      ...before,
+      latest_occurrence_created_at: "2027-01-01T10:00:00Z",
+      updated_at: "2027-01-01T10:02:00Z",
+      last_error: "scheduled task queue wait timeout exceeded",
+    };
+    expect(markerFor([expired])?.run).toBeNull();
+    expect(markerFor([expired])?.revision).not.toBe(
+      markerFor([before])?.revision,
+    );
+    const renamed = { ...expired, title: "New title" };
+    expect(markerFor([renamed])?.revision).toBe(markerFor([expired])?.revision);
+  });
   it("binds the setup marker to creator and reuse threads, never to past fresh run chats", () => {
     const { byThread } = indexSidebarSchedules([
       task({
