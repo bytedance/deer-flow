@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+from collections import OrderedDict, defaultdict, namedtuple
 from copy import deepcopy
 from dataclasses import FrozenInstanceError
 from pathlib import Path
@@ -383,11 +384,44 @@ def test_native_construction_and_events_own_their_payloads():
     with pytest.raises(ValueError, match="role.*type"):
         native.CustomMessage(content="missing-identity")
 
-    # Nested read-only mappings (MappingProxyType) are normalized into owned dicts.
+    # Nested read-only mappings (MappingProxyType) are normalized into owned dicts
+    # while sibling container subclasses keep their types.
     inner = {"count": 1}
-    proxied = native.AssistantMessage(content="hi", additional_kwargs={"nested": MappingProxyType(inner)})
+    sibling_dd = defaultdict(list, {"k": [1]})
+    proxied = native.AssistantMessage(content="hi", additional_kwargs={"nested": MappingProxyType(inner), "dd": sibling_dd})
     inner["count"] = 2
-    assert proxied.additional_kwargs == {"nested": {"count": 1}}
+    sibling_dd["k"].append(9)
+    assert proxied.additional_kwargs["nested"] == {"count": 1}
+    assert type(proxied.additional_kwargs["dd"]) is defaultdict
+    assert proxied.additional_kwargs["dd"].default_factory is list
+    assert proxied.additional_kwargs["dd"]["k"] == [1]
+
+    # Frozenset members are deep-copied so caller mutations never leak into snapshots or events.
+    class _MutableMember:
+        def __init__(self, items: list[int]) -> None:
+            self.items = items
+
+    member = _MutableMember([1, 2])
+    with_frozenset = native.AssistantMessage(content="hi", additional_kwargs={"members": frozenset([member])})
+    completed = native.MessageComplete(with_frozenset)
+    member.items.append(3)
+    assert next(iter(with_frozenset.additional_kwargs["members"])).items == [1, 2]
+    assert next(iter(completed.message.additional_kwargs["members"])).items == [1, 2]
+
+    # Opaque tool artifacts preserve container subclasses across construction and codec round-trip.
+    _ArtifactPair = namedtuple("_ArtifactPair", ["label", "entries"])
+    dd_artifact = defaultdict(list, {"rows": [1]})
+    od_artifact = OrderedDict([("second", [2]), ("first", [1])])
+    nt_artifact = _ArtifactPair("summary", [3])
+    subclass_tool = native.ToolMessage(tool_call_id="c1", artifact=(dd_artifact, od_artifact, nt_artifact))
+    dd_artifact["rows"].append(99)
+    od_artifact["second"].append(99)
+    nt_artifact.entries.append(99)
+    for checked in (subclass_tool, from_langchain_message(to_langchain_message(subclass_tool))):
+        dd_out, od_out, nt_out = checked.artifact
+        assert type(dd_out) is defaultdict and dd_out.default_factory is list and dd_out["rows"] == [1]
+        assert type(od_out) is OrderedDict and list(od_out.keys()) == ["second", "first"] and od_out["second"] == [2]
+        assert type(nt_out) is _ArtifactPair and nt_out.label == "summary" and nt_out.entries == [3]
 
     # Converted snapshots round-trip cleanly through LangGraph's checkpointer serializer.
     serde = JsonPlusSerializer()

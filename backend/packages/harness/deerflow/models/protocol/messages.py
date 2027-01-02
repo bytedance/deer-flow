@@ -8,23 +8,74 @@ a provider's working copy independent of conversation history.
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field, fields
+from types import MappingProxyType
 from typing import Any, Literal
 
 type Metadata = Mapping[str, Any]
 
+_ATOMIC_TYPES = (str, bytes, int, float, bool, type(None))
+
+
+def _copy_with_mapping_proxies(value: Any, memo: dict[int, Any]) -> Any:
+    value_type = type(value)
+    if value_type in _ATOMIC_TYPES:
+        return value
+    obj_id = id(value)
+    if obj_id in memo:
+        return memo[obj_id]
+    if value_type is MappingProxyType or value_type is dict:
+        copied: dict[Any, Any] = {}
+        memo[obj_id] = copied
+        for key, item in value.items():
+            copied[_copy_with_mapping_proxies(key, memo)] = _copy_with_mapping_proxies(item, memo)
+        return copied
+    if value_type is list:
+        copied_list: list[Any] = []
+        memo[obj_id] = copied_list
+        copied_list.extend(_copy_with_mapping_proxies(item, memo) for item in value)
+        return copied_list
+    if value_type is tuple:
+        copied_items = [_copy_with_mapping_proxies(item, memo) for item in value]
+        if obj_id in memo:
+            return memo[obj_id]
+        copied_tuple = tuple(copied_items)
+        memo[obj_id] = copied_tuple
+        return copied_tuple
+    if value_type is set:
+        copied_set: set[Any] = set()
+        memo[obj_id] = copied_set
+        for item in value:
+            copied_set.add(_copy_with_mapping_proxies(item, memo))
+        return copied_set
+    if value_type is frozenset:
+        copied_frozenset = frozenset(_copy_with_mapping_proxies(item, memo) for item in value)
+        memo[obj_id] = copied_frozenset
+        return copied_frozenset
+    submemo = dict(memo)
+    try:
+        copied_value = deepcopy(value, submemo)
+    except TypeError:
+        if isinstance(value, Mapping) and not isinstance(value, dict):
+            copied = {}
+            memo[obj_id] = copied
+            for key, item in value.items():
+                copied[_copy_with_mapping_proxies(key, memo)] = _copy_with_mapping_proxies(item, memo)
+            return copied
+        raise
+    submemo.pop(id(submemo), None)
+    memo.update(submemo)
+    return copied_value
+
 
 def _copy_value(value: Any) -> Any:
-    if isinstance(value, (str, bytes, int, float, bool, type(None), frozenset)):
+    if type(value) in _ATOMIC_TYPES:
         return value
-    if isinstance(value, Mapping):
-        return {key: _copy_value(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_copy_value(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_copy_value(item) for item in value)
-    if isinstance(value, _Snapshot):
-        return type(value)(**{item.name: getattr(value, item.name) for item in fields(value)})
-    return deepcopy(value)
+    if type(value) is not MappingProxyType:
+        try:
+            return deepcopy(value)
+        except TypeError:
+            pass
+    return _copy_with_mapping_proxies(value, {})
 
 
 @dataclass(frozen=True, slots=True)
