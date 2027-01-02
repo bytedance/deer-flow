@@ -1,4 +1,4 @@
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Annotated
 
 from langchain.tools import InjectedToolCallId, tool
@@ -83,7 +83,7 @@ def _normalize_presented_filepath(
     except ValueError as exc:
         raise ValueError(f"Only files in {OUTPUTS_VIRTUAL_PREFIX} can be presented: {filepath}") from exc
 
-    return f"{OUTPUTS_VIRTUAL_PREFIX}/{relative_path.as_posix()}"
+    return (PurePosixPath(OUTPUTS_VIRTUAL_PREFIX) / relative_path).as_posix()
 
 
 @tool("present_files", parse_docstring=True)
