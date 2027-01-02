@@ -251,6 +251,106 @@ def test_json_export_converts_nested_values_like_top_level_values(
     assert json.dumps(exported) == json.dumps([{"value": expected}])
 
 
+def test_json_export_preserves_distinct_nanosecond_timestamps(analysis, tmp_path):
+    output = tmp_path / "result.json"
+    sql = """
+        SELECT id, event_time, check_ns
+        FROM (VALUES
+            (1, TIMESTAMP_NS '1970-01-01 00:00:00.123456001', 123456001),
+            (2, TIMESTAMP_NS '1970-01-01 00:00:00.123456999', 123456999)
+        ) AS events(id, event_time, check_ns)
+        ORDER BY id
+    """
+    with duckdb.connect() as con:
+        analysis["action_query"](con, sql, {}, str(output))
+
+    assert json.loads(output.read_text(encoding="utf-8")) == [
+        {
+            "id": 1,
+            "event_time": "1970-01-01T00:00:00.123456001",
+            "check_ns": 123456001,
+        },
+        {
+            "id": 2,
+            "event_time": "1970-01-01T00:00:00.123456999",
+            "check_ns": 123456999,
+        },
+    ]
+
+
+def test_json_export_rejects_timestamp_ns_in_nonrelation_dml(
+    analysis, tmp_path, monkeypatch
+):
+    scope = analysis["action_query"].__globals__
+    monkeypatch.setitem(scope, "_DUCKDB_COMMAND_RELATIONS", False)
+    monkeypatch.setitem(scope, "_duckdb_extract_statements", None)
+    output = tmp_path / "result.json"
+    with duckdb.connect() as con:
+        con.execute("CREATE TEMP TABLE events (id INTEGER, event_time TIMESTAMP_NS)")
+        with pytest.raises(
+            ValueError, match="TIMESTAMP_NS precision.*CAST.*epoch_ns"
+        ):
+            analysis["action_query"](
+                con,
+                "INSERT INTO events VALUES "
+                "(1, TIMESTAMP_NS '1970-01-01 00:00:00.123456001') "
+                "RETURNING id, event_time",
+                {},
+                str(output),
+            )
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        (
+            "[TIMESTAMP_NS '1970-01-01 00:00:00.123456001', "
+            "TIMESTAMP_NS '1970-01-01 00:00:00.123456999']",
+            [
+                "1970-01-01T00:00:00.123456001",
+                "1970-01-01T00:00:00.123456999",
+            ],
+        ),
+        (
+            "struct_pack(event_time := "
+            "TIMESTAMP_NS '1970-01-01 00:00:00.123456001')",
+            {"event_time": "1970-01-01T00:00:00.123456001"},
+        ),
+        (
+            "map_entries(map("
+            "[TIMESTAMP_NS '1970-01-01 00:00:00.123456001', "
+            "TIMESTAMP_NS '1970-01-01 00:00:00.123456999'], "
+            "['start', 'end']))",
+            [
+                {
+                    "key": "1970-01-01T00:00:00.123456001",
+                    "value": "start",
+                },
+                {
+                    "key": "1970-01-01T00:00:00.123456999",
+                    "value": "end",
+                },
+            ],
+        ),
+        (
+            "TIMESTAMP_NS '1970-01-01 00:00:00'",
+            "1970-01-01T00:00:00",
+        ),
+    ],
+)
+def test_json_export_preserves_nanosecond_timestamps_at_nested_depth(
+    analysis, tmp_path, expression, expected
+):
+    output = tmp_path / "result.json"
+    with duckdb.connect() as con:
+        analysis["action_query"](
+            con, f"SELECT {expression} AS value", {}, str(output)
+        )
+
+    assert json.loads(output.read_text(encoding="utf-8")) == [{"value": expected}]
+
+
 @pytest.mark.parametrize(
     "expression",
     [

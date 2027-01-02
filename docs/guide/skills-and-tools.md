@@ -432,8 +432,12 @@ every digit as text.
 JSON exports write DATE, TIME and TIMESTAMP values as ISO 8601 text and BLOB
 values as hex text, also inside lists, structs and maps. A MAP key that is a
 date, timestamp, decimal, or blob is written as its text form, because JSON
-object keys are text. JSON export stops before opening the output file if a MAP
-at any depth has UNION, TIMESTAMP_NS or TIMETZ (TIME WITH TIME ZONE) keys.
+object keys are text. Ordinary `TIMESTAMP_NS` values are cast to ISO text in
+DuckDB before Python fetch conversion, preserving nanosecond digits in nested
+lists, structs and MAP values; `map_entries(<column>)` therefore exports a
+timestamp entry key as a nested ISO string. JSON export stops before opening the
+output file if a MAP at any depth has UNION, TIMESTAMP_NS or TIMETZ (TIME WITH
+TIME ZONE) keys.
 The DuckDB Python client can silently merge distinct keys, such as a DECIMAL
 `1.50` and a DOUBLE `1.5` in a UNION, or the times `12:00+01` and `11:00+00`.
 Ordinary finite DATE and TIMESTAMP MAP keys export normally; when one is
@@ -444,8 +448,9 @@ CAST the keys to one plain type, such as `VARCHAR`, to keep both entries. Two
 keys that would be written as the same JSON text also stop the export. Every
 result-producing statement is checked, including RETURNING and the final
 statement of multi-statement SQL, and ROW columns without a checked MAP keep
-exporting; on DuckDB 1.x non-SELECT results with DATE/TIMESTAMP MAP columns are
-rejected before fetching.
+exporting; on DuckDB 1.x non-SELECT results with DATE/TIMESTAMP MAP columns or
+`TIMESTAMP_NS` values are rejected before fetching because they cannot be
+projected through a result relation.
 
 The **data-analysis** skill preserves each CSV file or Excel sheet when names collide across inputs. [Prepare its Python environment](../../skills/public/data-analysis/SKILL.md#environment-setup) explicitly with DuckDB and openpyxl; missing packages report setup instructions instead of installing themselves during analysis. Use the SQL names printed by `inspect` (such as `report`, `report_1`) for queries and summaries. Its cache follows ordered input basenames and contents, so renaming or reordering inputs rebuilds their table map instead of silently selecting a different source. Cache publication uses complete immutable generations: import writers close before their database and table map become visible together, so overlapping processes can read the same snapshot. Interrupted private builds are removed and damaged entries rebuild; legacy flat caches rebuild once. Complete generations remain available to active readers, so stop analyses before manually clearing `.data-analysis-cache/`. Automatic cache garbage collection is not provided. Quoted original names also resolve without rewriting query text; apostrophes in upload paths and double quotes in column names are preserved through loading, inspection, queries, and summaries. CSV, JSON, and Markdown exports accept bare filenames such as `report.csv` in the current working directory as well as nested relative and absolute paths.
 

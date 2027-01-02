@@ -172,6 +172,13 @@ values as hex text, also inside lists, structs and maps. JSON object keys are
 text, so a MAP key that is a date, timestamp, decimal, or blob is written as its
 text form, for example `{"2024-01-02": 1}`.
 
+Ordinary `TIMESTAMP_NS` values are converted to ISO text in DuckDB before the
+Python client fetch, preserving digits beyond microseconds (for example
+`1970-01-01T00:00:00.123456001`). The same conversion applies inside lists,
+structs, and MAP values. A `MAP` key is still subject to the merge check below;
+`map_entries(<column>)` returns a list of key/value structs, so a timestamp
+entry key is then exported as a nested ISO string instead of a JSON object key.
+
 JSON export stops before opening the output file if a MAP at any depth has
 UNION, TIMESTAMP_NS or TIMETZ (TIME WITH TIME ZONE) keys. The DuckDB Python
 client can silently merge distinct keys, such as a DECIMAL `1.50` and a DOUBLE
@@ -186,7 +193,9 @@ written as the same JSON text also stop the export. Every result-producing
 statement is checked, including `INSERT`/`UPDATE`/`DELETE ... RETURNING` and the
 final statement of multi-statement SQL; unrelated ROW columns without a checked
 MAP keep exporting. On DuckDB 1.x, non-SELECT results with DATE/TIMESTAMP MAP
-columns are rejected before fetching.
+columns or `TIMESTAMP_NS` values are rejected before fetching because they cannot
+be projected through a result relation; cast the values to `VARCHAR` or use
+`epoch_ns` in SQL.
 
 ### Parameters
 
