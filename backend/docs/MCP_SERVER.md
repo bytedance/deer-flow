@@ -394,7 +394,10 @@ agent-level allow/deny policy for hard restrictions. When deferred schemas are e
 - `routing.mode`: `off` disables hints; `prefer` emits hints.
 - `routing.priority`: `0` to `100`; higher-priority hints are rendered first.
   This ordering does not select or authorize tools.
-- routing.keywords: operator-authored capability descriptions for advisory hints. They are not matched against conversation text to select a tool or infer user intent. Empty keywords emit no hint line.
+- `routing.keywords`: operator-authored capability descriptions for advisory hints.
+  DeerFlow trims surrounding whitespace and skips blank keywords. If none remain,
+  the tool has no hint. Keywords are not matched against conversation text to
+  select a tool or infer user intent.
 - `tools.<original_tool_name>.routing`: overrides only the fields explicitly
   set for that tool. The key is the MCP server's original tool name, before the
   `<server>_` prefix added for model binding. If the server-level
