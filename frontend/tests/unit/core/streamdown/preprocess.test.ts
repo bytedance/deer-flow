@@ -103,6 +103,23 @@ test("capMarkdownNesting caps both blockquote and list nesting", () => {
   expect(/^[ \t]*/.exec(lines[1]!)![0].length).toBe(200);
 });
 
+test("currency detection skips code, escaped prices and explicit math", () => {
+  const input = [
+    "`$5 and $10` or \\$5 and \\$10",
+    "~~~",
+    "$5 and $10",
+    "~~~",
+    "    $5 and $10",
+    "$$",
+    String.raw`\text{\$5 and \$10}`,
+    "$$",
+    String.raw`\(2 + 2\) and $5$`,
+  ].join("\n");
+  expect(normalizeStreamdownMathMarkdown(input)).toBe(
+    input.replace(String.raw`\(2 + 2\)`, () => "$2 + 2$"),
+  );
+});
+
 test("normalizeStreamdownMathMarkdown converts inline math delimiters", () => {
   expect(
     normalizeStreamdownMathMarkdown("Given \\(x\\), compute \\(x^2\\)."),
