@@ -155,6 +155,8 @@ ensure_env_files() {
 # `environment:` entries (defaulting to nginx and to empty) outrank the same keys
 # loaded through env_file and would replace the operator's values. An empty
 # PROVISIONER_API_KEY makes the provisioner reject every /api/* request.
+# The DooD overlay also consumes DEER_FLOW_TOOL_OUTPUT_OWNER_UID; it defaults
+# only when unset, so an explicit empty value must reach interpolation.
 #
 # Compose parses .env itself: a stub project rendered with --env-file reports
 # each value, so `export KEY=value`, `KEY = value`, quotes and inline comments
@@ -172,7 +174,7 @@ load_proxy_env_from_dotenv() {
         return
     fi
 
-    for var in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy AUTH_TRUSTED_PROXIES DEER_FLOW_CREDENTIALS_KEY PROVISIONER_API_KEY; do
+    for var in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy AUTH_TRUSTED_PROXIES DEER_FLOW_CREDENTIALS_KEY PROVISIONER_API_KEY DEER_FLOW_TOOL_OUTPUT_OWNER_UID; do
         # A dotenv entry spells out its key, so a file that never names the key
         # cannot set it, and the common case needs no Compose call.
         if [ -z "${!var+x}" ] && grep -qF -- "$var" "$env_file"; then
@@ -186,6 +188,10 @@ load_proxy_env_from_dotenv() {
     stub=$'services:\n  probe:\n    image: scratch\n    environment:\n'
     for var in "${wanted[@]}"; do
         stub+="      DOTENV_${var}: \${${var}-}"$'\n'
+        if [ "$var" = DEER_FLOW_TOOL_OUTPUT_OWNER_UID ]; then
+            # A commented-out or bare key is not an explicit empty assignment.
+            stub+="      DOTENV_${var}_SET: \${${var}+yes}"$'\n'
+        fi
     done
     if ! rendered="$(printf '%s' "$stub" | "${COMPOSE_BIN[@]}" --env-file "$env_file" --project-directory "$DOCKER_DIR" -f - config --format json 2>&1)"; then
         echo -e "${YELLOW}✗ docker compose could not read $env_file:${NC}" >&2
@@ -193,10 +199,15 @@ load_proxy_env_from_dotenv() {
         exit 1
     fi
 
-    # An empty value stays unexported: the entries these keys feed use `:-` and
-    # `:+`, which treat empty as unset.
+    # Keep the existing empty-as-unset behavior for keys feeding `:-` or `:+`.
+    # The DooD owner mapping uses `-`: export empty only if Compose says it is set.
     for var in "${wanted[@]}"; do
-        if _compose_probe_field "$rendered" "DOTENV_${var}" && [ -n "$_DOTENV_FIELD" ]; then
+        if [ "$var" = DEER_FLOW_TOOL_OUTPUT_OWNER_UID ]; then
+            if ! _compose_probe_field "$rendered" "DOTENV_${var}_SET" || [ "$_DOTENV_FIELD" != yes ]; then
+                continue
+            fi
+        fi
+        if _compose_probe_field "$rendered" "DOTENV_${var}" && { [ -n "$_DOTENV_FIELD" ] || [ "$var" = DEER_FLOW_TOOL_OUTPUT_OWNER_UID ]; }; then
             if ! _decode_compose_json_string "$_DOTENV_FIELD"; then
                 echo -e "${YELLOW}✗ ${var} in $env_file contains a NUL character. Export it in the shell instead.${NC}" >&2
                 exit 1

@@ -22,5 +22,10 @@
 # onto it. DEER_FLOW_DOCKER_SOCKET defaults to /var/run/docker.sock.
 services:
   gateway:
+    environment:
+      # The recommended AIO file API runs as UID 1000. Keep private tool
+      # results readable on the shared mount without widening mode 0600.
+      # Override for a custom AIO image; explicitly empty disables mapping.
+      - DEER_FLOW_TOOL_OUTPUT_OWNER_UID=${DEER_FLOW_TOOL_OUTPUT_OWNER_UID-1000}
     volumes:
       - ${DEER_FLOW_DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
