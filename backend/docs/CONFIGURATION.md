@@ -387,10 +387,10 @@ models:
     max_tokens: 4096
     temperature: 1.0  # MiniMax requires temperature in (0.0, 1.0]
     supports_vision: false  # M2.7 is text-only; M3 supports vision
-  - name: openrouter-gemini-2.5-flash
-    display_name: Gemini 2.5 Flash (OpenRouter)
+  - name: openrouter-gemini-3.8-flash
+    display_name: Gemini 3.8 Flash (OpenRouter)
     use: langchain_openai:ChatOpenAI
-    model: google/gemini-2.5-flash-preview
+    model: google/gemini-3.8-flash
     api_key: $OPENAI_API_KEY
     base_url: https://openrouter.ai/api/v1
 

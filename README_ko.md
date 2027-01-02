@@ -219,10 +219,10 @@ MindIE XML 도구 호출은 [인자 파싱 및 줄바꿈 호환성 가이드](ba
        model: gpt-4o
        api_key: $OPENAI_API_KEY
 
-     - name: openrouter-gemini-2.5-flash
-       display_name: Gemini 2.5 Flash (OpenRouter)
+     - name: openrouter-gemini-3.8-flash
+       display_name: Gemini 3.8 Flash (OpenRouter)
        use: langchain_openai:ChatOpenAI
-       model: google/gemini-2.5-flash-preview
+       model: google/gemini-3.8-flash
        api_key: $OPENROUTER_API_KEY
        base_url: https://openrouter.ai/api/v1
 

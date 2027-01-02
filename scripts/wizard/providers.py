@@ -512,10 +512,11 @@ LLM_PROVIDERS: list[LLMProvider] = [
         display_name="OpenRouter",
         description="OpenAI-compatible gateway with broad model catalog",
         use="langchain_openai:ChatOpenAI",
-        models=["google/gemini-2.5-flash-preview", "openai/gpt-5-mini", "anthropic/claude-sonnet-4"],
-        default_model="google/gemini-2.5-flash-preview",
+        models=["google/gemini-3.8-flash", "openai/gpt-5-mini", "anthropic/claude-sonnet-5.5", "deepseek/deepseek-v4.1-flash"],
+        default_model="google/gemini-3.8-flash",
         env_var="OPENROUTER_API_KEY",
         package="langchain-openai",
+        model_prompt="OpenRouter model ID (any ID from https://openrouter.ai/models)",
         extra_config={
             "base_url": "https://openrouter.ai/api/v1",
             "request_timeout": 600.0,
