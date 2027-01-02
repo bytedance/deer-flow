@@ -12,6 +12,7 @@ from langchain.agents import create_agent
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from pydantic import Field
+from support.symlinks import symlink_or_skip
 
 from app.gateway.services import _normalize_input_messages
 from deerflow.agents.middlewares.uploads_middleware import UploadsMiddleware
@@ -54,7 +55,7 @@ def test_gateway_metadata_keeps_valid_siblings_when_a_filename_is_not_text(uploa
     assert result["messages"][-1].additional_kwargs[ORIGINAL_USER_CONTENT_KEY] == "Read the attachment"
 
 
-@pytest.mark.parametrize("filename", ["bad\x00.md", "../current.md", "/current.md", ".upload-active.part"])
+@pytest.mark.parametrize("filename", ["bad\x00.md", "../current.md", "/current.md", ".upload-active.part", ".", ".."])
 @pytest.mark.parametrize("check_disk", [True, False])
 def test_unusable_filename_is_skipped_before_filesystem_access(upload_context, monkeypatch, filename, check_disk):
     middleware, directory, _context = upload_context
@@ -69,6 +70,24 @@ def test_unusable_filename_is_skipped_before_filesystem_access(upload_context, m
     files = [{"filename": filename}, {"filename": "current.md"}]
     result = middleware._files_from_kwargs(_gateway_message(files), directory if check_disk else None)
     assert [file["filename"] for file in result] == ["current.md"]
+
+
+def test_symlinks_in_uploads_dir_are_not_admitted_or_rendered(upload_context, tmp_path):
+    middleware, directory, context = upload_context
+    outside = tmp_path / "outside.md"
+    outside.write_text("# Host secret\n\nTOP SECRET", encoding="utf-8")
+    for name, target in {"external-link.md": outside, "sibling-link.md": directory / "historical.md"}.items():
+        symlink_or_skip(directory / name, target)
+
+    message = _gateway_message([{"filename": "external-link.md"}, {"filename": "sibling-link.md"}, {"filename": "current.md"}])
+    assert [file["filename"] for file in middleware._files_from_kwargs(message, directory)] == ["current.md"]
+
+    result = middleware.before_agent({"messages": [message]}, SimpleNamespace(context=context))
+    assert [file["filename"] for file in result["uploaded_files"]] == ["current.md"]
+    rendered = message_content_to_text(result["messages"][-1].content)
+    assert "<current_uploads>" in rendered
+    assert "Current document" in rendered
+    assert all(text not in rendered for text in ("external-link.md", "sibling-link.md", "Host secret", "TOP SECRET", "Historical document"))
 
 
 @pytest.mark.parametrize("size", [10**400, "1" + "0" * 400, 10**4000], ids=["integer", "numeric-string", "long-integer"])

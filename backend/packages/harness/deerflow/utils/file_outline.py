@@ -7,8 +7,11 @@ the middleware and the ``list_uploaded_files`` tool can use the same code.
 from __future__ import annotations
 
 import logging
+import os
 import re
+import stat
 from pathlib import Path
+from typing import TextIO
 
 from deerflow.uploads.companions import resolve_companion
 
@@ -100,6 +103,21 @@ def _truncate_outline_text(text: str, max_chars: int) -> str:
     return text[: max_chars - len(_TRUNCATION_MARKER)].rstrip() + _TRUNCATION_MARKER
 
 
+def _open_regular_text_file(path: Path) -> TextIO:
+    if path.is_symlink():
+        raise OSError(f"Refusing to follow symlink: {path}")
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        raise OSError(f"Refusing to read non-regular file: {path}")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"Refusing to read non-regular file: {path}")
+        return os.fdopen(fd, "r", encoding="utf-8-sig")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def extract_outline(md_path: Path) -> list[dict]:
     """Extract document outline (headings) from a Markdown file.
 
@@ -133,7 +151,7 @@ def extract_outline(md_path: Path) -> list[dict]:
     fence_length = 0
     in_html_comment = False
     try:
-        with md_path.open(encoding="utf-8-sig") as f:
+        with _open_regular_text_file(md_path) as f:
             for lineno, line in enumerate(f, 1):
                 if in_html_comment:
                     in_html_comment = "-->" not in line
@@ -208,7 +226,7 @@ def extract_outline_for_file(file_path: Path) -> tuple[list[dict], list[str]]:
           Empty when outline is non-empty (no fallback needed).
     """
     md_path = file_path if file_path.suffix.lower() == ".md" else resolve_companion(file_path)
-    if md_path is None or not md_path.is_file():
+    if md_path is None or md_path.is_symlink() or not md_path.is_file():
         return [], []
 
     outline = extract_outline(md_path)
@@ -220,7 +238,7 @@ def extract_outline_for_file(file_path: Path) -> tuple[list[dict], list[str]]:
     preview: list[str] = []
     remaining_chars = _OUTLINE_PREVIEW_MAX_CHARS
     try:
-        with md_path.open(encoding="utf-8-sig") as f:
+        with _open_regular_text_file(md_path) as f:
             for line in f:
                 stripped = line.strip()
                 if stripped:

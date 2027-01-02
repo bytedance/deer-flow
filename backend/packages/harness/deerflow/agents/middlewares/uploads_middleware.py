@@ -208,6 +208,7 @@ class UploadsMiddleware(AgentMiddleware[UploadsMiddlewareState]):
             return None
 
         files = []
+        resolved_uploads_dir: Path | None = None
         for f in kwargs_files:
             if not isinstance(f, dict):
                 continue
@@ -216,10 +217,16 @@ class UploadsMiddleware(AgentMiddleware[UploadsMiddlewareState]):
                 continue
             try:
                 file_path = Path(filename)
-                if file_path.name != filename or is_upload_staging_file(filename):
+                if filename in {".", ".."} or file_path.name != filename or is_upload_staging_file(filename):
                     continue
-                if uploads_dir is not None and not (uploads_dir / filename).is_file():
-                    continue
+                if uploads_dir is not None:
+                    if resolved_uploads_dir is None:
+                        resolved_uploads_dir = uploads_dir.resolve()
+                    candidate = uploads_dir / filename
+                    if candidate.is_symlink() or not candidate.is_file():
+                        continue
+                    if not candidate.resolve(strict=True).is_relative_to(resolved_uploads_dir):
+                        continue
             except (OSError, ValueError) as error:
                 # Invalid references and unavailable entries are per-file
                 # failures; they must not suppress valid sibling uploads.

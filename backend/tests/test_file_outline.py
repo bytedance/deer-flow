@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from support.symlinks import symlink_or_skip
 
 from deerflow.uploads.companions import register_companion
 from deerflow.utils.file_outline import MAX_OUTLINE_ENTRIES, extract_outline, extract_outline_for_file
@@ -517,3 +518,16 @@ def test_exact_fit_preview_stops_before_following_content(tmp_path: Path) -> Non
     # budget stops the preview, just like reaching its five-line limit.
     assert extract_outline_for_file(document) == ([], ["Z" * 2000])
     assert document.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("content", ["# Top Secret\n\nSecret body\n", "Top secret preview line\n"], ids=["headings", "preview"])
+def test_symlinked_markdown_never_leaks_target_content(tmp_path: Path, content: str) -> None:
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    target = tmp_path / "outside.md"
+    target.write_text(content, encoding="utf-8")
+    link = uploads / "linked.md"
+    symlink_or_skip(link, target)
+
+    assert extract_outline(link) == []
+    assert extract_outline_for_file(link) == ([], [])
