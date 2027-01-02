@@ -108,6 +108,7 @@ def test_committed_manifest_matches_schema_and_strict_parser() -> None:
         "sha256:f86a5c9a3339ae90ffd59635201d09f2c8019dc35b72e517228d31d6b3e1912c",
         "sha256:bd7bc409540265f91eac3f2c82e104b6db0e0aeb12b3aa7ef4d79116cff8791b",
         "sha256:9de295d782b3d8e88b03c2489ea2bac64c894bab1f88302ce68b8fc61f72c535",
+        "sha256:fef076491f15ca25211959aa540a9df2ecc8e131eef93b2eec580902fd76cfb4",
     )
 
 
