@@ -898,10 +898,6 @@ def _task_result_command(
     knowledge_sources: list[dict] | None = None,
 ) -> Command:
     content, metadata_error = format_subagent_result_message(status, result=result, error=error, stop_reason=stop_reason)
-    if acceptance_verdict is not None:
-        # RFC #4651 PR4: the rendered checklist rides the model-visible result
-        # text; metadata carries the structured verdict for the ledger/judge.
-        content = f"{content}\n\n{render_acceptance_section(acceptance_verdict)}"
     artifact = cited_source_artifact(source_messages or [], content, include_omissions=True)
     if knowledge_sources:
         from deerflow.knowledge.sources import forward_sources
@@ -912,6 +908,10 @@ def _task_result_command(
         else:
             # Preserve the native RAGFlow envelope for existing history and batch readers.
             artifact = {**artifact, "retrieval_sources": unified_artifact["knowledge_sources"], "knowledge_sources_version": 1}
+    if acceptance_verdict is not None:
+        # Keep the checklist last, after any cited evidence. The goal evaluator
+        # requires an exact visible suffix before it can shorten the report.
+        content = f"{content}\n\n{render_acceptance_section(acceptance_verdict)}"
     return Command(
         update={
             "messages": [

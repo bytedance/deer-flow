@@ -319,6 +319,11 @@ def _shorten_checked_task(message: Any, text: str) -> str:
         keep -= max(0, overflow)
         if keep >= minimum:
             return report[:keep] + marker + tail
+        # Removing an escaped character can save more than one. Check the
+        # shortest allowed prefix before giving up the checklist details.
+        candidate = report[:minimum] + marker + tail
+        if len(_json_inline(candidate)) <= escaped_budget:
+            return candidate
     return text
 
 

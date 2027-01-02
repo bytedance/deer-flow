@@ -130,20 +130,31 @@ def test_format_visible_conversation_shortens_tool_arguments_and_results():
     assert f"[{5000 - goal.MAX_GOAL_TOOL_STEP_CHARS} more chars]" in formatted
 
 
-def _checked_export(tmp_path, criteria, report="Exported sales.csv. " * 45):
+def _checked_export(tmp_path, criteria, report="Exported sales.csv. " * 45, *, column="gross_amt", source=None):
+    from deerflow.knowledge.sources import citation
     from deerflow.subagents.acceptance_checks import check_acceptance_criteria
     from deerflow.tools.builtins.task_tool import _task_result_command
 
-    (tmp_path / "sales.csv").write_text("region,gross_amt\nEast,12\n", encoding="utf-8")
+    (tmp_path / "sales.csv").write_text(f"region,{column}\nEast,12\n", encoding="utf-8")
     verdict = check_acceptance_criteria(criteria, runtime=SimpleNamespace(state={"sandbox": {"sandbox_id": "local"}}), thread_data={"workspace_path": str(tmp_path)})
-    return _task_result_command(tool_call_id="export", status="completed", result=report, acceptance_verdict=verdict).update["messages"][0]
+    sources = None
+    if source is not None:
+        report = f"{citation(source)} {report}"
+        sources = [source.model_dump(mode="json", exclude_none=True)]
+    return _task_result_command(tool_call_id="export", status="completed", result=report, acceptance_verdict=verdict, knowledge_sources=sources).update["messages"][0]
 
 
-@pytest.mark.parametrize(("column", "outcome"), [("gross_amt", "[holds]"), ("net_sales", "[does not hold]")])
-def test_evaluator_sees_the_csv_check_after_a_long_task_report(tmp_path, column, outcome):
-    criteria = [f'file:sales.csv csv-columns:["region","{column}"]']
+@pytest.mark.parametrize("cited", [False, True], ids=["plain", "cited"])
+@pytest.mark.parametrize(("column", "outcome"), [("net_sales", "[holds]"), ("gross_amt", "[does not hold]")])
+def test_evaluator_sees_the_csv_check_after_a_long_task_report(tmp_path, column, outcome, cited):
+    from deerflow.knowledge.contract import KnowledgeSource
+    from deerflow.knowledge.sources import sources_from_messages
+
+    criteria = ['file:sales.csv csv-columns:["region","net_sales"]']
+    source = KnowledgeSource(provider="demo", title="Export guide", excerpt="Group sales by region.") if cited else None
+    result = _checked_export(tmp_path, criteria, column=column, source=source)
     call = AIMessage(content="", tool_calls=[{"name": "task", "args": {"acceptance_criteria": criteria}, "id": "export"}])
-    messages = [HumanMessage(content="Export sales."), call, _checked_export(tmp_path, criteria), AIMessage(content="Export ready.")]
+    messages = [HumanMessage(content="Export sales."), call, result, AIMessage(content="Export ready.")]
     model = SimpleNamespace(ainvoke=AsyncMock(return_value=AIMessage(content='{"satisfied": false, "reason": "Checking", "evidence_summary": ""}')))
 
     asyncio.run(goal.evaluate_goal_completion(goal.build_goal_state("Export sales."), messages, model=model))
@@ -151,8 +162,11 @@ def test_evaluator_sees_the_csv_check_after_a_long_task_report(tmp_path, column,
     system, evidence = model.ainvoke.await_args.args[0]
     line = next(line for line in evidence.content.splitlines() if line.startswith("Tool result (task):"))
     assert "Exported sales.csv" in line and f"{outcome} file:sales.csv" in line
-    assert column in line and "execution evidence only" in line
-    assert column not in system.content
+    assert "net_sales" in line and "execution evidence only" in line
+    assert "net_sales" not in system.content
+    if source is not None:
+        assert sources_from_messages([result]) == [source]
+        assert f"#knowledge-source-{source.id}" in line
 
 
 def _export_result_lines(message):
@@ -181,6 +195,29 @@ def test_goal_reserves_room_for_json_escapes_in_the_visible_checklist(tmp_path):
 
     assert "[UNVERIFIED] Review" in line and "subtotal" in line
     assert len(line) <= len(fallback)
+
+
+@pytest.mark.parametrize(("newline_at", "full"), [(99, False), (100, True), (101, True)])
+def test_goal_keeps_missing_columns_when_the_minimum_report_prefix_fits(tmp_path, newline_at, full):
+    from deerflow.subagents.status_contract import format_subagent_result_message
+
+    # This checklist leaves 101 characters for the report. At offset 100, dropping
+    # just the newline saves two escaped characters and makes the full list fit.
+    criteria = [
+        'file:sales.csv csv-columns:["gross_amt"]',
+        'file:sales.csv csv-columns:["region", "gross_amt"]',
+        'file:sales.csv csv-columns:["gross_amt", "cost", "tax"]',
+    ]
+    prefix, _ = format_subagent_result_message("completed")
+    report = "a" * (newline_at - len(prefix)) + "\n" + "b" * 34
+    message = _checked_export(tmp_path, criteria, report=report)
+    line, fallback = _export_result_lines(message)
+
+    assert len(line) <= len(fallback.partition("... [")[0])
+    if full:
+        assert "cost" in line and "tax" in line
+    else:
+        assert "holds, holds, does not hold" in line
 
 
 @pytest.mark.parametrize("transformed", [False, True])
