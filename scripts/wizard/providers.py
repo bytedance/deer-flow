@@ -542,6 +542,23 @@ LLM_PROVIDERS: list[LLMProvider] = [
         },
     ),
     LLMProvider(
+        name="martllm",
+        display_name="MartLLM",
+        description="OpenAI-compatible API marketplace with many model sellers",
+        use="langchain_openai:ChatOpenAI",
+        models=["deepseek/deepseek-v4.1-flash", "openai/gpt-6.1-sol", "google/gemini-3.1-pro-preview", "moonshotai/kimi-k3"],
+        default_model="deepseek/deepseek-v4.1-flash",
+        env_var="MARTLLM_API_KEY",
+        package="langchain-openai",
+        extra_config={
+            "base_url": "https://api.martllm.com/v1",
+            "request_timeout": 600.0,
+            "max_retries": 2,
+            "max_tokens": 8192,
+            "temperature": 0.7,
+        },
+    ),
+    LLMProvider(
         name="opper",
         display_name="Opper",
         description="EU-hosted AI gateway, 700+ models behind one OpenAI-compatible API",
