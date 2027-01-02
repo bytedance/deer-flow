@@ -7,10 +7,11 @@ import hmac
 import json
 import os
 import stat
+import threading
 import zipfile
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
@@ -35,7 +36,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class AdmittedFileReply:
-    """Host side of ``AdmittedFileInput``. The run start fills in the last two fields."""
+    """Files verified at admission. The run start fills in the last two fields."""
 
     user_id: str
     thread_id: str
@@ -49,12 +50,20 @@ class AdmittedFileReply:
     def attachments(self) -> list[dict]:
         return [{"filename": f.filename, "size": f.size, "path": f.path, "status": "uploaded"} for f in self.files]
 
-    def for_execution(self, user_id: str, thread_id: object, run_id: object) -> AdmittedFileReply | None:
-        """Expose the reply only to the execution it was admitted for."""
-        return self if (user_id, thread_id, run_id) == (self.user_id, self.thread_id, self.run_id) else None
+    @contextmanager
+    def for_invocation(self, user_id: str, thread_id: object, run_id: object) -> Iterator[InvocationFileInput | None]:
+        """Lend the reply to one tool call of the run it was admitted for."""
+        if (user_id, thread_id, run_id) != (self.user_id, self.thread_id, self.run_id):
+            yield None
+            return
+        handle = InvocationFileInput(self.request_id, self.run_id, self.message_id, self.replay, self.files, self)
+        try:
+            yield handle
+        finally:
+            handle._expired.set()
 
-    async def read(self, field: str) -> bytes:
-        file = next((f for f in self.files if f.field == field), None)
+    async def read(self, name: str) -> bytes:
+        file = next((f for f in self.files if f.field == name), None)
         if file is None:
             raise HostCapabilityError("file_field_not_found", "No file was submitted for this field")
         return await run_file_io(self._read, file)
@@ -70,6 +79,30 @@ class AdmittedFileReply:
         except (ValueError, OSError) as exc:
             raise HostCapabilityError("file_input_changed", "The submitted file is unavailable or changed") from exc
         return data
+
+
+@dataclass(frozen=True)
+class InvocationFileInput:
+    """``AdmittedFileInput`` for one tool call. Only the identity outlives the call."""
+
+    request_id: str
+    run_id: str
+    message_id: str
+    replay: bool
+    files: tuple[AdmittedFile, ...]
+    _reply: AdmittedFileReply = field(repr=False)
+    _expired: threading.Event = field(default_factory=threading.Event, repr=False)
+
+    async def read(self, field: str) -> bytes:
+        self._require_active()
+        data = await self._reply.read(field)
+        # A read the handler left running can finish after the call has ended.
+        self._require_active()
+        return data
+
+    def _require_active(self) -> None:
+        if self._expired.is_set():
+            raise HostCapabilityError("file_input_expired", "The tool call that received this file has ended")
 
 
 @contextmanager
