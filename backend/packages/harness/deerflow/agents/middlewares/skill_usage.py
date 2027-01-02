@@ -19,7 +19,7 @@ MAX_SKILL_SNAPSHOT_CHARS = 100_000
 logger = logging.getLogger(__name__)
 
 
-def record_skill_usage(runtime: object, usage: dict | None) -> None:
+def record_skill_usage(runtime: object, usage: dict | None, *, skills_root: str) -> None:
     """Register evidence before the next model callback snapshots canonical history."""
     context = getattr(runtime, "context", None)
     if usage is None or not isinstance(context, dict) or context.get("is_subagent"):
@@ -28,7 +28,7 @@ def record_skill_usage(runtime: object, usage: dict | None) -> None:
     record = getattr(journal, "record_skill_usage", None)
     if callable(record):
         try:
-            record(usage)
+            record(usage, skills_root=skills_root)
         except Exception:
             logger.warning("Failed to record skill usage display snapshot", exc_info=True)
 

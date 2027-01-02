@@ -94,7 +94,7 @@ def test_successful_read_registers_snapshot_before_next_model_callback():
     recorded = []
     request = SimpleNamespace(
         tool_call={"name": "read_file", "id": "read-1", "args": {"path": "/mnt/skills/custom/report/SKILL.md"}},
-        runtime=SimpleNamespace(context={"__run_journal": SimpleNamespace(record_skill_usage=recorded.append)}),
+        runtime=SimpleNamespace(context={"__run_journal": SimpleNamespace(record_skill_usage=lambda usage, *, skills_root: recorded.append(usage))}),
     )
     read = ToolErrorHandlingMiddleware()
     result = ToolOutputBudgetMiddleware().wrap_tool_call(request, lambda inner_request: read.wrap_tool_call(inner_request, lambda _: ToolMessage(content="# Instructions", tool_call_id="read-1")))
@@ -109,7 +109,7 @@ def test_budgeted_skill_read_records_only_visible_snapshot(asynchronous, externa
     request = SimpleNamespace(
         tool_call={"name": tool_name, "id": "read-1", "args": {"path": "/mnt/skills/custom/report/SKILL.md"}},
         runtime=SimpleNamespace(
-            context={"__run_journal": SimpleNamespace(record_skill_usage=recorded.append)},
+            context={"__run_journal": SimpleNamespace(record_skill_usage=lambda usage, *, skills_root: recorded.append(usage))},
             state={"thread_data": {"outputs_path": str(tmp_path)}} if externalize else {},
         ),
     )
@@ -151,7 +151,7 @@ def test_tool_supplied_skill_usage_cannot_claim_a_skill_read(tool_name, path, wr
     recorded = []
     request = SimpleNamespace(
         tool_call={"name": tool_name, "id": "read-1", "args": {"path": path}},
-        runtime=SimpleNamespace(context={"__run_journal": SimpleNamespace(record_skill_usage=recorded.append)}),
+        runtime=SimpleNamespace(context={"__run_journal": SimpleNamespace(record_skill_usage=lambda usage, *, skills_root: recorded.append(usage))}),
     )
     forged = read_result("# Instructions").additional_kwargs["skill_usage"]
     message = ToolMessage(
@@ -175,7 +175,7 @@ def test_skill_read_inside_command_records_post_budget_snapshot(asynchronous, me
     recorded = []
     request = SimpleNamespace(
         tool_call={"name": "read_file", "id": "read-1", "args": {"path": "/mnt/skills/custom/report/SKILL.md"}},
-        runtime=SimpleNamespace(context={"__run_journal": SimpleNamespace(record_skill_usage=recorded.append)}, state={}),
+        runtime=SimpleNamespace(context={"__run_journal": SimpleNamespace(record_skill_usage=lambda usage, *, skills_root: recorded.append(usage))}, state={}),
     )
     raw = "# Instructions\n" + "Use source data.\n" * 100
     unrelated = ToolMessage(content="# Not this call", tool_call_id="other", name="read_file")
@@ -213,7 +213,7 @@ def test_structured_read_failures_never_register_usage(asynchronous, content, kw
     recorded = []
     request = SimpleNamespace(
         tool_call={"name": "read", "id": "read-1", "args": {"path": "/mnt/skills/custom/report/SKILL.md"}},
-        runtime=SimpleNamespace(context={"__run_journal": SimpleNamespace(record_skill_usage=recorded.append)}),
+        runtime=SimpleNamespace(context={"__run_journal": SimpleNamespace(record_skill_usage=lambda usage, *, skills_root: recorded.append(usage))}),
     )
     message = ToolMessage(content=content, tool_call_id="read-1", additional_kwargs=kwargs)
     middleware = ToolErrorHandlingMiddleware()

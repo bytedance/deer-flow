@@ -85,6 +85,7 @@ class _Activation:
     skill_name: str
     category: str
     container_file_path: str
+    skills_root: str
     skill_content: str
     content_hash: str
     remaining_text: str
@@ -347,11 +348,12 @@ class SkillActivationMiddleware(AgentMiddleware):
             # membership denial so the reason is not leaked.
             return _ActivationResolution(failure_message=f"Skill `/{reference.name}` is not available for this agent.")
 
+        skills_root = storage.get_container_root()
         resolved = resolve_slash_skill(
             text,
             skills,
             available_skills=self._available_skills,
-            container_base_path=storage.get_container_root(),
+            container_base_path=skills_root,
         )
         if resolved is None:
             return _ActivationResolution(failure_message=f"Skill `/{reference.name}` could not be resolved.")
@@ -370,6 +372,7 @@ class SkillActivationMiddleware(AgentMiddleware):
                 skill_name=resolved.skill.name,
                 category=str(resolved.skill.category),
                 container_file_path=resolved.container_file_path,
+                skills_root=skills_root,
                 skill_content=skill_content,
                 content_hash=content_hash,
                 remaining_text=resolved.remaining_text,
@@ -583,7 +586,7 @@ Follow this skill before choosing a general workflow. Load supporting resources 
             )
             for item in (activation, *activation.additional_activations):
                 self._record_activation(request, item, hook=hook)
-                record_skill_usage(getattr(request, "runtime", None), self._usage_snapshot(item))
+                record_skill_usage(getattr(request, "runtime", None), self._usage_snapshot(item), skills_root=item.skills_root)
             # Mark this slash message as activated for the run so the tool loop's later
             # model calls skip the redundant re-activation (#3861: one activation call,
             # many follow-up model calls). A new user slash message keys differently and
@@ -622,7 +625,7 @@ Follow this skill before choosing a general workflow. Load supporting resources 
         return build_skill_usage(
             activation.container_file_path,
             activation.skill_content,
-            skills_root=posixpath.dirname(activation.container_file_path),
+            skills_root=activation.skills_root,
             activation="slash",
             name=activation.skill_name,
             category=activation.category,

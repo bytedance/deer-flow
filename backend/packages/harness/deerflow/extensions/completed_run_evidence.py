@@ -140,6 +140,7 @@ class HostCompletedRunEvidenceReader:
             RunRow.evidence_revision,
             RunRow.evidence_upper_seq,
             RunRow.evidence_event_count,
+            RunRow.evidence_skill_observations,
             RunRow.evidence_retention_revision,
             RunRow.lease_expires_at,
         ]
@@ -177,11 +178,20 @@ class HostCompletedRunEvidenceReader:
                 await session.execute(text("BEGIN IMMEDIATE"))
             run = await self._run(session, thread_id, run_id, write=True)
             revision = self.revision_for_run(run)
+            seal = self._seal_state(run)
+            if seal == "sealed":
+                upper, count = run.evidence_upper_seq, run.evidence_event_count
+                if upper is None or count is None:
+                    seal = "partial"
+            observations = tuple(run.evidence_skill_observations or ()) if seal == "sealed" else ()
+            # Older readers cached empty projections under the run revision.
+            # Version only the lookup key so issued refs and mutation fences stay valid.
+            lookup_revision = hashlib.sha256(f"skill-observations-v1:{revision}".encode()).hexdigest() if observations else revision
             existing = await session.scalar(
                 select(CompletedRunSnapshotRow).where(
                     CompletedRunSnapshotRow.run_id == run_id,
                     CompletedRunSnapshotRow.scope_digest == self._scope,
-                    CompletedRunSnapshotRow.evidence_revision == revision,
+                    CompletedRunSnapshotRow.evidence_revision == lookup_revision,
                     CompletedRunSnapshotRow.retention_revision == run.evidence_retention_revision,
                 )
             )
@@ -190,11 +200,6 @@ class HostCompletedRunEvidenceReader:
                 if _size(snap) > limits.max_bytes:
                     raise HostCapabilityError("LIMIT_EXCEEDED", "snapshot envelope exceeds byte budget")
                 return snap
-            seal = self._seal_state(run)
-            if seal == "sealed":
-                upper, count = run.evidence_upper_seq, run.evidence_event_count
-                if upper is None or count is None:
-                    seal = "partial"
             if seal != "sealed":
                 upper, count = (await session.execute(select(func.max(RunEventRow.seq), func.count()).where(*self._event_conditions(run)))).one()
             snap = CompletedRunSnapshot(
@@ -212,10 +217,11 @@ class HostCompletedRunEvidenceReader:
                 seal_error=run.evidence_seal_error,
                 upper_event_seq=upper or 0,
                 event_count=count or 0,
+                skill_observations=observations,
             )
             if _size(snap) > limits.max_bytes:
                 raise HostCapabilityError("LIMIT_EXCEEDED", "snapshot envelope exceeds byte budget")
-            session.add(CompletedRunSnapshotRow(snapshot_ref=snap.snapshot_ref, run_id=run_id, scope_digest=self._scope, evidence_revision=revision, retention_revision=snap.retention_revision, snapshot_json=asdict(snap)))
+            session.add(CompletedRunSnapshotRow(snapshot_ref=snap.snapshot_ref, run_id=run_id, scope_digest=self._scope, evidence_revision=lookup_revision, retention_revision=snap.retention_revision, snapshot_json=asdict(snap)))
             await session.commit()
             return snap
 
