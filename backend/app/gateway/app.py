@@ -909,6 +909,10 @@ async def _gateway_lifespan(
     *,
     bind_state: _GatewaySandboxBindState | None = None,
 ) -> AsyncGenerator[None, None]:
+    from deerflow.runtime.assembly_comparison import get_comparable_assembly_key_config
+
+    # Validate any mounted comparison key before committing startup state.
+    await asyncio.to_thread(get_comparable_assembly_key_config)
     if bind_state is None:
         bind_state = _GatewaySandboxBindState()
     # Load config, bind startup sandbox config before committing singletons or

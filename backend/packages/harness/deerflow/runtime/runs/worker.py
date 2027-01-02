@@ -1822,7 +1822,7 @@ async def run_agent(
 
         lead_max_turns = None
         if isinstance(agent_result, LeadAgentAssembly):
-            evidence = project_assembly_evidence(agent_result.descriptor, thread_id=thread_id, run_id=run_id)
+            evidence = await asyncio.to_thread(project_assembly_evidence, agent_result.descriptor, thread_id=thread_id, run_id=run_id)
             if evidence is not None:
                 await run_manager.record_assembly_evidence(run_id, evidence)
             # The assembly resolved precedence before building its descriptor;

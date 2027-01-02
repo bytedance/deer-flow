@@ -136,6 +136,10 @@ model configuration, tools, Skills and policies. No raw secrets are exposed.
 Missing evidence fails closed; the declarative revision remains a separate preflight
 guard. Evidence describes assembly-time configuration, not external service state.
 
+Operators can enable [comparable assembly evidence](COMPARABLE_ASSEMBLY_EVIDENCE.md)
+to compare two returned records across Gateway replicas and restarts. The existing
+`version` remains process-local.
+
 `AgentRuns.read_artifact(thread_id, path)` authorizes a bounded (2 MiB) regular
 output-file snapshot, rejects symlink traversal, and reserves the thread against
 concurrent runs/edits while reading off-loop. The workflow extension stores those
