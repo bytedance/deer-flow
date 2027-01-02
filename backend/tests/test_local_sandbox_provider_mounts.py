@@ -433,6 +433,92 @@ class TestSymlinkEscapes:
         assert exc_info.value.filename == "/mnt/data/failing.txt"
         assert str(mount_dir) not in str(exc_info.value)
 
+    def test_list_dir_skips_external_symlink_resolution_errors(self, tmp_path, monkeypatch):
+        mount_dir = tmp_path / "mount"
+        mount_dir.mkdir()
+        (mount_dir / "ok.txt").write_text("ok", encoding="utf-8")
+
+        overlong_name = "a" * 300
+        _symlink_to(f"../{overlong_name}", mount_dir / "overlong-rel")
+        _symlink_to(tmp_path / ("b" * 300), mount_dir / "overlong-abs")
+        _symlink_to("../missing-outside.txt", mount_dir / "dangling-ext")
+        _symlink_to("../outside-eio.txt", mount_dir / "io-ext-named")
+        _symlink_to("../outside-eio-none.txt", mount_dir / "io-ext-none")
+
+        nested_dir = mount_dir / "nested"
+        nested_dir.mkdir()
+        _symlink_to(f"../../{overlong_name}", nested_dir / "nested-overlong-rel")
+
+        outside_locked = tmp_path / "locked-outside"
+        outside_locked.mkdir()
+        (outside_locked / "secret.txt").write_text("secret", encoding="utf-8")
+        locked_supported = os.name == "posix" and (not hasattr(os, "geteuid") or os.geteuid() != 0)
+        if locked_supported:
+            os.chmod(outside_locked, 0o000)
+            _symlink_to("../locked-outside/secret.txt", mount_dir / "unreadable-ext")
+
+        real_resolve = Path.resolve
+        injected_eio_targets: set[str] = set()
+
+        def fake_resolve(self, strict=False):
+            if self.name == "io-ext-named":
+                injected_eio_targets.add("io-ext-named")
+                raise OSError(errno.EIO, os.strerror(errno.EIO), str(tmp_path / "outside-eio.txt"))
+            if self.name == "io-ext-none":
+                injected_eio_targets.add("io-ext-none")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real_resolve(self, strict=strict)
+
+        monkeypatch.setattr(Path, "resolve", fake_resolve)
+
+        sandbox = LocalSandbox(
+            "test",
+            [
+                PathMapping(container_path="/mnt/data", local_path=str(mount_dir), read_only=False),
+            ],
+        )
+
+        try:
+            assert sandbox.list_dir("/mnt/data", max_depth=2) == ["/mnt/data/nested/", "/mnt/data/ok.txt"]
+        finally:
+            if locked_supported:
+                os.chmod(outside_locked, 0o700)
+
+        assert injected_eio_targets == {"io-ext-named", "io-ext-none"}
+
+    def test_list_dir_propagates_internal_symlink_io_errors_with_virtual_path(self, tmp_path, monkeypatch):
+        mount_dir = tmp_path / "mount"
+        mount_dir.mkdir()
+        failing_file = mount_dir / "failing.txt"
+        failing_file.write_text("boom", encoding="utf-8")
+        _symlink_to("failing.txt", mount_dir / "failing-link")
+
+        real_resolve = Path.resolve
+        injected_count = 0
+
+        def fake_resolve(self, strict=False):
+            nonlocal injected_count
+            if self.name == "failing-link":
+                injected_count += 1
+                raise OSError(errno.EIO, os.strerror(errno.EIO), str(failing_file))
+            return real_resolve(self, strict=strict)
+
+        monkeypatch.setattr(Path, "resolve", fake_resolve)
+
+        sandbox = LocalSandbox(
+            "test",
+            [
+                PathMapping(container_path="/mnt/data", local_path=str(mount_dir), read_only=False),
+            ],
+        )
+
+        with pytest.raises(OSError) as exc_info:
+            sandbox.list_dir("/mnt/data", max_depth=2)
+        assert injected_count == 1
+        assert exc_info.value.errno == errno.EIO
+        assert exc_info.value.filename == "/mnt/data/failing.txt"
+        assert str(mount_dir) not in str(exc_info.value)
+
     def test_list_dir_raises_when_path_is_missing(self, tmp_path):
         mount_dir = tmp_path / "mount"
         mount_dir.mkdir()

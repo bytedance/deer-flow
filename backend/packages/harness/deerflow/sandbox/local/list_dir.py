@@ -6,21 +6,53 @@ from pathlib import Path
 from deerflow.sandbox.search import ignore_rules_for, is_symlink_loop_error, resolve_path_strict
 
 _DISAPPEARANCE_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, getattr(errno, "ESTALE", errno.ENOENT)})
+_MAX_SYMLINK_HOPS = 16
+
+
+def _is_external_path(raw_path: str | bytes, *, is_within_root: Callable[[Path], bool]) -> bool:
+    path = Path(os.path.normpath(os.fsdecode(raw_path)))
+    return path.is_absolute() and not is_within_root(path)
+
+
+def _symlink_target_escapes_root(link: Path, *, is_within_root: Callable[[Path], bool]) -> bool:
+    current = link
+    seen: set[Path] = set()
+    for _ in range(_MAX_SYMLINK_HOPS):
+        if current in seen:
+            return False
+        seen.add(current)
+        try:
+            target = os.readlink(current)
+        except OSError:
+            return False
+        resolved = Path(os.path.normpath(target if os.path.isabs(target) else os.path.join(str(current.parent), target)))
+        if not is_within_root(resolved):
+            return True
+        current = resolved
+    return False
 
 
 def _is_skippable_entry_error(
     error: OSError,
     *,
+    item: Path,
     is_symlink: bool,
     is_within_root: Callable[[Path], bool],
 ) -> bool:
     if is_symlink_loop_error(error) or error.errno in _DISAPPEARANCE_ERRNOS:
         return True
-    if is_symlink and isinstance(error, PermissionError) and error.filename is not None:
-        # An external symlink targeting an unreadable host directory must not
-        # leak that host path or abort listing of the mounted tree.
-        denied_path = Path(os.fsdecode(error.filename))
-        return denied_path.is_absolute() and not is_within_root(denied_path)
+    if not is_symlink:
+        return False
+    # External symlinks are never included in the listing, and _remap_oserror
+    # has no mount mapping for host paths outside root_path, so skip any
+    # resolution failure on an external target instead of aborting or leaking
+    # the host parent path.
+    if error.filename is not None and _is_external_path(error.filename, is_within_root=is_within_root):
+        return True
+    if error.filename2 is not None and _is_external_path(error.filename2, is_within_root=is_within_root):
+        return True
+    if error.filename is None and _symlink_target_escapes_root(item, is_within_root=is_within_root):
+        return True
     return False
 
 
@@ -74,7 +106,7 @@ def list_dir(path: str, max_depth: int = 2, *, user_data: bool = False) -> list[
                     if not _is_within_root(item_resolved):
                         continue
                 except OSError as exc:
-                    if _is_skippable_entry_error(exc, is_symlink=True, is_within_root=_is_within_root):
+                    if _is_skippable_entry_error(exc, item=item, is_symlink=True, is_within_root=_is_within_root):
                         continue
                     raise
                 post_fix = "/" if item_resolved.is_dir() else ""
@@ -84,7 +116,7 @@ def list_dir(path: str, max_depth: int = 2, *, user_data: bool = False) -> list[
             try:
                 item_resolved = resolve_path_strict(item)
             except OSError as exc:
-                if _is_skippable_entry_error(exc, is_symlink=False, is_within_root=_is_within_root):
+                if _is_skippable_entry_error(exc, item=item, is_symlink=False, is_within_root=_is_within_root):
                     continue
                 raise
             if not _is_within_root(item_resolved):
