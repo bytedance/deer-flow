@@ -271,6 +271,52 @@ class TestBeforeAgent:
         state = self._state(HumanMessage(content="q"), AIMessage(content="a"))
         assert mw.before_agent(state, _runtime()) == {"uploaded_files": []}
 
+    def test_injects_uploads_when_synthetic_hint_follows_user_message(self, tmp_path):
+        """A hide_from_ui hint appended after the user message (conversation
+        references) must not shadow the current upload."""
+        mw = _middleware(tmp_path)
+        uploads_dir = _uploads_dir(tmp_path)
+        (uploads_dir / "notes.txt").write_text("hello", encoding="utf-8")
+        msg = _human("read this", files=[{"filename": "notes.txt", "size": 5, "path": "/mnt/user-data/uploads/notes.txt"}])
+        hint = HumanMessage(
+            content="Read-only conversation references for this run: []",
+            additional_kwargs={"hide_from_ui": True},
+        )
+        result = mw.before_agent(self._state(msg, hint), _runtime())
+
+        assert result is not None
+        assert [f["filename"] for f in result["uploaded_files"]] == ["notes.txt"]
+        assert "<current_uploads>" in result["messages"][0].content
+        assert "notes.txt" in result["messages"][0].content
+        assert result["messages"][1] is hint
+
+    def test_hidden_human_input_reply_is_not_skipped_for_earlier_upload(self, tmp_path):
+        """A genuine hidden reply (hide_from_ui + human_input_response) is a
+        hard boundary: its upload wins over an earlier turn's upload."""
+        mw = _middleware(tmp_path)
+        uploads_dir = _uploads_dir(tmp_path)
+        (uploads_dir / "old.txt").write_text("old", encoding="utf-8")
+        (uploads_dir / "new.txt").write_text("new", encoding="utf-8")
+        earlier = _human("first", files=[{"filename": "old.txt", "size": 3, "path": "/mnt/user-data/uploads/old.txt"}])
+        reply = _human(
+            "answer",
+            files=[{"filename": "new.txt", "size": 3, "path": "/mnt/user-data/uploads/new.txt"}],
+            hide_from_ui=True,
+            human_input_response={
+                "version": 1,
+                "kind": "human_input_response",
+                "source": "channel",
+                "request_id": "req-1",
+                "response_kind": "text",
+                "value": "answer",
+            },
+        )
+        result = mw.before_agent(self._state(earlier, AIMessage(content="a"), reply), _runtime())
+
+        assert result is not None
+        assert [f["filename"] for f in result["uploaded_files"]] == ["new.txt"]
+        assert "new.txt" in result["messages"][-1].content
+
     def test_clears_uploaded_files_when_no_files_in_kwargs(self, tmp_path):
         mw = _middleware(tmp_path)
         state = self._state(_human("plain message"))
